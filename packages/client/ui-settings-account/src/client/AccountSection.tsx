@@ -49,6 +49,8 @@ export interface AccountSectionInjected {
   subscribeModelSignInRequired?: (listener: () => void) => () => void
   /** Desktop-only: show one page in the account feature's shared native host; absent in ordinary browsers. */
   openPlatformPage?: PlatformPages['open']
+  /** Select one global main panel by id; absent when the layout service is unavailable. */
+  openPanel?: (id: string) => void
 
   /** Account stream owned by the Host, observed through a framework hook. */
   hooks: {

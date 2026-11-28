@@ -3,17 +3,17 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write apps/rumi/plugins/print-studio/docs/validation/README.md
 /model-validation:
-  en: 3a5ab53e3043e1b3
-  zh: f2e2ca983ea7314c
+  en: 2e0a881a9d00bf21
+  zh: 8529d6fc73cfaa0e
 /model-validation/explicit-validation-tools:
-  en: 3446e03f784b1dd2
-  zh: 02227a4396a84d08
+  en: 821bff4c1bdd3b6b
+  zh: 53909182ccc34dca
 /model-validation/geometry-and-clearance:
-  en: f57d1f4b912dbb80
+  en: a761945d3e9156a0
   zh: b6bae3b1c1f01f1e
 /model-validation/mechanical-validation:
-  en: 50c1a8912231127a
+  en: 75433efc96b964e5
   zh: d82425a2daf0e848
 /model-validation/verification:
-  en: 4d7571072e8dc652
+  en: 0b17d0d72fc99b30
   zh: 0396b59c2f5d2381

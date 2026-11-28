@@ -398,8 +398,24 @@ it('releases inactive validation routes and restores durable acceptance on reope
   await f.validation.release('a')
   expect(f.routes.size).toBe(0)
   expect(f.validation.read('a').models).toEqual([])
-  await f.validation.restore('a', f.root, path)
-  expect(f.validation.read('a').models[0].acceptedFingerprint).toBe(result.fingerprint)
+  Object.assign(f.scene, { selectedModel: path, sourceHash: result.sourceHash })
+  await f.validation.refresh('a', f.root)
+  const { fingerprint, sourceHash, acceptedFingerprint, status, report, completedStages } = f.validation.read('a').models[0]
+  expect(fingerprint).toBe(result.fingerprint)
+  expect(sourceHash).toBe(result.sourceHash)
+  expect(acceptedFingerprint).toBe(fingerprint)
+  expect({ status, report, completedStages }).toMatchInlineSnapshot(`
+    {
+      "completedStages": [],
+      "report": null,
+      "status": "passed",
+    }
+  `)
+  f.scene.volume = { x: 200, y: 200, z: 200 }
+  expect(f.validation.read('a').models[0].status).toBe('changed')
+  f.scene.volume = null
+  f.scene.sourceHash = 'edited model'
+  expect(f.validation.read('a').models[0].status).toBe('changed')
   expect(f.run).toHaveBeenCalledTimes(3)
   expect(f.bullet).toHaveBeenCalledTimes(1)
 })

@@ -18,12 +18,13 @@ const observeMotionAnchors = vi.hoisted(() => vi.fn(
   (_id: string, draw: (points: JointProjection[], width: number) => void, _onCanvasClick?: () => void) =>
     draw([{ x: 40, y: 48 }, null], 750),
 ))
-const viewport = vi.hoisted(() => ({ setActivity: vi.fn(), closePrintLayout: vi.fn(), motionControls: vi.fn(), updateMotion: vi.fn(), modelParameters: vi.fn(() => ({ width: 12 })), regionResolution: vi.fn(), renderedHighlight: vi.fn(), captureCursor: vi.fn(), setCursorMode: vi.fn(), setHighlightVisible: vi.fn(), apply: vi.fn(), dispose: vi.fn(), create: vi.fn(), applyDesign: vi.fn(), thumbnail: vi.fn(() => 'data:image/png;base64,cG5n') }))
+const viewport = vi.hoisted(() => ({ setActivity: vi.fn(), openPrintLayout: vi.fn(), closePrintLayout: vi.fn(), motionControls: vi.fn(), updateMotion: vi.fn(), modelParameters: vi.fn(() => ({ width: 12 })), regionResolution: vi.fn(), renderedHighlight: vi.fn(), captureCursor: vi.fn(), setCursorMode: vi.fn(), setHighlightVisible: vi.fn(), apply: vi.fn(), dispose: vi.fn(), create: vi.fn(), applyDesign: vi.fn(), thumbnail: vi.fn(() => 'data:image/png;base64,cG5n') }))
 vi.mock('../viewer/viewport/index.js', () => ({
   createViewport: (...args: unknown[]) => {
     viewport.create(...args)
     return {
       setActivity: viewport.setActivity, closePrintLayout: viewport.closePrintLayout,
+      openPrintLayout: viewport.openPrintLayout, printLayoutState: () => ({ layout: null }),
       motionControls: viewport.motionControls, updateMotion: viewport.updateMotion,
       observeMotionAnchors,
       motionUnit: () => 'degree',
@@ -52,6 +53,7 @@ beforeEach(() => {
   viewport.captureCursor.mockReset().mockReturnValue({ status: 'no_hit' })
   viewport.setCursorMode.mockClear()
   viewport.renderedHighlight.mockReset().mockReturnValue(null)
+  viewport.openPrintLayout.mockReset()
   viewport.closePrintLayout.mockReset()
   viewport.setActivity.mockReset()
   viewport.create.mockReset()
@@ -629,6 +631,23 @@ it.each([
   expect(status === 'checking' ? screen.getByRole('img', { name: en.activityChecking }) : screen.getByRole('img', { name: en[status === 'unavailable' ? 'validationUnavailable' : 'validationChanged'] })).toBeTruthy()
 })
 
+
+it.each(['accepted', 'unverified'])('opens the print layout without a model validation notice for %s', async validationStatus => {
+  const design = { path: 'models/kart/model.usda', url: '/kart/model.usda', contentHash: 'current', revision: 1 }
+  const volume = { x: 300, y: 320, z: 320 }
+  const view = fixture({ scene: { ...scene([]), volume, design } })
+  render(view.view('sidebar.right.pane.tab'))
+  await settle()
+  const options = { volume, gap: 5 }
+  view.fetch.mockImplementationOnce(async () => ({
+    ok: true, json: async () => ({ options, layout: null, stale: false, validationStatus }),
+  }))
+  fireEvent.click(screen.getByRole('button', { name: en.layoutPrint }))
+  await settle()
+  expect(viewport.openPrintLayout).toHaveBeenCalledWith(null, options)
+  expect(screen.queryByText(en.layoutModelChecked)).toBeNull()
+  expect(screen.queryByText(en.layoutChecksMissing)).toBeNull()
+})
 
 it('autosaves committed placement, deduplicates selection, and exposes retry after failure', async () => {
   const design = { path: 'models/kart/model.usda', url: '/kart/model.usda', contentHash: 'current', revision: 1 }

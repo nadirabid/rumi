@@ -3,8 +3,8 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write apps/rumi/plugins/print-studio/docs/printing/README.md
 /printers-and-print-layout:
-  en: 92bd652dca1e26ae
-  zh: 2d141332cb98177b
+  en: 4b8d2db83dd22eb7
+  zh: c6f5b0581561d150
 /printers-and-print-layout/bambu-app-setup:
   en: 29acdfd401b3700b
   zh: 11d13ac18276cdc1
@@ -15,5 +15,5 @@
   en: 85c5a68a4664e410
   zh: a76a70cbfe7ca98d
 /printers-and-print-layout/print-layout:
-  en: 8cb37339cff73df0
-  zh: 7d193c4a70ce6f8d
+  en: 0a6371d0caa12231
+  zh: cdb0f17d04106914

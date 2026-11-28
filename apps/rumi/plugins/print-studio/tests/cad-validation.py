@@ -341,4 +341,66 @@ with tempfile.TemporaryDirectory(prefix='rumi-cad-val-') as tmp:
     tip_layer = VAL['_analyze_part_layer_printability'](tip_pts, tip_tris, 45.0)
     assert tip_layer['tipOverRisk'] is True and tip_layer['comInsideBed'] is False, tip_layer
 
-print('CAD_VALIDATION_OK: USD/STL checks, exact B-Rep curved clearances, fixed mates, transforms, print orientations, and 2D-layer printability')
+    # 8. Per-part color limit (at most 2 distinct colors per solid part).
+    two_color_box = bd.Box(20, 20, 12)
+    two_color_box.label = 'TwoColor'
+    two_color_box.color = bd.Color(0.1, 0.3, 0.8)
+    CAD['paint_faces'](two_color_box, lambda f: f.center().Z > 5.0, '#ffffff')
+    pub_two = CAD['publish'](work / 'two-color', [two_color_box], check=False)
+    rep_two = VAL['validate']({
+        'input': pub_two['revisionUsd'], 'settings': SETTINGS,
+        'transform': IDENTITY_TRANSFORM, 'volume': None,
+    })
+    assert rep_two['status'] == 'passed', rep_two
+    assert not any(c['code'] == 'too_many_colors_per_part' for c in rep_two['checks']), rep_two['checks']
+
+    # Legacy/hand-authored 3-color USD still reads, but fails validation with too_many_colors_per_part.
+    three_color_usd = work / 'three-color.usda'
+    two_text = Path(pub_two['revisionUsd']).read_text(encoding='utf-8')
+    extra_mat = """        def Material "rumi_d72430"
+        {
+            token outputs:surface.connect = </Model/Materials/rumi_d72430/PreviewSurface.outputs:surface>
+
+            def Shader "PreviewSurface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.843137, 0.141176, 0.188235)
+                float inputs:opacity = 1
+                float inputs:roughness = 0.45
+                token outputs:surface
+            }
+        }
+    }"""
+    three_text = two_text.replace('    }\n\n    def Mesh "TwoColor"', extra_mat + '\n\n    def Mesh "TwoColor"', 1)
+    # Split the first triangle of rumi_ffffff into a third GeomSubset bound to rumi_d72430.
+    import re
+    m_sub = re.search(r'(def GeomSubset "rumi_ffffff".*?int\[\] indices = \[)(\d+),\s*', three_text, re.DOTALL)
+    assert m_sub is not None, two_text
+    moved_idx = m_sub.group(2)
+    three_text = three_text[:m_sub.start(2)] + three_text[m_sub.end():]
+    extra_subset = f"""
+        def GeomSubset "rumi_d72430" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {{
+            uniform token elementType = "face"
+            uniform token familyName = "materialBind"
+            int[] indices = [{moved_idx}]
+            rel material:binding = </Model/Materials/rumi_d72430>
+        }}
+    }}"""
+    last_close = three_text.rfind('    }')
+    three_text = three_text[:last_close] + extra_subset + three_text[last_close + len('    }'):]
+    three_color_usd.write_text(three_text, encoding='utf-8')
+    rep_three = VAL['validate']({
+        'input': str(three_color_usd), 'settings': SETTINGS,
+        'transform': IDENTITY_TRANSFORM, 'volume': None,
+    })
+    assert rep_three['status'] == 'needs_repair', rep_three
+    color_err = next(c for c in rep_three['checks'] if c['code'] == 'too_many_colors_per_part')
+    assert color_err['severity'] == 'error' and color_err['count'] == 1, color_err
+    assert color_err['details']['maxColorsPerPart'] == 2, color_err
+    assert color_err['details']['parts'][0]['part'] == 'TwoColor', color_err
+    assert color_err['details']['parts'][0]['colorCount'] == 3, color_err
+
+print('CAD_VALIDATION_OK: USD/STL checks, exact B-Rep curved clearances, fixed mates, transforms, print orientations, 2D-layer printability, and per-part color limits')

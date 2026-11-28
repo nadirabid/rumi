@@ -11,13 +11,13 @@ import { runBullet } from '../bullet/runner.js'
 import { validationState, preserveMovement } from './validation-state.js'
 import { summarizeValidationReport, summarizeValidationState } from './validation-summary.js'
 
-const POLICY_VERSION = 7
+const POLICY_VERSION = 8
 const blocking = report => report.checks.some(check => check.count && check.severity === 'error')
 const passedMechanics = report => report?.status === 'passed' && report.assemblyVerified === true && report.coverage?.complete === true
 
 /**
  * Own snapshots, per-stage results, durable movement requirements and cancellation.
- * Viewer refreshes restore accepted history; only explicit tools execute checks.
+ * Viewer refreshes restore acceptance for matching fingerprints. Only explicit tools execute checks.
  * @param {object} ctx Plugin context for snapshot routes and session disposal.
  * @param {object} config Resolved validator policy and private storage directory.
  * @param {object} options Scene lookup, notifications and optional test runners.
@@ -217,9 +217,13 @@ export function createValidation(ctx, config, { view, notify, run = runValidatio
   function read(id) {
     const session = sessions.get(id), scene = view(id)
     return { error: session?.error ?? null, models: [...(session?.models.values() ?? [])].map(item => {
-      const changed = scene.selectedModel === item.path && (scene.analog || fingerprint(scene.sourceHash, scene.transform, scene.volume) !== item.fingerprint)
-      return { path: item.path, fingerprint: item.fingerprint, sourceHash: item.sourceHash, status: changed ? 'changed' : item.status,
-        completedStages: Object.keys(item.stages), report: changed ? null : item.report ?? null,
+      const selected = scene.selectedModel === item.path
+      const currentFingerprint = selected && !scene.analog ? fingerprint(scene.sourceHash, scene.transform, scene.volume) : null
+      const changed = selected && currentFingerprint !== item.fingerprint
+      const restored = (changed || item.status === 'changed') && currentFingerprint !== null && currentFingerprint === item.accepted?.fingerprint
+      return { path: item.path, fingerprint: restored ? currentFingerprint : item.fingerprint,
+        sourceHash: restored ? scene.sourceHash : item.sourceHash, status: restored ? 'passed' : changed ? 'changed' : item.status,
+        completedStages: restored ? [] : Object.keys(item.stages), report: changed ? null : item.report ?? null,
         previousReport: changed ? item.report : item.previousReport ?? null, error: item.error ?? null,
         acceptedFingerprint: item.accepted?.fingerprint ?? null, requiredMovement: item.required }
     }) }

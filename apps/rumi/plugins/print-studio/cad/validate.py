@@ -26,6 +26,7 @@ _control_geom = runpy.run_path(str(_HERE / 'control_geometry.py'))
 read_robot = _robot_usd['read_robot']
 require_separate_moving_parts = _robot_usd['require_separate_moving_parts']
 make_valid_identifier = _robot_usd['make_valid_identifier']
+MAX_COLORS_PER_PART = _robot_usd['MAX_COLORS_PER_PART']
 triangle_intersections = _control_geom['intersections']
 
 MAX_BODIES = 128
@@ -1349,7 +1350,8 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
             for prim in sorted((p for p in prims.values() if p['type'] == 'Mesh'), key=lambda p: p['path']):
                 mat = _robot_usd['_world_matrix'](prims, prim['path'])
                 pts, tris = _robot_usd['_triangulate_mesh_prim'](prim, mat)
-                raw_meshes.append({'name': prim['name'], 'points': pts, 'triangles': tris})
+                colors = _robot_usd['_mesh_distinct_colors'](prims, prim, len(tris))
+                raw_meshes.append({'name': prim['name'], 'points': pts, 'triangles': tris, 'colors': colors})
         factor = 1000.0
     elif path_str.endswith('.stl'):
         if stage == 'assembly':
@@ -1378,7 +1380,7 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
         if not np.isfinite(pts_mm).all():
             raise ValueError(f'Nonfinite coordinates in {mesh["name"]}')
         total_triangles += len(tris)
-        bodies.append({'name': mesh['name'], 'id': mesh['name'], 'points': pts_mm, 'triangles': tris})
+        bodies.append({'name': mesh['name'], 'id': mesh['name'], 'points': pts_mm, 'triangles': tris, 'colors': mesh.get('colors', [])})
 
     # Verify assembly part mapping when mechanicsOutput is requested.
     if 'mechanicsOutput' in request:
@@ -1801,6 +1803,22 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
                     'severity': 'error',
                     'details': {'parts': invalid_solids[:8]},
                 })
+
+        too_many_color_parts = [
+            {'part': body['id'], 'colorCount': len(body['colors']), 'colors': body['colors'][:8]}
+            for body in bodies
+            if len(body.get('colors', ())) > MAX_COLORS_PER_PART
+        ]
+        if too_many_color_parts:
+            checks.append({
+                'code': 'too_many_colors_per_part',
+                'count': len(too_many_color_parts),
+                'severity': 'error',
+                'details': {
+                    'maxColorsPerPart': MAX_COLORS_PER_PART,
+                    'parts': too_many_color_parts[:8],
+                },
+            })
 
     checks.extend(policy_checks)
 

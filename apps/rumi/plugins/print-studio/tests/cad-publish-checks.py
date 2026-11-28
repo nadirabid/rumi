@@ -222,7 +222,7 @@ with tempfile.TemporaryDirectory(prefix='rumi-cad-publish-') as tmp:
     bulge_summary = CAD['summarize_control_recipe'](bulge_recipe)
     assert bulge_summary['operation'] == 'bulge' and abs(bulge_summary['amplitudeMm'] - 3.0) < 1e-3, bulge_summary
 
-    # Multi-color B-Rep face splitting, painting, region painters, and lossless B-Rep round-trip
+    # Two-color B-Rep face splitting, painting, region painters, and lossless B-Rep round-trip
     block = bd.fillet(bd.Box(30, 20, 24).edges(), 2.0)
     block.label = 'ColorBlock'
     block.color = bd.Color(0.10, 0.35, 0.75)
@@ -230,13 +230,11 @@ with tempfile.TemporaryDirectory(prefix='rumi-cad-publish-') as tmp:
     assert len(split_block.solids()) == 1
     assert abs(split_block.volume - block.volume) < 0.05
     assert len(split_block.faces()) > len(block.faces())
-    CAD['paint_faces'](split_block, lambda f: f.center().Z > 4.0, '#d72430')
-    CAD['paint_faces'](split_block, lambda f: f.center().Z < -4.0, '#ffffff')
+    CAD['paint_faces'](split_block, lambda f: f.center().Z > 4.0, '#ffffff')
 
     color_dir = project / 'models' / 'multicolor'
     color_report = CAD['publish'](color_dir, [split_block], check=True)
     color_usd = (color_dir / 'model.usda').read_text(encoding='utf-8')
-    assert 'def GeomSubset "rumi_d72430"' in color_usd, 'missing red GeomSubset'
     assert 'def GeomSubset "rumi_ffffff"' in color_usd, 'missing white GeomSubset'
     assert 'def GeomSubset "rumi_1a59bf"' in color_usd, 'missing blue base GeomSubset'
     # Multi-subset meshes must not emit mesh-level displayColor (which overrides pure-white subsets in Three.js)
@@ -257,7 +255,15 @@ with tempfile.TemporaryDirectory(prefix='rumi-cad-publish-') as tmp:
     repub_dir = project / 'models' / 'multicolor-repub'
     CAD['publish'](repub_dir, reimported, check=False)
     repub_usd = (repub_dir / 'model.usda').read_text(encoding='utf-8')
-    assert 'def GeomSubset "rumi_d72430"' in repub_usd and 'def GeomSubset "rumi_ffffff"' in repub_usd
+    assert 'def GeomSubset "rumi_ffffff"' in repub_usd and 'def GeomSubset "rumi_1a59bf"' in repub_usd
+
+    # Publishing more than 2 distinct colors on one solid part is rejected
+    CAD['paint_faces'](split_block, lambda f: f.center().Z < -4.0, '#d72430')
+    try:
+        CAD['publish'](project / 'models' / 'too-many-colors', [split_block], check=False)
+        raise AssertionError('Expected publishing >2 colors on one solid to fail')
+    except ValueError as exc:
+        assert 'at most 2 colors' in str(exc), exc
 
     # Verify joints kit helpers: K.split_faces, K.paint_faces, K.paint_regions, K.copy, and single-color collapse
     import types
@@ -272,7 +278,7 @@ with tempfile.TemporaryDirectory(prefix='rumi-cad-publish-') as tmp:
     def stripe_painter(centroids, normals):
         out = np.full((len(centroids), 3), np.nan, dtype=np.float64)
         mask = (centroids[:, 0] > 0.0) & (centroids[:, 2] < 10.0)
-        out[mask] = (0.95, 0.80, 0.10)
+        out[mask] = (0xe0 / 255.0, 0x30 / 255.0, 0x30 / 255.0)
         return out
 
     K.paint_regions(kit_part, stripe_painter)
@@ -283,7 +289,6 @@ with tempfile.TemporaryDirectory(prefix='rumi-cad-publish-') as tmp:
     kit_report = K.publish(kit_dir, parts=[kit_part], root=kit_part, check=True)
     kit_usd = (kit_dir / 'model.usda').read_text(encoding='utf-8')
     assert 'def GeomSubset "rumi_e03030"' in kit_usd
-    assert 'def GeomSubset "rumi_f2cc1a"' in kit_usd
     assert 'def GeomSubset "rumi_2060c0"' in kit_usd
     assert kit_report['checks']['status'] == 'passed', kit_report['checks']
     assert all(c['severity'] != 'error' for c in kit_report['checks']['checks']), kit_report['checks']

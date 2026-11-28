@@ -147,6 +147,71 @@ def _euler_xyz_usd_to_mat3(deg_xyz: list[float]) -> np.ndarray:
 
 
 _DEFAULT_SUBSET_COLOR = (0.78, 0.78, 0.78, 1.0)
+MAX_COLORS_PER_PART = 2
+
+
+def _format_color_hex(rgba: tuple[float, float, float, float]) -> str:
+    """Format an RGBA tuple in 0..1 as #rrggbb (or #rrggbbaa when translucent)."""
+    r8, g8, b8, a8 = (int(round(c * 255)) for c in rgba)
+    return f'#{r8:02x}{g8:02x}{b8:02x}' if a8 == 255 else f'#{r8:02x}{g8:02x}{b8:02x}{a8:02x}'
+
+
+def _material_color_label(prims: dict[str, dict[str, Any]], material_path: str) -> str:
+    """Resolve a USD Material prim path to a canonical hex color string or path fallback."""
+    for prim in prims.values():
+        if prim['parent'] == material_path and prim['type'] == 'Shader':
+            diffuse = prim['attrs'].get('inputs:diffuseColor')
+            if diffuse is not None:
+                val = diffuse['value']
+                if isinstance(val, (list, tuple)) and len(val) >= 3:
+                    opacity_entry = prim['attrs'].get('inputs:opacity')
+                    alpha = float(opacity_entry['value']) if opacity_entry is not None else 1.0
+                    rgba = _normalize_color((val[0], val[1], val[2], alpha))
+                    if rgba is not None:
+                        return _format_color_hex(rgba)
+    return material_path
+
+
+def _mesh_distinct_colors(prims: dict[str, dict[str, Any]], mesh_prim: dict[str, Any], face_count: int) -> list[str]:
+    """Return sorted distinct color identifiers bound to a Mesh prim via GeomSubsets or mesh material."""
+    mesh_path = mesh_prim['path']
+    mesh_mats = mesh_prim['rels'].get('material:binding', [])
+    mesh_mat_label = _material_color_label(prims, mesh_mats[0]) if mesh_mats else None
+
+    subsets = [
+        prim for prim in prims.values()
+        if prim['parent'] == mesh_path and prim['type'] == 'GeomSubset'
+        and (prim['rels'].get('material:binding') or prim['attrs'].get('familyName', {}).get('value') == 'materialBind')
+    ]
+    if subsets:
+        colors: set[str] = set()
+        covered: set[int] = set()
+        for subset in subsets:
+            indices_entry = subset['attrs'].get('indices')
+            raw_indices = indices_entry['value'] if indices_entry is not None else []
+            if not raw_indices:
+                continue
+            covered.update(int(i) for i in raw_indices)
+            sub_mats = subset['rels'].get('material:binding', [])
+            label = _material_color_label(prims, sub_mats[0]) if sub_mats else mesh_mat_label
+            if label is not None:
+                colors.add(label)
+        if face_count > 0 and len(covered) < face_count and mesh_mat_label is not None:
+            colors.add(mesh_mat_label)
+        return sorted(colors)
+
+    if mesh_mat_label is not None:
+        return [mesh_mat_label]
+    display_color = mesh_prim['attrs'].get('primvars:displayColor')
+    if display_color is not None:
+        val = display_color['value']
+        if isinstance(val, (list, tuple)) and len(val) > 0:
+            first = val[0] if isinstance(val[0], (list, tuple)) else val
+            if isinstance(first, (list, tuple)) and len(first) >= 3:
+                rgba = _normalize_color((first[0], first[1], first[2], 1.0))
+                if rgba is not None:
+                    return [_format_color_hex(rgba)]
+    return []
 
 
 def _normalize_color(color: Any) -> tuple[float, float, float, float] | None:
@@ -345,6 +410,13 @@ def write_robot_usd(
                 mat_name = _material_key(rgba)
                 materials.setdefault(mat_name, rgba)
                 grouped.setdefault(mat_name, []).append(tri_idx)
+            if len(grouped) > MAX_COLORS_PER_PART:
+                color_list = ', '.join(_format_color_hex(materials[name]) for name in sorted(grouped.keys()))
+                raise ValueError(
+                    f'Part {pid!r} uses {len(grouped)} distinct colors ({color_list}); '
+                    f'each solid part may use at most {MAX_COLORS_PER_PART} colors. '
+                    'Reduce the part to at most 2 colors or split extra-colored details into separate assembled parts.'
+                )
             if len(grouped) == 1:
                 only_name = next(iter(grouped))
                 mesh['color'] = materials[only_name]
@@ -1350,6 +1422,7 @@ def read_robot(source: str | Path | dict[str, Any]) -> dict[str, Any]:
             'path': prim['path'],
             'points': world_pts,
             'triangles': tris,
+            'colors': _mesh_distinct_colors(prims, prim, len(tris)),
         })
 
     assembly = {

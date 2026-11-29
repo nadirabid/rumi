@@ -57,7 +57,7 @@ export const Config = z.object({
   mechanicsTimeoutMs: z.number().step(1).min(1000).max(600000).default(600000),
   mechanics: z.object({
     maxTotalSteps: z.number().step(1).min(1000).max(10000000).default(2000000),
-    retentionWorkers: z.number().step(1).min(1).max(4).default(4),
+    retentionWorkers: z.number().step(1).min(1).max(16).default(8),
     gravityMps2: z.tuple([z.number().min(-20).max(20), z.number().min(-20).max(20), z.number().min(-20).max(20)]).default([0, 0, -9.81]),
     friction: z.number().min(0).max(1).default(0.2),
     movementSampleDegrees: z.number().min(1).max(90).default(30),

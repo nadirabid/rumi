@@ -216,7 +216,7 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(result['checks'][0]['code'],'probe_inconclusive')
 
     def test_simulation_policy_rejects_out_of_bounds_settings(self):
-        for name,setting in [('gravityMps2',[0,0,-21]),('friction',1.01),('movementSampleMm',.01),('assemblySampleMm',3),('maxTotalSteps',999),('maxTotalSteps',10000001),('maxTotalSteps',1000.5),('retentionWorkers',0),('retentionWorkers',5),('retentionWorkers',1.5),('retentionTravelMm',.05),('retentionTravelMm',11),('retentionTiltDegrees',.5),('retentionTiltDegrees',46)]:
+        for name,setting in [('gravityMps2',[0,0,-21]),('friction',1.01),('movementSampleMm',.01),('assemblySampleMm',3),('maxTotalSteps',999),('maxTotalSteps',10000001),('maxTotalSteps',1000.5),('retentionWorkers',0),('retentionWorkers',17),('retentionWorkers',1.5),('retentionTravelMm',.05),('retentionTravelMm',11),('retentionTiltDegrees',.5),('retentionTiltDegrees',46)]:
             value=assembly([box('part',[0,0,0],[2,2,2])],'part',[]);value['settings'][name]=setting
             code,result=run(value)
             self.assertEqual(code,2,result);self.assertEqual(result['error']['code'],'invalid_request')
@@ -235,14 +235,14 @@ class NativeTests(unittest.TestCase):
     def test_parallel_probes_preserve_serial_findings_and_coverage(self):
         for value in [slider(),slider(True),wheel(),loose_pin(),two_wheels()]:
             outcomes=[]
-            for workers in [1,2,4]:
+            for workers in [1,2,4,8]:
                 value['settings']['retentionWorkers']=workers
                 code,result=run(value)
                 self.assertEqual(code,0,result)
                 result.pop('elapsedMs');result['policy'].pop('retentionWorkers')
                 outcomes.append(result)
-            self.assertEqual(outcomes[0],outcomes[1])
-            self.assertEqual(outcomes[0],outcomes[2])
+            for other in outcomes[1:]:
+                self.assertEqual(outcomes[0],other)
 
     def test_legacy_protocol_cannot_pass(self):
         value=request();value['version']=1

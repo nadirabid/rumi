@@ -36,7 +36,7 @@ Blender 未发现阻断性几何错误后，主机通过协议 2 将求值后的
 
 装配最多包含 128 个物理部件和 128 个连接。将不连通实体合并为一个网格不能提供物理连接。`publish(directory, configure_robot=callback)` 向回调提供 OpenUSD stage 以编写标准声明，并在可编辑 `.blend` 中保留其 USD 层；省略回调保留已有声明。Blender 内置 OpenUSD 按照 NVIDIA 的[无 Kit 方案](https://nvidia.github.io/simready-foundation/2026.07.1/features/FET_101_ISAAC.html)直接编写 Isaac 注解，无需 Isaac Sim。注解描述预期行为，Bullet 探测网格是否实现该行为。不支持的图耦合、变形连接及数值不确定性需要复核。未声明 `rumi:disassembly` 步骤的 `separate` 装配仅由探测验证；仅当声明这些步骤（仅平移的逆向装配路径）时才检查移除路径。
 
-`bulletExecutable` 指定开发环境的显式路径；打包后的 Rumi 使用内置程序，不搜索 `PATH`。`mechanicsTimeoutMs` 默认为 600000（十分钟），独立限制实际运行时间。`mechanics.retentionWorkers` 默认为 4（可配置为 1–4）：初始检查通过后，独立保持载荷以有界批次并行运行，各工作线程使用独立碰撞形状。运动步骤仍按顺序执行；结果保持串行顺序，且始终监测每个连接。
+`bulletExecutable` 指定开发环境的显式路径；打包后的 Rumi 使用内置程序，不搜索 `PATH`。`mechanicsTimeoutMs` 默认为 600000（十分钟），独立限制实际运行时间。`mechanics.retentionWorkers` 默认为 8（可配置为 1–16）：初始检查通过后，独立保持载荷以有界批次并行运行，各工作线程使用独立碰撞形状。运动步骤仍按顺序执行；结果保持串行顺序，且始终监测每个连接。
 
 每个连接的独立保持载荷在保存姿态和每个范围端点姿态运行；中间运动采样和返回运动仅探测被移动的连接。对于序列，最后一个路点探测每个连接，中间路点仅探测被驱动的连接。不会根据表面对称性或距离省略探测。
 

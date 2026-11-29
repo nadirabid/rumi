@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <iostream>
@@ -15,6 +16,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using Json = nlohmann::json;
@@ -77,7 +79,7 @@ Settings settings(const Json& value) {
     if (std::floor(iterations) != iterations) throw Invalid("iterations must be an integer");
     s.iterations = int(iterations);
     double allowance = number(value,"maxTotalSteps",1000,10000000);
-    double workers = number(value,"retentionWorkers",1,4);
+    double workers = number(value,"retentionWorkers",1,16);
     if (std::floor(allowance) != allowance || std::floor(workers) != workers) throw Invalid("Step allowance and worker count must be integers");
     s.maxTotalSteps = int(allowance);
     s.retentionWorkers = int(workers);
@@ -263,7 +265,7 @@ struct World {
     btDiscreteDynamicsWorld world{&dispatcher,&broadphase,&solver,&configuration};
     std::vector<std::unique_ptr<btRigidBody>> bodies;
     std::set<std::size_t> removed;
-    World(std::vector<Body>& definitions,std::size_t fixture,const Settings& s,const State* initial=nullptr,const std::vector<bool>* active=nullptr) {
+    World(std::vector<Body>& definitions,std::size_t fixture,const Settings& s,const State* initial=nullptr,const std::vector<bool>* active=nullptr,const std::vector<bool>* movingGroup=nullptr) {
         btGImpactCollisionAlgorithm::registerAlgorithm(&dispatcher);
         world.setGravity(s.gravity);
         world.getSolverInfo().m_numIterations=s.iterations;
@@ -280,7 +282,15 @@ struct World {
             object->setCenterOfMassTransform(initial?initial->transforms[i]:btTransform(part.basis,part.com));
             if(initial && !fixed) {object->setLinearVelocity(initial->linear[i]);object->setAngularVelocity(initial->angular[i]);}
             object->setActivationState(DISABLE_DEACTIVATION); object->setSleepingThresholds(0,0);
-            if (!active || (*active)[i]) world.addRigidBody(object.get());
+            if (!active || (*active)[i]) {
+                if (movingGroup) {
+                    const int group = (*movingGroup)[i] ? 2 : 1;
+                    const int mask = (*movingGroup)[i] ? 1 : 2;
+                    world.addRigidBody(object.get(), group, mask);
+                } else {
+                    world.addRigidBody(object.get());
+                }
+            }
             else removed.insert(i);
             bodies.push_back(std::move(object));
         }
@@ -551,11 +561,15 @@ std::vector<DisassemblyStep> parseDisassemblySteps(
 struct RouteResult {std::string status,code;Json steps,details;};
 // Sampled reverse-disassembly checks preserve the order of removed physical pieces.
 RouteResult assemblyRoute(std::vector<Body>& definitions,std::size_t fixture,const std::vector<DisassemblyStep>& steps,const Settings& s,int& budget) {
-    std::set<std::size_t> removed;Json complete=Json::array();World world(definitions,fixture,s);
+    std::set<std::size_t> removed;Json complete=Json::array();
+    std::vector<bool> active(definitions.size(),true);
     bool usedExtended=false;
     for(const auto& step:steps) {
         const auto& id=step.partId;
         const auto selected=step.part;
+        std::vector<bool> movingGroup(definitions.size(),false);
+        movingGroup[selected]=true;
+        World world(definitions,fixture,s,nullptr,&active,&movingGroup);
         auto* moving=world.bodies[selected].get();
         auto currentPose=moving->getCenterOfMassTransform();
         const auto restOrigin=currentPose.getOrigin();
@@ -678,7 +692,7 @@ RouteResult assemblyRoute(std::vector<Body>& definitions,std::size_t fixture,con
             for(int axis=0;axis<3;++axis)overlaps &= low[axis]<=otherHigh[axis] && high[axis]>=otherLow[axis];
             if(overlaps)return {"review","assembly_route_unverified",complete,{{"part",id},{"reason","endpoint_not_clear_of_remaining_parts"}}};
         }
-        world.world.removeRigidBody(moving);world.removed.insert(selected);removed.insert(selected);complete.push_back(id);
+        active[selected]=false;removed.insert(selected);complete.push_back(id);
     }
     return {"passed","assembly_route_sampled",complete,{{"sampleSpacingMm",s.assemblyMm},{"sampleSpacingDegrees",s.assemblyDegrees},
         {"scope",usedExtended?"rigid_and_bounded_snap_reverse_disassembly":"translation_only_reverse_disassembly"}}};
@@ -823,10 +837,20 @@ Json evaluate(const Json& request) {
         return true;
     };
     std::vector<std::vector<Body>> workerBodies;
+    auto ensureWorkers=[&](int count) {
+        if(count<=1)return;
+        const int have=int(workerBodies.size());
+        if(have>=count)return;
+        workerBodies.resize(count);
+        std::vector<std::future<std::vector<Body>>> pending;
+        for(int i=have;i<count;++i)pending.push_back(std::async(std::launch::async,[&] {return cloneBodies(bodies);}));
+        for(int i=have;i<count;++i)workerBodies[i]=pending[i-have].get();
+    };
     auto localCluster=[&](std::size_t index,const State& state) {
         std::vector<bool> active(bodies.size(),false);
         active[fixture]=true;
-        const double pad=s.retentionTravel+.005;
+        // Padding each body by half the retention travel plus 1 mm gives a 2 mm+ travel margin between AABBs without pulling distant parts into the cluster.
+        const double pad=s.retentionTravel*0.5+.001;
         std::vector<std::pair<btVector3,btVector3>> boxes(bodies.size());
         for(std::size_t k=0;k<bodies.size();++k) boxes[k]=worldAabb(bodies[k],state.transforms[k],pad);
         std::vector<std::size_t> queue;
@@ -841,63 +865,110 @@ Json evaluate(const Json& request) {
         }
         return active;
     };
-    struct ProbeLoad { btVector3 force, torque; };
-    auto runProbeBatch=[&](std::size_t index,const State& state,const std::vector<ProbeLoad>& batch) {
-        const int workers=s.retentionWorkers;
-        if(workers>1 && workerBodies.empty())
-            for(int i=0;i<workers;++i)workerBodies.push_back(cloneBodies(bodies));
-        const auto active=localCluster(index,state);
+    struct RetentionTask {
+        std::size_t connIndex;
+        std::size_t clusterIndex;
+        btVector3 force, torque;
+        std::string inconclusiveReason;
+    };
+    auto runRetentionSet=[&](const std::vector<std::size_t>& connIndices,const State& state) {
+        std::vector<std::vector<bool>> clusters;
+        std::vector<RetentionTask> tasks;
+        for(std::size_t index : connIndices) {
+            const auto& c=connections[index];
+            if(isFrictionRetainer(c))continue;
+            const auto& child=bodies[c.child];const auto& parent=bodies[c.parent];
+            double inverseMass=1/child.mass+(c.parent==fixture?0:1/parent.mass),mass=1/inverseMass;
+            std::vector<btVector3> translations{c.transverse,c.binormal},rotations{c.transverse,c.binormal};
+            if(c.kind!="prismatic")translations.push_back(c.axis);
+            if(c.kind!="revolute" && !isRotationalRetainer(c))rotations.push_back(c.axis);
+            double force=retentionLoad*mass*s.retentionTravel/(s.retentionDuration*s.retentionDuration);
+            if(force>s.force) {
+                tasks.push_back({index,0,btVector3(0,0,0),btVector3(0,0,0),"force_cap"});
+                break;
+            }
+            const std::size_t clusterIdx=clusters.size();
+            bool torqueCapped=false;
+            std::vector<RetentionTask> connTasks;
+            connTasks.reserve((translations.size()+rotations.size())*2);
+            for(auto axis:translations) {
+                connTasks.push_back({index,clusterIdx,axis*-force,btVector3(0,0,0),""});
+                connTasks.push_back({index,clusterIdx,axis*force,btVector3(0,0,0),""});
+            }
+            for(auto axis:rotations) {
+                auto worldAxis=state.transforms[c.parent].getBasis()*axis;
+                auto childBasis=state.transforms[c.child].getBasis(),parentBasis=state.transforms[c.parent].getBasis();
+                double inverse=worldAxis.dot(childBasis*btMatrix3x3(1/child.moments.x(),0,0,0,1/child.moments.y(),0,0,0,1/child.moments.z())*childBasis.transpose()*worldAxis);
+                if(c.parent!=fixture)inverse+=worldAxis.dot(parentBasis*btMatrix3x3(1/parent.moments.x(),0,0,0,1/parent.moments.y(),0,0,0,1/parent.moments.z())*parentBasis.transpose()*worldAxis);
+                double torque=retentionLoad/inverse*s.retentionTilt/(s.retentionDuration*s.retentionDuration);
+                if(torque>s.torque) {torqueCapped=true;break;}
+                connTasks.push_back({index,clusterIdx,btVector3(0,0,0),axis*-torque,""});
+                connTasks.push_back({index,clusterIdx,btVector3(0,0,0),axis*torque,""});
+            }
+            if(torqueCapped) {
+                tasks.push_back({index,0,btVector3(0,0,0),btVector3(0,0,0),"torque_cap"});
+                break;
+            }
+            clusters.push_back(localCluster(index,state));
+            tasks.insert(tasks.end(),connTasks.begin(),connTasks.end());
+        }
+        if(tasks.empty())return true;
         const int steps=int(std::ceil(s.retentionDuration/s.dt));
-        for(std::size_t start=0;start<batch.size();start+=workers) {
-            const int count=std::min(workers,int(batch.size()-start));
-            auto probe=[&](int offset,std::vector<Body>& geometry) {
-                const auto& item=batch[start+offset];
-                int reserved=budget+offset*steps;
-                return trial(geometry,fixture,connections,s,&state,{},index,
-                    item.force,item.torque,"retention",s.retentionDuration,reserved,&active);
-            };
-            std::vector<Trial> trials;
-            if(workers==1)trials.push_back(probe(0,bodies));
-            else {
-                std::vector<std::future<Trial>> pending;
-                for(int i=0;i<count;++i)pending.push_back(std::async(std::launch::async,[&,i] {return probe(i,workerBodies[i]);}));
-                for(auto& future:pending)trials.push_back(future.get());
-            }
-            // Publish in serial order, including budget failures, independent of worker scheduling.
-            for(auto& t:trials) {
+        const int workers=std::min(s.retentionWorkers,int(tasks.size()));
+        if(workers==1) {
+            for(const auto& task : tasks) {
+                if(!task.inconclusiveReason.empty()) {
+                    finding("probe_inconclusive",connections[task.connIndex].id,"warning",{{"reason",task.inconclusiveReason}});
+                    return false;
+                }
+                int reserved=budget;
+                auto t=trial(bodies,fixture,connections,s,&state,{},task.connIndex,
+                    task.force,task.torque,"retention",s.retentionDuration,reserved,&clusters[task.clusterIndex]);
                 if(budget+steps<=s.maxTotalSteps)budget+=steps;
-                if(!accept(t,index))return false;
+                if(!accept(t,task.connIndex))return false;
             }
+            return true;
+        }
+        ensureWorkers(workers);
+        std::vector<Trial> outcomes(tasks.size());
+        std::atomic<std::size_t> nextTask{0};
+        std::atomic<std::size_t> firstFail{tasks.size()};
+        auto recordFail=[&](std::size_t idx) {
+            std::size_t cur=firstFail.load(std::memory_order_relaxed);
+            while(idx<cur && !firstFail.compare_exchange_weak(cur,idx,std::memory_order_relaxed)) {}
+        };
+        std::vector<std::thread> pool;
+        pool.reserve(workers);
+        for(int w=0;w<workers;++w) {
+            pool.emplace_back([&,w] {
+                auto& geometry=workerBodies[w];
+                for(;;) {
+                    const std::size_t idx=nextTask.fetch_add(1,std::memory_order_relaxed);
+                    if(idx>=firstFail.load(std::memory_order_relaxed))break;
+                    const auto& task=tasks[idx];
+                    if(!task.inconclusiveReason.empty()) {
+                        recordFail(idx);
+                        break;
+                    }
+                    int reserved=budget+int(idx)*steps;
+                    outcomes[idx]=trial(geometry,fixture,connections,s,&state,{},task.connIndex,
+                        task.force,task.torque,"retention",s.retentionDuration,reserved,&clusters[task.clusterIndex]);
+                    if(outcomes[idx].result.at("status")!="passed")recordFail(idx);
+                }
+            });
+        }
+        for(auto& th : pool)th.join();
+        const std::size_t stop=std::min(tasks.size(),firstFail.load(std::memory_order_relaxed)+1);
+        for(std::size_t idx=0;idx<stop;++idx) {
+            const auto& task=tasks[idx];
+            if(!task.inconclusiveReason.empty()) {
+                finding("probe_inconclusive",connections[task.connIndex].id,"warning",{{"reason",task.inconclusiveReason}});
+                return false;
+            }
+            if(budget+steps<=s.maxTotalSteps)budget+=steps;
+            if(!accept(outcomes[idx],task.connIndex))return false;
         }
         return true;
-    };
-    auto retention=[&](std::size_t index,const State& state) {
-        const auto& c=connections[index];
-        if(isFrictionRetainer(c))return true;
-        const auto& child=bodies[c.child];const auto& parent=bodies[c.parent];
-        double inverseMass=1/child.mass+(c.parent==fixture?0:1/parent.mass),mass=1/inverseMass;
-        std::vector<btVector3> translations{c.transverse,c.binormal},rotations{c.transverse,c.binormal};
-        if(c.kind!="prismatic")translations.push_back(c.axis);
-        if(c.kind!="revolute" && !isRotationalRetainer(c))rotations.push_back(c.axis);
-        double force=retentionLoad*mass*s.retentionTravel/(s.retentionDuration*s.retentionDuration);
-        if(force>s.force) {finding("probe_inconclusive",c.id,"warning",{{"reason","force_cap"}});return false;}
-        std::vector<ProbeLoad> batch;
-        batch.reserve((translations.size()+rotations.size())*2);
-        for(auto axis:translations) {
-            batch.push_back({axis*-force,btVector3(0,0,0)});
-            batch.push_back({axis*force,btVector3(0,0,0)});
-        }
-        for(auto axis:rotations) {
-            auto worldAxis=state.transforms[c.parent].getBasis()*axis;
-            auto childBasis=state.transforms[c.child].getBasis(),parentBasis=state.transforms[c.parent].getBasis();
-            double inverse=worldAxis.dot(childBasis*btMatrix3x3(1/child.moments.x(),0,0,0,1/child.moments.y(),0,0,0,1/child.moments.z())*childBasis.transpose()*worldAxis);
-            if(c.parent!=fixture)inverse+=worldAxis.dot(parentBasis*btMatrix3x3(1/parent.moments.x(),0,0,0,1/parent.moments.y(),0,0,0,1/parent.moments.z())*parentBasis.transpose()*worldAxis);
-            double torque=retentionLoad/inverse*s.retentionTilt/(s.retentionDuration*s.retentionDuration);
-            if(torque>s.torque) {finding("probe_inconclusive",c.id,"warning",{{"reason","torque_cap"}});return false;}
-            batch.push_back({btVector3(0,0,0),axis*-torque});
-            batch.push_back({btVector3(0,0,0),axis*torque});
-        }
-        return runProbeBatch(index,state,batch);
     };
     auto subtreeOf=[&](std::size_t rootBody) {
         std::vector<std::size_t> order;
@@ -917,10 +988,114 @@ Json evaluate(const Json& request) {
         nominalState.linear.push_back(btVector3(0,0,0));
         nominalState.angular.push_back(btVector3(0,0,0));
     }
+    bool routeOk=true, routeChecked=false;
+    Json routeSteps=Json::array();
     if(simulate) {
         auto rest=trial(bodies,fixture,connections,s,nullptr,{},connections.size(),{0,0,0},{0,0,0},"rest",s.restDuration,budget);
         simulate=accept(rest,connections.size());
-        for(std::size_t i=0;i<connections.size()&&simulate;++i)simulate=retention(i,rest.finalState);
+        // Run cheap geometric disassembly checks before expensive dynamic retention probes when full budget is available.
+        if(simulate && fullBudget && mode=="separate" && !disassemblySteps.empty()) {
+            auto route=assemblyRoute(bodies,fixture,disassemblySteps,s,budget);routeSteps=route.steps;routeChecked=true;
+            if(route.status!="passed") {routeOk=false;finding(route.code,"",route.status=="needs_repair"?"error":"warning",route.details);simulate=false;}
+        }
+        struct KinSweep {
+            std::vector<double> targets;
+            double sweepMaxDepth=0, blockedValue=0;
+            bool needsDynamic=false, kinBlocked=false, belowTolerance=false;
+            Penetration kinCollision;
+            std::vector<std::pair<btVector3,btVector3>> sweptBoxes;
+        };
+        std::map<std::pair<std::size_t,int>,KinSweep> sweepCache;
+        auto runKinSweep=[&](std::size_t i,double endpoint) {
+            const auto& c=connections[i];
+            const auto [sub,subMask]=subtreeOf(c.child);
+            const auto parentTr=nominalState.transforms[c.parent];
+            const btVector3 worldPivot=parentTr*c.parentPivot;
+            const btVector3 worldAxis=(parentTr.getBasis()*c.axis).normalized();
+            auto deltaTransform=[&](double q) {
+                if(c.kind=="revolute") {
+                    btMatrix3x3 rot(btQuaternion(worldAxis,q));
+                    return btTransform(rot,worldPivot-rot*worldPivot);
+                }
+                return btTransform(btMatrix3x3::getIdentity(),worldAxis*q);
+            };
+            KinSweep out;
+            double tolerance=c.kind=="revolute"?s.angularTolerance:s.linearTolerance;
+            if(std::abs(endpoint)<=tolerance) {out.belowTolerance=true;return out;}
+            const int samples=int(std::ceil(std::abs(endpoint)/(c.kind=="revolute"?s.movementDegrees*pi/180:s.movementMm*.001)));
+            for(int n=1;n<=samples;++n)out.targets.push_back(endpoint*n/samples);
+            out.targets.push_back(0);
+            const double fineStep=c.kind=="revolute"?std::min(5.0,s.movementDegrees)*pi/180:std::min(1.0,s.movementMm)*.001;
+            const int fineSamples=std::max(samples,int(std::ceil(std::abs(endpoint)/fineStep)));
+            World kinWorld(bodies,fixture,s,&nominalState,nullptr,&subMask);
+            out.sweptBoxes.assign(sub.size(),{btVector3(1e30,1e30,1e30),btVector3(-1e30,-1e30,-1e30)});
+            for(int n=0;n<=fineSamples;++n) {
+                const double q=endpoint*double(n)/fineSamples;
+                const btTransform dT=deltaTransform(q);
+                for(std::size_t sIdx=0;sIdx<sub.size();++sIdx) {
+                    const std::size_t idx=sub[sIdx];
+                    const btTransform pose=dT*nominalState.transforms[idx];
+                    kinWorld.bodies[idx]->setCenterOfMassTransform(pose);
+                    kinWorld.world.updateSingleAabb(kinWorld.bodies[idx].get());
+                    const auto box=worldAabb(bodies[idx],pose,s.retentionTravel*0.5+.001);
+                    out.sweptBoxes[sIdx].first.setMin(box.first);
+                    out.sweptBoxes[sIdx].second.setMax(box.second);
+                }
+                kinWorld.world.performDiscreteCollisionDetection();
+                double stepDepth=0;
+                const btPersistentManifold* deepest=nullptr;
+                const btManifoldPoint* deepestPt=nullptr;
+                for(int mIdx=0;mIdx<kinWorld.dispatcher.getNumManifolds();++mIdx) {
+                    const auto* manifold=kinWorld.dispatcher.getManifoldByIndexInternal(mIdx);
+                    const int b0=manifold->getBody0()->getUserIndex(), b1=manifold->getBody1()->getUserIndex();
+                    if(subMask[b0]==subMask[b1]) continue;
+                    for(int ptIdx=0;ptIdx<manifold->getNumContacts();++ptIdx) {
+                        const auto& pt=manifold->getContactPoint(ptIdx);
+                        const double depth=-pt.getDistance();
+                        if(depth>stepDepth) { stepDepth=depth; deepest=manifold; deepestPt=&pt; }
+                    }
+                }
+                out.sweepMaxDepth=std::max(out.sweepMaxDepth,stepDepth);
+                if(deepest && stepDepth>s.penetration) {
+                    const int b0=deepest->getBody0()->getUserIndex(), b1=deepest->getBody1()->getUserIndex();
+                    const int otherBody=subMask[b0]?b1:b0;
+                    if(isMovingChild[otherBody]) {
+                        out.needsDynamic=true;
+                        break;
+                    }
+                    out.kinBlocked=true;
+                    out.blockedValue=q;
+                    out.kinCollision.depth=stepDepth;
+                    out.kinCollision.bodies={b0,b1};
+                    out.kinCollision.position=(deepestPt->getPositionWorldOnA()+deepestPt->getPositionWorldOnB())*.5;
+                    break;
+                }
+            }
+            return out;
+        };
+        // Pre-run fast kinematic collision sweeps before dynamic retention probes so static range blocks fail in seconds.
+        if(simulate && fullBudget) {
+            for(std::size_t i=0;i<connections.size()&&simulate;++i) {
+                const auto& c=connections[i];if(c.kind=="fixed")continue;
+                const double endpoints[2]={c.low,c.high};
+                for(int ep=0;ep<2&&simulate;++ep)if(endpoints[ep]!=0) {
+                    auto sw=runKinSweep(i,endpoints[ep]);
+                    if(sw.belowTolerance) {finding("probe_inconclusive",c.id,"warning",{{"reason","movement_below_tolerance"}});simulate=false;break;}
+                    if(sw.kinBlocked) {
+                        const double scale=c.kind=="revolute"?180/pi:1000;
+                        Trial fail{{{"kind","movement"},{"status","needs_repair"},{"code","excessive_penetration"},
+                            {"durationSeconds",0.0},{"actual",Json{{c.id,sw.blockedValue*scale}}},
+                            {"maxPivotDriftMm",0.0},{"maxOffAxisDegrees",0.0},{"maxPenetrationMm",sw.kinCollision.depth*1000},
+                            {"retentionTravelMm",s.retentionTravel*1000},{"maxForceN",0.0},{"maxTorqueNm",0.0},
+                            {"collision",sw.kinCollision.diagnostic(bodies)},{"connection",c.id}},State{}};
+                        accept(fail,i);
+                        simulate=false;break;
+                    }
+                    sweepCache.emplace(std::pair{i,ep},std::move(sw));
+                }
+            }
+        }
+        if(simulate)simulate=runRetentionSet(allConnections,rest.finalState);
         if(!fullBudget)simulate=false;
         for(std::size_t i=0;i<connections.size()&&simulate;++i) {
             const auto& c=connections[i];if(c.kind=="fixed")continue;
@@ -935,110 +1110,57 @@ Json evaluate(const Json& request) {
                 }
                 return btTransform(btMatrix3x3::getIdentity(),worldAxis*q);
             };
-            for(double endpoint:{c.low,c.high})if(endpoint!=0&&simulate) {
-                double tolerance=c.kind=="revolute"?s.angularTolerance:s.linearTolerance;
-                if(std::abs(endpoint)<=tolerance) {finding("probe_inconclusive",c.id,"warning",{{"reason","movement_below_tolerance"}});simulate=false;break;}
-                const int samples=int(std::ceil(std::abs(endpoint)/(c.kind=="revolute"?s.movementDegrees*pi/180:s.movementMm*.001)));
-                std::vector<double> targets;for(int n=1;n<=samples;++n)targets.push_back(endpoint*n/samples);targets.push_back(0);
-                // Try fast kinematic collision sweep along the declared joint range first.
-                // Fall back to dynamic Bullet only if the swept subtree contacts another free moving part (e.g. meshing gears).
-                const double fineStep=c.kind=="revolute"?std::min(5.0,s.movementDegrees)*pi/180:std::min(1.0,s.movementMm)*.001;
-                const int fineSamples=std::max(samples,int(std::ceil(std::abs(endpoint)/fineStep)));
-                World kinWorld(bodies,fixture,s,&nominalState);
-                double sweepMaxDepth=0;
-                bool needsDynamic=false, kinBlocked=false;
-                Penetration kinCollision;
-                double blockedValue=0;
-                btVector3 sweptMin(1e30,1e30,1e30), sweptMax(-1e30,-1e30,-1e30);
-                for(int n=0;n<=fineSamples;++n) {
-                    const double q=endpoint*double(n)/fineSamples;
-                    const btTransform dT=deltaTransform(q);
-                    for(std::size_t idx:sub) {
-                        const btTransform pose=dT*nominalState.transforms[idx];
-                        kinWorld.bodies[idx]->setCenterOfMassTransform(pose);
-                        kinWorld.world.updateSingleAabb(kinWorld.bodies[idx].get());
-                        const auto box=worldAabb(bodies[idx],pose,s.retentionTravel+.005);
-                        sweptMin.setMin(box.first); sweptMax.setMax(box.second);
-                    }
-                    kinWorld.world.performDiscreteCollisionDetection();
-                    double stepDepth=0;
-                    const btPersistentManifold* deepest=nullptr;
-                    const btManifoldPoint* deepestPt=nullptr;
-                    for(int mIdx=0;mIdx<kinWorld.dispatcher.getNumManifolds();++mIdx) {
-                        const auto* manifold=kinWorld.dispatcher.getManifoldByIndexInternal(mIdx);
-                        const int b0=manifold->getBody0()->getUserIndex(), b1=manifold->getBody1()->getUserIndex();
-                        if(subMask[b0]==subMask[b1]) continue;
-                        for(int ptIdx=0;ptIdx<manifold->getNumContacts();++ptIdx) {
-                            const auto& pt=manifold->getContactPoint(ptIdx);
-                            const double depth=-pt.getDistance();
-                            if(depth>stepDepth) { stepDepth=depth; deepest=manifold; deepestPt=&pt; }
-                        }
-                    }
-                    sweepMaxDepth=std::max(sweepMaxDepth,stepDepth);
-                    if(deepest && stepDepth>s.penetration) {
-                        const int b0=deepest->getBody0()->getUserIndex(), b1=deepest->getBody1()->getUserIndex();
-                        const int otherBody=subMask[b0]?b1:b0;
-                        if(isMovingChild[otherBody]) {
-                            needsDynamic=true;
-                            break;
-                        }
-                        kinBlocked=true;
-                        blockedValue=q;
-                        kinCollision.depth=stepDepth;
-                        kinCollision.bodies={b0,b1};
-                        kinCollision.position=(deepestPt->getPositionWorldOnA()+deepestPt->getPositionWorldOnB())*.5;
-                        break;
-                    }
-                }
-                if(needsDynamic) {
+            const double endpoints[2]={c.low,c.high};
+            for(int ep=0;ep<2&&simulate;++ep)if(endpoints[ep]!=0) {
+                const double endpoint=endpoints[ep];
+                const auto& sw=sweepCache.at({i,ep});
+                const int samples=int(sw.targets.size())-1;
+                if(sw.needsDynamic) {
                     State state=rest.finalState;
-                    for(std::size_t step=0;step<targets.size();++step) {
-                        const double target=targets[step];
+                    for(std::size_t step=0;step<sw.targets.size();++step) {
+                        const double target=sw.targets[step];
                         auto movement=trial(bodies,fixture,connections,s,&state,{{i,target}},connections.size(),{0,0,0},{0,0,0},"movement",s.duration,budget);
                         if(!accept(movement,i)){simulate=false;break;}
                         state=movement.finalState;
                         const bool endpointPose=int(step)==samples-1;
-                        if(endpointPose) {
-                            for(std::size_t other=0;other<connections.size();++other)
-                                if(!retention(other,state)){simulate=false;break;}
-                        }
+                        if(endpointPose && !runRetentionSet(allConnections,state)) {simulate=false;break;}
                         if(!simulate)break;
                     }
-                } else if(kinBlocked) {
-                    const double scale=c.kind=="revolute"?180/pi:1000;
-                    Trial fail{{{"kind","movement"},{"status","needs_repair"},{"code","excessive_penetration"},
-                        {"durationSeconds",0.0},{"actual",Json{{c.id,blockedValue*scale}}},
-                        {"maxPivotDriftMm",0.0},{"maxOffAxisDegrees",0.0},{"maxPenetrationMm",kinCollision.depth*1000},
-                        {"retentionTravelMm",s.retentionTravel*1000},{"maxForceN",0.0},{"maxTorqueNm",0.0},
-                        {"collision",kinCollision.diagnostic(bodies)},{"connection",c.id}},State{}};
-                    accept(fail,i);
-                    simulate=false;
                 } else {
                     const double scale=c.kind=="revolute"?180/pi:1000;
-                    for(const double target:targets) {
+                    for(const double target:sw.targets) {
                         Trial passed{{{"kind","movement"},{"status","passed"},{"code","probe_passed"},
                             {"durationSeconds",0.0},{"actual",Json{{c.id,target*scale}}},
-                            {"maxPivotDriftMm",0.0},{"maxOffAxisDegrees",0.0},{"maxPenetrationMm",sweepMaxDepth*1000},
+                            {"maxPivotDriftMm",0.0},{"maxOffAxisDegrees",0.0},{"maxPenetrationMm",sw.sweepMaxDepth*1000},
                             {"retentionTravelMm",s.retentionTravel*1000},{"maxForceN",0.0},{"maxTorqueNm",0.0}},State{}};
                         accept(passed,i);
                     }
-                    // Verify retention at the endpoint pose for the moved connection and any spatially affected neighbor.
+                    // Verify retention at the endpoint pose for the moved connection and any connection whose contact or gravity frame changed.
                     // For a full-turn revolute joint (e.g. [-180, +180]), c.high is physically identical to c.low.
-                    const bool duplicateFullTurnPose=c.kind=="revolute" && endpoint==c.high && c.low!=0
+                    const bool duplicateFullTurnPose=c.kind=="revolute" && ep==1 && c.low!=0
                         && std::abs((c.high-c.low)-2*pi)<1e-6;
                     if(!duplicateFullTurnPose) {
                         State endpointState=nominalState;
                         const btTransform endT=deltaTransform(endpoint);
                         for(std::size_t idx:sub) endpointState.transforms[idx]=endT*nominalState.transforms[idx];
                         endpointState.angles[i]=endpoint;
-                        const std::pair<btVector3,btVector3> sweptBox{sweptMin,sweptMax};
-                        for(std::size_t other=0;other<connections.size()&&simulate;++other) {
-                            if(other==i) { simulate=retention(other,endpointState); continue; }
+                        const bool gravityRotated=s.gravity.length2()>0
+                            && (endT.getBasis()*s.gravity-s.gravity).length2()>1e-12;
+                        std::vector<std::size_t> endpointConns;
+                        for(std::size_t other=0;other<connections.size();++other) {
+                            if(other==i) { endpointConns.push_back(other); continue; }
                             const auto& oc=connections[other];
-                            const bool childNear=aabbOverlap(sweptBox,worldAabb(bodies[oc.child],endpointState.transforms[oc.child],0));
-                            const bool parentNear=oc.parent!=fixture && aabbOverlap(sweptBox,worldAabb(bodies[oc.parent],endpointState.transforms[oc.parent],0));
-                            if(childNear||parentNear) simulate=retention(other,endpointState);
+                            if(subMask[oc.child]) {
+                                // Rigidly moved subtree: relative geometry is unchanged; only re-test if gravity direction rotated.
+                                if(gravityRotated) endpointConns.push_back(other);
+                                continue;
+                            }
+                            const auto childBox=worldAabb(bodies[oc.child],endpointState.transforms[oc.child],0);
+                            if(std::any_of(sw.sweptBoxes.begin(),sw.sweptBoxes.end(),[&](const auto& box){return aabbOverlap(box,childBox);})) {
+                                endpointConns.push_back(other);
+                            }
                         }
+                        simulate=runRetentionSet(endpointConns,endpointState);
                     }
                 }
             }
@@ -1050,16 +1172,15 @@ Json evaluate(const Json& request) {
                 if(!accept(t,connections.size())){complete=false;simulate=false;break;}state=t.finalState;
                 const bool lastWaypoint=&target==&points.back();
                 const auto driven=drivenAt(points,std::size_t(&target-&points[0]));
-                for(std::size_t i=0;i<connections.size();++i)if((lastWaypoint||std::count(driven.begin(),driven.end(),i))&&!retention(i,state)){complete=false;simulate=false;break;}
-                if(!complete)break;
+                std::vector<std::size_t> seqConns;
+                for(std::size_t i=0;i<connections.size();++i)if(lastWaypoint||std::count(driven.begin(),driven.end(),i))seqConns.push_back(i);
+                if(!runRetentionSet(seqConns,state)){complete=false;simulate=false;break;}
             }
             if(complete)completedSequences.push_back(id);
         }
     }
-    bool routeOk=true;
-    Json routeSteps=Json::array();
     // Declared removal steps are checked; without them the probes alone decide verification.
-    if(mode=="separate" && simulate && !disassemblySteps.empty()) {
+    if(mode=="separate" && simulate && !routeChecked && !disassemblySteps.empty()) {
         auto route=assemblyRoute(bodies,fixture,disassemblySteps,s,budget);routeSteps=route.steps;
         if(route.status!="passed") {routeOk=false;finding(route.code,"",route.status=="needs_repair"?"error":"warning",route.details);}
     }

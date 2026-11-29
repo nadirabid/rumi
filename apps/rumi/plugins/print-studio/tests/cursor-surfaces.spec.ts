@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest'
 import { createHighlight } from '../viewer/viewport/highlight.js'
 import { createSurfaceIndex } from '../viewer/viewport/surfaces.js'
 import { normalizeSelection } from '../viewer/highlight.js'
-import { cursorMeshSnapshot } from '../viewer/viewport/cursor-geometry.js'
+import { cursorMeshSnapshot, namedRegionMeshSnapshot } from '../viewer/viewport/cursor-geometry.js'
 import { parseStl } from '../viewer/stl.js'
 import { createNamedRegionIndex, createNamedRegionVisual } from '../viewer/viewport/named-regions.js'
 
@@ -72,7 +72,9 @@ it('selects the nearest visible indexed triangle using its material group and si
 it('retains a captured selection in a cursor snapshot and rejects malformed references', () => {
   const selection = { partPath: ['helmet', 'faceplate'], surfaceId: 5, mode: 'surface' }
   expect(normalizeSelection(selection)).toEqual(selection)
+  expect(normalizeSelection({ ...selection, mode: 'named' })).toEqual({ ...selection, mode: 'named' })
   expect(() => normalizeSelection({ ...selection, surfaceId: -1 })).toThrow()
+  expect(() => normalizeSelection({ ...selection, mode: 'unknown' })).toThrow()
 })
 
 it('picks and draws the same named faces with viewer placement', () => {
@@ -150,6 +152,12 @@ it('picks progressively narrower named surfaces as they become large enough to t
     }
     expect(index.get('bad-detail')).toBeUndefined()
     expect(index.get('seam')?.region.id).toBe('seam')
+    expect(index.get('seam-face')?.path).toEqual([
+      { id: 'wall', name: 'wall' },
+      { id: 'rim', name: 'rim' },
+      { id: 'seam', name: 'seam' },
+      { id: 'seam-face', name: 'seam-face' },
+    ])
     expect(pick(250)).toBe('wall')
     expect(pick(100)).toBe('rim')
     expect(pick(20)).toBe('seam')
@@ -199,6 +207,42 @@ it('exports the exact connected surface and the whole part in their saved coordi
       ...selected, 4, 5, 7, 0, 9, 7, 0, 5, 7,
     ])
   } finally { geometry.dispose(); posed.geometry.dispose(); material.dispose() }
+})
+
+it('exports multi-part named surface triangles in saved model coordinates and reports empty selection for curves', () => {
+  const leftGeo = new THREE.BufferGeometry()
+  leftGeo.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1, 2, 0, 1, 0, 2, 1], 3))
+  const rightGeo = new THREE.BufferGeometry()
+  rightGeo.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0, 3, 0, 0, 0, 3, 0], 3))
+  const material = new THREE.MeshBasicMaterial()
+  const left = new THREE.Mesh(leftGeo, material)
+  left.name = 'Left'
+  left.position.set(1, 2, 3)
+  left.scale.x = -1
+  const right = new THREE.Mesh(rightGeo, material)
+  right.name = 'Right'
+  right.position.set(10, 0, 0)
+  const placement = new THREE.Group()
+  placement.position.set(100, 200, 300)
+  placement.scale.setScalar(4)
+  placement.add(left, right)
+  try {
+    const index = createNamedRegionIndex(placement, placement, [
+      { id: 'grips', name: 'Grips', location: { kind: 'surface', parts: [
+        { partPath: ['Left'], faceRanges: [[0, 1]] },
+        { partPath: ['Right'] },
+      ] } },
+      { id: 'hinge-axis', name: 'Hinge axis', location: { kind: 'curve', points: [[0, 0, 0], [5, 0, 0]], closed: false } },
+    ])
+    const surfaceEntry = index.get('grips')!
+    const exported = cursorMeshSnapshot({ named: surfaceEntry }, left, placement, 'named')
+    expect(exported).toHaveProperty('meshStl')
+    expect([...parseStl(Buffer.from(exported.meshStl!, 'base64'))]).toEqual([
+      1, 2, 3, 1, 4, 3, -1, 2, 3,
+      10, 0, 0, 13, 0, 0, 10, 3, 0,
+    ])
+    expect(namedRegionMeshSnapshot(index.get('hinge-axis'), placement)).toEqual({ meshUnavailable: 'empty_selection' })
+  } finally { leftGeo.dispose(); rightGeo.dispose(); material.dispose() }
 })
 
 it('exports patch faces across shared edges and restricts edge mode to nearby boundaries', () => {

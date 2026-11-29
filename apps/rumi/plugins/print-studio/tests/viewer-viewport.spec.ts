@@ -3,6 +3,8 @@ import { afterEach, expect, it, vi } from 'vitest'
 import * as THREE from 'three'
 import { createViewport } from '../viewer/viewport/index.js'
 import { createRegionPicker } from '../viewer/viewport/region-marker.js'
+import { validateCursorSnapshot } from '../viewer/cursor.js'
+import { parseStl } from '../viewer/stl.js'
 import { robotUsd } from './fixtures/robot-usd.js'
 import { generateStl } from '../viewer/generation/export.js'
 
@@ -481,13 +483,150 @@ it('changes a named hover on camera zoom while retaining a pinned selection', as
     pointAt(350)
     cameraChanged()
     expect(onRegionMarker.mock.lastCall[0].name).toBe('Panel')
-    expect(viewport.captureCursor()).toEqual({ status: 'viewer_unavailable', reason: 'named_regions' })
+    const captured = viewport.captureCursor()
+    expect(captured).toMatchObject({
+      status: 'captured',
+      region: {
+        objectId: null,
+        partPath: ['Model', 'design'],
+        selection: { partPath: ['Model', 'design'], mode: 'named' },
+        namedRegion: {
+          id: 'panel', name: 'Panel', kind: 'surface',
+          path: [{ id: 'shell', name: 'Shell' }, { id: 'panel', name: 'Panel' }],
+        },
+      },
+    })
+    expect(parseStl(Buffer.from(captured.meshStl, 'base64'))).toHaveLength(18)
+    expect(validateCursorSnapshot(captured).status).toBe('captured')
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true })
+    expect(viewport.captureCursor()).toMatchObject({
+      status: 'captured',
+      region: { namedRegion: { id: 'panel', name: 'Panel', kind: 'surface' } },
+    })
+    Object.defineProperty(document, 'hidden', { value: false })
     listener('pointerdown')(pointer)
     listener('pointerup')(pointer)
     expect(onRegionMarker.mock.lastCall[0].name).toBe('Shell')
     await viewport.applyDesign({ ...spec, highlight: { id: 'show-panel', regionId: panel.id, regionMapKey: 'nested' } }, null)
     expect(viewport.renderedHighlight()).toBe('show-panel')
   } finally { viewport.dispose() }
+})
+
+it('captures curve and point named regions in model-local coordinates without a mesh export', async () => {
+  const viewport = createViewport(container(), vi.fn())
+  vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1))
+  vi.stubGlobal('cancelAnimationFrame', vi.fn())
+  try {
+    const transform = { scale: 2, rotate: { x: 0, y: 0, z: 0 }, position: { x: 10, y: 20, z: 0 } }
+    const curve = { id: 'edge-curve', name: 'Edge curve', location: { kind: 'curve', points: [[20, 0, 5], [30, 0, 5]], closed: false } }
+    const pivot = { id: 'hinge-pivot', name: 'Hinge pivot', location: { kind: 'point', point: [25, 10, 5] } }
+    const spec = {
+      format: 'usd', path: '/model.usda', revision: 1, url: await boxUrl(10, 10, 10), transform,
+      regionMap: { key: 'guides', regions: [curve, pivot] },
+    }
+    await viewport.applyDesign(spec, null)
+    state.resize()
+    viewport.setCursorMode('named')
+    const camera = state.renderer.render.mock.calls.at(-1)[1]
+    const listener = (name: string) => state.renderer.domElement.addEventListener.mock.calls.find(([event]) => event === name)[1]
+    const pointer = { clientX: 200, clientY: 150, pointerType: 'mouse', button: 0, isPrimary: true, pointerId: 1 }
+    let root = rendered().getObjectByName('design')
+    while (!root.userData.rumiCoordinateFrame) root = root.parent
+    while (root.parent?.userData.rumiCoordinateFrame) root = root.parent
+    root = root.parent
+
+    const aimAt = (localPoint: number[]) => {
+      const world = new THREE.Vector3(...localPoint).applyMatrix4(root.matrixWorld)
+      camera.position.copy(world).add(new THREE.Vector3(0, 0, 60))
+      camera.up.set(0, 1, 0)
+      camera.lookAt(world)
+      camera.updateMatrixWorld(true)
+      return world
+    }
+
+    const curveWorld = aimAt([25, 0, 5])
+    listener('pointermove')(pointer)
+    const curveCapture = viewport.captureCursor()
+    expect(curveCapture).toMatchObject({
+      status: 'captured',
+      meshUnavailable: 'empty_selection',
+      region: {
+        objectId: null, partPath: [], faceIndex: null, modelLocalBlob: null,
+        namedRegion: { id: 'edge-curve', name: 'Edge curve', kind: 'curve', path: [{ id: 'edge-curve', name: 'Edge curve' }] },
+      },
+    })
+    expect(curveCapture.region).not.toHaveProperty('selection')
+    expect(new THREE.Vector3(...curveCapture.region.worldPoint).distanceTo(curveWorld)).toBeLessThan(1e-4)
+    expect(new THREE.Vector3(...curveCapture.region.modelLocalPoint).distanceTo(new THREE.Vector3(25, 0, 5))).toBeLessThan(1e-4)
+    expect(validateCursorSnapshot(curveCapture).status).toBe('captured')
+
+    const pivotWorld = aimAt([25, 10, 5])
+    listener('pointerdown')(pointer)
+    listener('pointerup')(pointer)
+    const pivotCapture = viewport.captureCursor()
+    expect(pivotCapture).toMatchObject({
+      status: 'captured',
+      meshUnavailable: 'empty_selection',
+      region: {
+        objectId: null, partPath: [], faceIndex: null, modelLocalBlob: null,
+        namedRegion: { id: 'hinge-pivot', name: 'Hinge pivot', kind: 'point', path: [{ id: 'hinge-pivot', name: 'Hinge pivot' }] },
+      },
+    })
+    expect(pivotCapture.region).not.toHaveProperty('selection')
+    expect(new THREE.Vector3(...pivotCapture.region.worldPoint).distanceTo(pivotWorld)).toBeLessThan(1e-4)
+    expect(new THREE.Vector3(...pivotCapture.region.modelLocalPoint).distanceTo(new THREE.Vector3(25, 10, 5))).toBeLessThan(1e-4)
+    expect(validateCursorSnapshot(pivotCapture).status).toBe('captured')
+  } finally { viewport.dispose() }
+})
+
+it('captures a pinned surface named region in saved coordinates while movement preview poses the part', async () => {
+  const viewport = createViewport(container(), vi.fn())
+  vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1))
+  vi.stubGlobal('cancelAnimationFrame', vi.fn())
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(robotUsd())))
+  const doorRegion = { id: 'door-leaf', name: 'Door leaf', location: { kind: 'surface', parts: [{ partPath: ['Model', 'Door'] }] } }
+  const spec = {
+    revision: 1, path: 'models/car/model.usda', format: 'usd', url: 'https://example.test/model.usda', transform: {},
+    regionMap: { key: 'car', regions: [doorRegion] },
+  }
+  try {
+    await viewport.applyDesign(spec, null)
+    await viewport.applyShape(null)
+    state.resize()
+    viewport.setCursorMode('named')
+    const door = rendered().getObjectByName('Door')
+    const camera = state.renderer.render.mock.calls.at(-1)[1]
+    const center = new THREE.Box3().setFromObject(door).getCenter(new THREE.Vector3())
+    camera.position.copy(center).add(new THREE.Vector3(0, 0, 100))
+    camera.up.set(0, 1, 0); camera.lookAt(center); camera.updateMatrixWorld(true)
+    const listener = (event: string) => state.renderer.domElement.addEventListener.mock.calls.find(([name]) => name === event)[1]
+    const click = { isPrimary: true, button: 0, pointerId: 1, pointerType: 'mouse', clientX: 200, clientY: 150 }
+    listener('pointerdown')(click)
+    listener('pointerup')(click)
+    const atRest = viewport.captureCursor()
+    expect(atRest).toMatchObject({
+      status: 'captured',
+      region: {
+        partPath: ['Model', 'Door'],
+        selection: { partPath: ['Model', 'Door'], mode: 'named' },
+        namedRegion: { id: 'door-leaf', name: 'Door leaf', kind: 'surface', path: [{ id: 'door-leaf', name: 'Door leaf' }] },
+      },
+    })
+    viewport.updateMotion({ joint0: 60 })
+    const posed = viewport.captureCursor()
+    expect(posed).toMatchObject({
+      status: 'captured',
+      region: {
+        partPath: ['Model', 'Door'],
+        selection: { partPath: ['Model', 'Door'], mode: 'named' },
+        namedRegion: { id: 'door-leaf', name: 'Door leaf', kind: 'surface', path: [{ id: 'door-leaf', name: 'Door leaf' }] },
+      },
+    })
+    expect(posed.region.worldPoint).not.toEqual(atRest.region.worldPoint)
+    expect(new THREE.Vector3(...posed.region.modelLocalPoint).distanceTo(new THREE.Vector3(...atRest.region.modelLocalPoint))).toBeLessThan(1e-6)
+    expect(posed.meshStl).toBe(atRest.meshStl)
+    expect(validateCursorSnapshot(posed).status).toBe('captured')
+  } finally { await viewport.dispose() }
 })
 
 it('pins each cursor mode at the click and resumes hover after the next click', async () => {
@@ -869,5 +1008,91 @@ it('retries a failed load when an explicit reload keeps the same URL', async () 
     await expect(viewport.applyDesign(spec, null)).rejects.toThrow('Connection interrupted')
     await expect(viewport.applyDesign({ ...spec, renderRequest: 'retry' }, null)).resolves.toBeTruthy()
     expect(fetch).toHaveBeenCalledTimes(2)
+  } finally { viewport.dispose() }
+})
+
+it('refines zoomed leaf named regions into clipped sub-cells, supports Shift-click multi-pin, and highlights sub-regions', async () => {
+  const onRegionMarker = vi.fn()
+  const viewport = createViewport(container(), vi.fn(), vi.fn(), undefined, undefined, onRegionMarker)
+  vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1))
+  vi.stubGlobal('cancelAnimationFrame', vi.fn())
+  try {
+    const hood = { id: 'front-hood', name: 'Front hood', location: { kind: 'surface', parts: [{ partPath: ['Model', 'hood'] }] } }
+    const spec = {
+      format: 'usd', path: '/model.usda', revision: 1, url: await boxUrl(40, 40, 20, 'hood'), transform: {},
+      regionMap: { key: 'kart', regions: [hood] },
+    }
+    await viewport.applyDesign(spec, null)
+    state.resize()
+    viewport.setCursorMode('named')
+    const mesh = rendered().getObjectByName('hood')
+    const center = new THREE.Box3().setFromObject(mesh).getCenter(new THREE.Vector3())
+    const camera = state.renderer.render.mock.calls.at(-1)[1]
+    const listener = (name: string) => state.renderer.domElement.addEventListener.mock.calls.find(([event]) => event === name)[1]
+    const pointAt = (offset: THREE.Vector3, distance: number) => {
+      const look = center.clone().add(offset)
+      camera.position.copy(look).add(new THREE.Vector3(0, 0, distance))
+      camera.up.set(0, 1, 0)
+      camera.lookAt(look)
+      camera.updateMatrixWorld(true)
+    }
+    const pointer = { clientX: 200, clientY: 150, pointerType: 'mouse', button: 0, isPrimary: true, pointerId: 1 }
+
+    // Zoom close onto upper-right corner of top face (z = +10, x = +15, y = +15).
+    pointAt(new THREE.Vector3(15, 15, 10), 45)
+    listener('pointerdown')(pointer)
+    listener('pointerup')(pointer)
+    expect(onRegionMarker.mock.lastCall[0].name).toContain('Front hood')
+    expect(onRegionMarker.mock.lastCall[0].name).toContain('upper-right')
+
+    const single = viewport.captureCursor()
+    expect(single.status).toBe('captured')
+    expect(single.region.surfaceNormal).toEqual([0, 0, 1])
+    expect(single.region.subRegion).toMatchObject({ level: 'subcell', depth: 2 })
+    expect(single.region.subRegion.address).toMatch(/^front-hood\/s\d+\//)
+    expect(validateCursorSnapshot(single).status).toBe('captured')
+    const singleTris = parseStl(Buffer.from(single.meshStl, 'base64'))
+    expect(singleTris.length).toBeGreaterThan(0)
+
+    // Shift-click a second corner (-15, 15, 10) to build a 2-pin selection.
+    pointAt(new THREE.Vector3(-15, 15, 10), 45)
+    listener('pointerdown')({ ...pointer, shiftKey: true })
+    listener('pointerup')({ ...pointer, shiftKey: true })
+    expect(onRegionMarker.mock.lastCall[0].name).toContain('(2)')
+
+    const multi = viewport.captureCursor()
+    expect(multi.status).toBe('captured')
+    expect(multi.pins).toHaveLength(2)
+    expect(multi.pins[0].index).toBe(1)
+    expect(multi.pins[1].index).toBe(2)
+    expect(multi.pins[0].subRegion.address).not.toBe(multi.pins[1].subRegion.address)
+    expect(parseStl(Buffer.from(multi.meshStl, 'base64')).length).toBeGreaterThan(singleTris.length)
+    expect(validateCursorSnapshot(multi).status).toBe('captured')
+
+    // Plain click releases all pins.
+    listener('pointerdown')(pointer)
+    listener('pointerup')(pointer)
+    expect(viewport.captureCursor().pins).toBeUndefined()
+
+    // Instant agent sub-region highlight works for both exact address and directional shorthand.
+    await viewport.applyDesign({
+      ...spec,
+      highlight: { id: 'sub-addr', regionId: 'front-hood', regionMapKey: 'kart', subRegion: single.region.subRegion.address, regionName: 'Front hood corner' },
+    }, null)
+    expect(viewport.renderedHighlight()).toBe('sub-addr')
+
+    await viewport.applyDesign({
+      ...spec,
+      highlight: { id: 'sub-dir', regionId: 'front-hood', regionMapKey: 'kart', subRegion: 'upper-left', regionName: 'Front hood upper-left' },
+    }, null)
+    expect(viewport.renderedHighlight()).toBe('sub-dir')
+
+    // Unresolvable facet address reports region_unavailable instead of rendered.
+    await viewport.applyDesign({
+      ...spec,
+      highlight: { id: 'sub-bad', regionId: 'front-hood', regionMapKey: 'kart', subRegion: 'b999/01' },
+    }, null)
+    expect(viewport.renderedHighlight()).toBeNull()
+    expect(viewport.highlightBlockedBy()).toBe('region_unavailable')
   } finally { viewport.dispose() }
 })

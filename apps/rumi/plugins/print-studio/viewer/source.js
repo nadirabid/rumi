@@ -9,6 +9,7 @@ import { normalizePlacement } from './transform.js'
 import { normalizeShape, normalizeValues } from './analog/spec.js'
 import { controlValues, parameterValues } from './analog/control-spec.js'
 import { MAX_REGION_MAP_BYTES, readModelRegions } from './model-regions.js'
+import { normalizeSubRegionSpec } from './viewport/sub-regions.js'
 
 const ROUTE = '/api/print-studio/viewer'
 const MAX_FILES = 64
@@ -45,7 +46,9 @@ function applyHighlight(state, value) {
   if (value.regionName !== undefined && (!regionName || regionName.length > 64 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(regionName))) {
     throw new Error('Supply a region name of up to 64 characters on one line')
   }
-  const location = value.regionId ? { regionId: value.regionId, regionMapKey: value.regionMapKey }
+  if (value.subRegion !== undefined && !value.regionId) throw new Error('A subRegion requires a saved region')
+  const subRegion = value.subRegion === undefined ? undefined : normalizeSubRegionSpec(value.subRegion)
+  const location = value.regionId ? { regionId: value.regionId, regionMapKey: value.regionMapKey, ...(subRegion ? { subRegion } : {}) }
     : value.meshPath ? { meshPath: value.meshPath, triangleCount: value.triangleCount } : null
   state.highlight = location ? { label: value.label.trim(), ...location, id: randomUUID(), ...(regionName ? { regionName } : {}) } : null
   return { status: state.highlight ? 'queued' : 'cleared', highlight: state.highlight,

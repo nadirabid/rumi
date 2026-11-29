@@ -63,6 +63,7 @@ export function createHighlight(root, highlight, hover = null, activity = null, 
       updateSelection(entry)
       const spatial = createSurfaceIndex(copy)
       copy.userData.rumiSurfaceIndex = spatial
+      if (geometry.userData.rumiBrepFaces) copy.userData.rumiBrepFaces = geometry.userData.rumiBrepFaces
       copy.setAttribute('rumiSurface', new THREE.BufferAttribute(spatial.ids, 1))
       copy.setAttribute('rumiBoundary', new THREE.BufferAttribute(spatial.boundary, 3))
       entries.push(entry)

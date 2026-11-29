@@ -41,16 +41,66 @@ export function modelPartPath(node, placement) {
 }
 
 /**
- * Copy original triangles in model-local millimetres, including transforms inside the model.
- * Patch mode selects faces intersecting the cursor's falloff on the selected surface.
- * Edge mode selects incident faces whose boundary edge intersects that falloff.
- * @param {object} hit Visible mesh, face and point from cursor picking.
- * @param {THREE.Mesh} savedNode Corresponding saved mesh, including when posing the assembly.
+ * Copy original triangles of a named surface region in model-local millimetres across all constituent parts.
+ * @param {object} entry Resolved named region entry from the named region index.
  * @param {THREE.Object3D} placement Viewer placement group to exclude from the export.
- * @param {'surface' | 'part' | 'patch' | 'edge'} mode Capture scope.
  * @returns {{meshStl: string} | {meshUnavailable: string}} Base64 binary STL or an unavailable reason.
  */
-export function cursorMeshSnapshot(hit, savedNode, placement, mode) {
+function namedRegionPositions(entry, placement, subRegion = null) {
+  if (subRegion?.modelLocalPositions) {
+    const count = subRegion.modelLocalPositions.length / 9
+    if (count === 0) return { meshUnavailable: 'empty_selection' }
+    if (count > STL_LIMITS.maxTriangles) return { meshUnavailable: 'geometry_unavailable' }
+    return { positions: subRegion.modelLocalPositions }
+  }
+  if (!entry?.selectors) return { meshUnavailable: 'empty_selection' }
+  let total = 0
+  const parts = []
+  for (const [node, faces] of entry.selectors) {
+    const positions = node.geometry.getAttribute('position')
+    const index = node.geometry.index
+    const count = (index?.count ?? positions.count) / 3
+    if (faces.length !== count) return { meshUnavailable: 'geometry_unavailable' }
+    const modelLocal = modelLocalPartMatrix(node, placement)
+    if (!modelLocal) return { meshUnavailable: 'geometry_unavailable' }
+    let selected = 0
+    for (let face = 0; face < count; face++) if (faces[face]) selected++
+    total += selected
+    if (total > STL_LIMITS.maxTriangles) return { meshUnavailable: 'geometry_unavailable' }
+    parts.push({ positions, index, faces, modelLocal })
+  }
+  if (total === 0) return { meshUnavailable: 'empty_selection' }
+  const output = new Float32Array(total * 9)
+  const point = new THREE.Vector3()
+  let length = 0
+  for (const { positions, index, faces, modelLocal } of parts) {
+    const winding = modelLocal.determinant() < 0 ? [0, 2, 1] : [0, 1, 2]
+    const positionIndex = offset => index ? index.getX(offset) : offset
+    for (let face = 0; face < faces.length; face++) {
+      if (!faces[face]) continue
+      for (const corner of winding) {
+        point.fromBufferAttribute(positions, positionIndex(face * 3 + corner)).applyMatrix4(modelLocal).toArray(output, length)
+        length += 3
+      }
+    }
+  }
+  return { positions: output }
+}
+
+/**
+ * Copy original triangles of a named surface region (or clipped sub-region) in model-local millimetres.
+ * @param {object} entry Resolved named region entry from the named region index.
+ * @param {THREE.Object3D} placement Viewer placement group to exclude from the export.
+ * @param {object | null} [subRegion] Optional clipped sub-region within `entry`.
+ * @returns {{meshStl: string} | {meshUnavailable: string}} Base64 binary STL or an unavailable reason.
+ */
+export function namedRegionMeshSnapshot(entry, placement, subRegion = null) {
+  const result = namedRegionPositions(entry, placement, subRegion)
+  return result.positions ? { meshStl: encodeStlBase64(result.positions) } : result
+}
+
+function cursorPositions(hit, savedNode, placement, mode) {
+  if (mode === 'named') return namedRegionPositions(hit.named, placement, hit.subRegion)
   const geometry = hit.object.geometry
   const positions = geometry.getAttribute('position')
   const index = geometry.index
@@ -95,6 +145,46 @@ export function cursorMeshSnapshot(hit, savedNode, placement, mode) {
     }
   }
   if (length === 0) return { meshUnavailable: 'empty_selection' }
-  const meshStl = encodeStlBase64(output.subarray(0, length))
-  return { meshStl }
+  return { positions: output.subarray(0, length) }
+}
+
+/**
+ * Copy original triangles in model-local millimetres, including transforms inside the model.
+ * Patch mode selects faces intersecting the cursor's falloff on the selected surface.
+ * Edge mode selects incident faces whose boundary edge intersects that falloff.
+ * Named mode exports every triangle belonging to the resolved named surface region or clipped sub-region.
+ * @param {object} hit Visible mesh, face and point from cursor picking.
+ * @param {THREE.Mesh} savedNode Corresponding saved mesh, including when posing the assembly.
+ * @param {THREE.Object3D} placement Viewer placement group to exclude from the export.
+ * @param {'surface' | 'part' | 'patch' | 'edge' | 'named'} mode Capture scope.
+ * @returns {{meshStl: string} | {meshUnavailable: string}} Base64 binary STL or an unavailable reason.
+ */
+export function cursorMeshSnapshot(hit, savedNode, placement, mode) {
+  const result = cursorPositions(hit, savedNode, placement, mode)
+  return result.positions ? { meshStl: encodeStlBase64(result.positions) } : result
+}
+
+/**
+ * Merge triangle exports across multiple pinned cursor hits in model-local millimetres.
+ * @param {{ hit: object, savedNode: THREE.Mesh | null, mode: string }[]} entries Pinned selections to merge.
+ * @param {THREE.Object3D} placement Viewer placement group to exclude from the export.
+ * @returns {{meshStl: string} | {meshUnavailable: string}} Combined base64 binary STL or an unavailable reason.
+ */
+export function combinedCursorMeshSnapshot(entries, placement) {
+  const chunks = []
+  let totalFloats = 0
+  for (const { hit, savedNode, mode } of entries) {
+    if (!hit?.object || !savedNode) continue
+    const part = cursorPositions(hit, savedNode, placement, mode)
+    if (!part.positions) continue
+    totalFloats += part.positions.length
+    if (totalFloats / 9 > STL_LIMITS.maxTriangles) return { meshUnavailable: 'geometry_unavailable' }
+    chunks.push(part.positions)
+  }
+  if (!chunks.length) return { meshUnavailable: 'empty_selection' }
+  if (chunks.length === 1) return { meshStl: encodeStlBase64(chunks[0]) }
+  const merged = new Float32Array(totalFloats)
+  let offset = 0
+  for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.length }
+  return { meshStl: encodeStlBase64(merged) }
 }

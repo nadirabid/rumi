@@ -91,8 +91,36 @@ function measurePart(node, vertices, covered) {
     surfaceId: surfaceIds[row], surfaceTriangles: triangles[row], triangles: gap.triangles,
     areaMm2: gap.areaMm2, boundsMm: [...gap.bounds.min.toArray(), ...gap.bounds.max.toArray()], faceRanges: gap.faceRanges,
   })).sort((a, b) => b.areaMm2 - a.areaMm2 || a.surfaceId - b.surfaceId)
+  const brep = node.userData.rumiBrepFaces ?? node.geometry.userData.rumiBrepFaces
+  let brepFaces
+  if (brep?.faces?.length) {
+    const faceTriCounts = new Map()
+    const faceBounds = new Map()
+    for (let face = 0; face < index.count; face++) {
+      const bid = brep.faceToBrep[face]
+      if (bid < 0) continue
+      faceTriCounts.set(bid, (faceTriCounts.get(bid) ?? 0) + 1)
+      let box = faceBounds.get(bid)
+      if (!box) { box = new Box3(); faceBounds.set(bid, box) }
+      for (let i = 0; i < 3; i++) box.expandByPoint(corners[i].fromArray(vertices, face * 9 + i * 3))
+    }
+    brepFaces = brep.faces.map(entry => {
+      const box = faceBounds.get(entry.id)
+      return {
+        brepFaceId: entry.id,
+        kind: entry.kind,
+        triangles: faceTriCounts.get(entry.id) ?? 0,
+        areaMm2: entry.areaMm2,
+        centerMm: entry.centerMm,
+        normal: entry.normal,
+        ...(entry.radiusMm !== undefined ? { radiusMm: entry.radiusMm } : {}),
+        ...(box && !box.isEmpty() ? { boundsMm: [...box.min.toArray(), ...box.max.toArray()] } : {}),
+      }
+    }).sort((a, b) => b.areaMm2 - a.areaMm2 || a.brepFaceId - b.brepFaceId)
+  }
   return { boundsMm: [...bounds.min.toArray(), ...bounds.max.toArray()],
     surfaces: { order, surfaceIds, triangles, areas, centers, normals, minimums, maximums },
+    ...(brepFaces ? { brepFaces } : {}),
     coverage: uncovered && {
       areaMm2: areas.reduce((sum, area) => sum + area, 0),
       uncoveredAreaMm2: uncovered.reduce((sum, gap) => sum + gap.areaMm2, 0),
@@ -124,9 +152,9 @@ function measureModel() {
     if (!triangles) return
     // buildModel emits these saved millimetre/Z-up vertices in the same traversal and face order.
     const mask = audit && (audit.masks.get(node) ?? new Uint8Array(triangles))
-    const { boundsMm, surfaces, coverage } = measurePart(node, model.positions.subarray(firstFace * 9, (firstFace + triangles) * 9), mask)
+    const { boundsMm, surfaces, brepFaces, coverage } = measurePart(node, model.positions.subarray(firstFace * 9, (firstFace + triangles) * 9), mask)
     const partPath = modelPartPath(node, null)
-    parts.push({ partPath, triangles, firstFace, boundsMm, surfaces })
+    parts.push({ partPath, triangles, firstFace, boundsMm, surfaces, ...(brepFaces ? { brepFaces } : {}) })
     if (coverage) partCoverage.push({ partPath, triangles, ...coverage })
     transfer.push(...Object.values(surfaces).map(column => column.buffer))
     firstFace += triangles

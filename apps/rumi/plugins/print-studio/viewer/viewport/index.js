@@ -21,8 +21,9 @@ import { parseUsdModel } from './usd.js'
 import { createActivity } from './activity.js'
 import { createHover } from './hover.js'
 import { createHighlight } from './highlight.js'
-import { cursorMeshSnapshot } from './cursor-geometry.js'
+import { combinedCursorMeshSnapshot, cursorMeshSnapshot } from './cursor-geometry.js'
 import { createNamedRegionIndex, createNamedRegionVisual } from './named-regions.js'
+import { brepFaceForTriangle, triangleModelLocalNormal } from './sub-regions.js'
 import { createRegionPicker, regionAnchor } from './region-marker.js'
 import { createEditPicker } from './edit-picking.js'
 import { disposeModel } from './model.js'
@@ -94,10 +95,13 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
   let printController, shapeController
   const lost = (event) => { event.preventDefault(); activity.dispose(); onFailure() }
   let marker = null, mappedHit = null, regionFocused = false, regionPresented = false
-  let namedIndex = null, namedMap = null, namedDesign = null, namedCursor = null, namedAgent = null
+  let namedIndex = null, namedMap = null, namedDesign = null, namedCursor = null, namedCursorKey = null, namedAgent = null
+  let extraPinVisuals = []
   const projected = new THREE.Vector3()
   const motionViewportSize = new THREE.Vector2()
   const jointPoint = new THREE.Vector3(), viewDirection = new THREE.Vector3()
+  const cameraInverse = new THREE.Matrix4()
+  const cameraRight = new THREE.Vector3(), cameraUp = new THREE.Vector3(), cameraToward = new THREE.Vector3()
   const motionProjection = {
     owner: null, values: null, points: [], camera: new THREE.Matrix4(),
     projection: new THREE.Matrix4(), placement: new THREE.Matrix4(),
@@ -142,26 +146,92 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     motionOverlay.draw(motionProjection.points, renderer.getSize(motionViewportSize).x)
   }
 
+  function cameraModelAxes() {
+    camera.updateMatrixWorld(true)
+    designRoot.updateWorldMatrix(true, false)
+    cameraInverse.copy(designRoot.matrixWorld).invert()
+    const m = camera.matrixWorld.elements
+    cameraRight.set(m[0], m[1], m[2]).transformDirection(cameraInverse)
+    cameraUp.set(m[4], m[5], m[6]).transformDirection(cameraInverse)
+    // Camera looks down -Z in its local frame, so +Z points from model toward camera.
+    cameraToward.set(m[8], m[9], m[10]).transformDirection(cameraInverse)
+    return { right: cameraRight, up: cameraUp, toCamera: cameraToward }
+  }
   function namedVisual(entry, color) {
     return createNamedRegionVisual(entry, scene, designRoot, color, node => motionPreview?.posedHit(node, savedOrigin)?.object ?? node, markerRadius)
   }
-  function updateNamedHit(hit) {
+  function disposeExtraPins() {
+    for (const visual of extraPinVisuals.splice(0)) visual.dispose()
+  }
+  function createPinDot(hit) {
+    const saved = hit.object && (motionPreview?.savedHit(hit.object, hit.point)
+      ?? { node: hit.object, point: designRoot.worldToLocal(hit.point.clone()) })
+    const localPoint = saved
+      ? (hit.object ? hit.object.worldToLocal(hit.point.clone()) : saved.point.clone())
+      : designRoot.worldToLocal(hit.point.clone())
+    const dot = new THREE.Mesh(
+      new THREE.SphereGeometry(Math.max(markerRadius * 0.95, 0.25), 12, 8),
+      new THREE.MeshBasicMaterial({ color: 0x3b82f6, depthTest: false, depthWrite: false }),
+    )
+    dot.renderOrder = 3
+    dot.matrixAutoUpdate = false
+    scene.add(dot)
+    const worldPos = new THREE.Vector3()
+    return {
+      root: dot,
+      update() {
+        if (!dot.visible) return
+        if (saved?.node) {
+          const targetNode = motionPreview?.posedHit(saved.node, savedOrigin)?.object ?? saved.node
+          targetNode.updateWorldMatrix(true, false)
+          worldPos.copy(localPoint).applyMatrix4(targetNode.matrixWorld)
+        } else {
+          designRoot.updateWorldMatrix(true, false)
+          worldPos.copy(localPoint).applyMatrix4(designRoot.matrixWorld)
+        }
+        dot.matrix.makeTranslation(worldPos.x, worldPos.y, worldPos.z)
+        dot.matrixWorldNeedsUpdate = true
+      },
+      dispose() {
+        dot.removeFromParent()
+        dot.geometry.dispose()
+        dot.material.dispose()
+      },
+    }
+  }
+  function updateNamedHit(hit, allPins = []) {
     const entry = hit?.named
-    if (namedCursor && namedCursor.entry !== entry) { namedCursor.dispose(); namedCursor = null }
+    const targetVisual = hit?.subRegion ?? entry
+    const key = hit?.subRegion?.key ?? entry?.region.id ?? null
+    if (namedCursor && namedCursorKey !== key) { namedCursor.dispose(); namedCursor = null; namedCursorKey = null }
+    disposeExtraPins()
+    if (allPins.length > 1) {
+      for (let i = 0; i < allPins.length; i++) {
+        const pin = allPins[i]
+        if (i < allPins.length - 1 && pin.named) extraPinVisuals.push(namedVisual(pin.subRegion ?? pin.named, 0x9ab9e1))
+        extraPinVisuals.push(createPinDot(pin))
+      }
+    }
     mappedHit = null
     if (!entry) return
-    if (!namedCursor) namedCursor = namedVisual(entry, 0x9ab9e1)
+    if (!namedCursor) { namedCursor = namedVisual(targetVisual, 0x9ab9e1); namedCursorKey = key }
     const { region } = entry
     const mesh = hit.object ?? designRoot
+    const baseName = hit.subRegion?.label ?? region.name
+    const markerId = hit.subRegion
+      ? `${modelRegionReference(designSpec, region.id)}:${hit.subRegion.localAddress}`
+      : modelRegionReference(designSpec, region.id)
     mappedHit = {
-      id: modelRegionReference(designSpec, region.id), name: region.name, mesh,
+      id: allPins.length > 1 ? `${markerId}#${allPins.length}` : markerId,
+      name: allPins.length > 1 ? `${baseName} (${allPins.length})` : baseName,
+      mesh,
       point: mesh.worldToLocal(hit.point.clone()),
     }
   }
   function updateNamedIndex() {
     const map = designUrl === designSpec?.url ? designSpec?.regionMap ?? null : null
     if (namedMap?.key === map?.key && namedDesign === design) return
-    if (namedCursor) updateNamedHit(null)
+    if (namedCursor || extraPinVisuals.length) updateNamedHit(null)
     namedAgent?.dispose(); namedAgent = null
     if (designSpec?.highlight?.regionId) highlightId = null
     namedMap = map; namedDesign = design
@@ -182,6 +252,10 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
       namedCursor.root.visible = ready && !(namedAgent?.root.visible && namedAgent.entry === namedCursor.entry)
       namedCursor.update()
     }
+    for (const visual of extraPinVisuals) {
+      visual.root.visible = ready
+      visual.update()
+    }
   }
 
   const render = () => {
@@ -194,7 +268,7 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     const named = namedAgent?.entry.region
     const namedFocus = namedAgent?.root.visible && regionFocused ? {
       ...namedAgent.anchor, id: modelRegionReference(designSpec, named.id),
-      name: named.name,
+      name: namedAgent.label ?? named.name,
     } : null
     const anchor = !printController.active && !shapeController.active && mappedHit ? mappedHit : namedFocus
       ?? (highlight ? { ...highlight, id: marker.id, name: marker.name } : null)
@@ -245,8 +319,8 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     render,
     onCursorMode,
     (pointer, ray) => shapeController.active ? editPicker.pick(pointer, ray, surfaceOverlay ? [...volumeNodes, surfaceOverlay] : volumeNodes) : undefined,
-    (hit, ray) => {
-      updateNamedHit(hit)
+    (hit, ray, _pinned, allPins) => {
+      updateNamedHit(hit, allPins)
       if (!marker) return
       marker.hit = marker.pick(hit, ray)
     },
@@ -256,7 +330,7 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     (hit, ray, pixelScale) => {
       if (!namedIndex || designUrl !== designSpec?.url || printController.active || shapeController.active) return null
       const saved = hit && motionPreview?.savedHit(hit.object, hit.point)
-      return namedIndex.pick(hit, saved?.node ?? hit?.object, ray, pixelScale)
+      return namedIndex.pick(hit, saved?.node ?? hit?.object, ray, pixelScale, cameraModelAxes(), saved?.point ?? null)
     },
   )
   const cameraChanged = () => { if (!hover.invalidate()) render() }
@@ -345,8 +419,16 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     clearSurfaceOverlay()
     namedAgent?.dispose(); namedAgent = null
     if (highlight?.regionId && highlight.regionMapKey === namedMap?.key) {
-      const entry = namedIndex?.get(highlight.regionId)
-      if (entry) namedAgent = namedVisual(entry, 0x29b59d)
+      if (highlight.subRegion) {
+        const resolved = namedIndex?.resolveSubRegion(highlight.regionId, highlight.subRegion, cameraModelAxes())
+        if (resolved) {
+          namedAgent = namedVisual(resolved, 0x29b59d)
+          namedAgent.label = highlight.regionName || resolved.label
+        }
+      } else {
+        const entry = namedIndex?.get(highlight.regionId)
+        if (entry) namedAgent = namedVisual(entry, 0x29b59d)
+      }
     }
     if (highlight?.positions) {
       surfaceMaterial = new THREE.MeshBasicMaterial({
@@ -516,19 +598,24 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     updateMotion(values, { id = designUrl, deferDraw = false } = {}) {
       if (activity.mode !== 'idle' || id !== designUrl || !motion || shapeController.active || printController.active) return false
       const next = controlValues(motion, values), previous = motion.values
-      const pin = hover.snapshot({ pinnedOnly: true })
-      const saved = pin?.object && (motionPreview?.savedHit(pin.object, pin.point)
-        ?? { node: pin.object, point: designRoot.worldToLocal(pin.point.clone()) })
+      const currentPins = hover.pins()
+      const savedPins = currentPins.map(pin => ({
+        pin,
+        saved: pin?.object && (motionPreview?.savedHit(pin.object, pin.point)
+          ?? { node: pin.object, point: designRoot.worldToLocal(pin.point.clone()) }),
+      }))
       motion.values = next
       try { showMotion() } catch (error) { motion.values = previous; throw error }
       poses.delete(designSpec.path); poses.set(designSpec.path, { values: { ...next }, identity: design.poseIdentity ?? null })
       if (poses.size > 32) poses.delete(poses.keys().next().value)
-      const relocated = saved && (motionPreview
-        ? motionPreview.posedHit(saved.node, saved.point)
-        : { object: saved.node, point: designRoot.localToWorld(saved.point) })
-      const nextPin = relocated ? { ...pin, ...relocated } : pin?.named && !pin.object ? pin : null
-      hover.replacePin(nextPin)
-      if (nextPin?.named) updateNamedHit(nextPin)
+      const nextPins = savedPins.map(({ pin, saved }) => {
+        const relocated = saved && (motionPreview
+          ? motionPreview.posedHit(saved.node, saved.point)
+          : { object: saved.node, point: designRoot.localToWorld(saved.point) })
+        return relocated ? { ...pin, ...relocated } : pin?.named && !pin.object ? pin : null
+      }).filter(Boolean)
+      hover.replacePins(nextPins)
+      if (nextPins.length) updateNamedHit(nextPins.at(-1), nextPins)
       syncHighlight()
       if (!deferDraw) render()
       else if (motionFrame === null) motionFrame = requestAnimationFrame(() => { motionFrame = null; render() })
@@ -549,40 +636,111 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
       if (designSpec?.highlight?.regionId && (!namedAgent || shapeController.active)) return 'region_unavailable'
       return null
     },
-    /** Capture a geometric pin or sample hover in a visible viewer. */
+    /** Capture a pinned selection (or multi-pin set) or sample hover in a visible viewer. */
     captureCursor() {
       if (closed) return { status: 'viewer_unavailable', reason: 'viewer_closed' }
       if (shapeController.active) return { status: 'viewer_unavailable', reason: 'temporary_edit' }
       if (printController.active) return { status: 'viewer_unavailable', reason: 'print_layout' }
-      if (hover.mode.value === 4) return { status: 'viewer_unavailable', reason: 'named_regions' }
       const hidden = document.hidden
       if (design && designUrl !== designSpec?.url) return { status: 'stale_view' }
-      const hit = hover.snapshot({ pinnedOnly: hidden })
+      const pinnedHits = hover.pins()
+      const hit = pinnedHits.length ? pinnedHits.at(-1) : hover.snapshot({ pinnedOnly: hidden })
       if (!hit) return hidden ? { status: 'viewer_unavailable', reason: 'viewer_hidden' } : { status: 'no_hit' }
       const designIdentity = design ? {
         path: designSpec.path, revision: designSpec.revision, url: designUrl, transform: designSpec.transform,
       } : null
+
+      const describeHit = target => {
+        const named = target.named ? {
+          id: target.named.region.id,
+          name: target.named.region.name,
+          kind: target.named.region.location.kind,
+          path: target.named.path.map(({ id, name }) => ({ id, name })),
+        } : undefined
+        let objectId = null, path = [], faceIndex = null, selection, modelLocalPoint = null, modelLocalBlob = null
+        let surfaceNormal, brepFace, savedNode = null, inDesign = false
+        if (target.object) {
+          const savedHit = motionPreview?.savedHit(target.object, target.point)
+          savedNode = savedHit?.node ?? target.object
+          let object = savedNode
+          while (object && object !== designRoot && object !== scene) {
+            if (!object.userData.rumiCoordinateFrame) path.unshift(object.name || `child[${object.parent ? object.parent.children.indexOf(object) : 0}]`)
+            for (const [id, entry] of objects) if (entry.mesh === object) objectId = id
+            object = object.parent
+          }
+          faceIndex = target.faceIndex
+          selection = { partPath: path, surfaceId: target.surfaceId, mode: ['patch', 'surface', 'part', 'edge', 'named'][target.mode] }
+          if (object === designRoot) {
+            inDesign = true
+            const center = savedHit ? savedHit.point.toArray() : designRoot.worldToLocal(target.point.clone()).toArray()
+            const radius = target.radius / Math.abs(designRoot.getWorldScale(new THREE.Vector3()).x)
+            modelLocalPoint = center
+            modelLocalBlob = { center, radii: [radius, radius, radius], rotationDegrees: [0, 0, 0] }
+            surfaceNormal = triangleModelLocalNormal(savedNode, designRoot, target.faceIndex) ?? undefined
+            brepFace = brepFaceForTriangle(savedNode, target.faceIndex) ?? undefined
+          }
+        } else if (named) {
+          modelLocalPoint = designRoot.worldToLocal(target.point.clone()).toArray()
+        }
+        const subRegion = target.subRegion ? {
+          address: target.subRegion.address,
+          label: target.subRegion.label,
+          level: target.subRegion.level,
+          depth: target.subRegion.depth,
+          boundsMm: target.subRegion.boundsMm,
+          centerMm: target.subRegion.centerMm,
+          sizeMm: target.subRegion.sizeMm,
+          normal: target.subRegion.normal,
+          uAxis: target.subRegion.uAxis,
+          vAxis: target.subRegion.vAxis,
+          ...(target.subRegion.brepFace ? { brepFace: target.subRegion.brepFace } : {}),
+        } : undefined
+        return {
+          hit: target, savedNode, inDesign, objectId, path, faceIndex, selection,
+          modelLocalPoint, modelLocalBlob, surfaceNormal, brepFace, named, subRegion,
+        }
+      }
+
+      const primary = describeHit(hit)
       let mesh = { meshUnavailable: 'unsupported_model' }
-      const savedHit = motionPreview?.savedHit(hit.object, hit.point)
-      const savedNode = savedHit?.node ?? hit.object
-      let object = savedNode, objectId = null, path = []
-      while (object && object !== designRoot && object !== scene) {
-        if (!object.userData.rumiCoordinateFrame) path.unshift(object.name || `child[${object.parent ? object.parent.children.indexOf(object) : 0}]`)
-        for (const [id, entry] of objects) if (entry.mesh === object) objectId = id
-        object = object.parent
-      }
-      const selection = { partPath: path, surfaceId: hit.surfaceId, mode: ['patch', 'surface', 'part', 'edge'][hit.mode] }
-      let modelLocalBlob = null
-      if (object === designRoot) {
-        const center = savedHit ? savedHit.point.toArray() : designRoot.worldToLocal(hit.point.clone()).toArray()
-        const radius = hit.radius / Math.abs(designRoot.getWorldScale(new THREE.Vector3()).x)
-        modelLocalBlob = { center, radii: [radius, radius, radius], rotationDegrees: [0, 0, 0] }
-        try { mesh = cursorMeshSnapshot(hit, savedNode, designRoot, selection.mode) }
+      let pins
+      if (pinnedHits.length > 1) {
+        const described = pinnedHits.map(describeHit)
+        pins = described.map((item, idx) => ({
+          index: idx + 1,
+          partPath: item.path,
+          faceIndex: item.faceIndex,
+          modelLocalPoint: item.modelLocalPoint,
+          ...(item.surfaceNormal ? { surfaceNormal: item.surfaceNormal } : {}),
+          ...(item.brepFace ? { brepFace: item.brepFace } : {}),
+          ...(item.named ? { namedRegion: item.named } : {}),
+          ...(item.subRegion ? { subRegion: item.subRegion } : {}),
+        }))
+        const meshEntries = described
+          .filter(item => item.inDesign && item.selection)
+          .map(item => ({ hit: item.hit, savedNode: item.savedNode, mode: item.selection.mode }))
+        if (meshEntries.length) {
+          try { mesh = combinedCursorMeshSnapshot(meshEntries, designRoot) }
+          catch (error) { mesh = { meshUnavailable: 'geometry_unavailable' }; console.warn('Cursor mesh extraction failed', error) }
+        } else if (primary.named) {
+          mesh = { meshUnavailable: 'empty_selection' }
+        }
+      } else if (primary.inDesign && primary.selection) {
+        try { mesh = cursorMeshSnapshot(hit, primary.savedNode, designRoot, primary.selection.mode) }
         catch (error) { mesh = { meshUnavailable: 'geometry_unavailable' }; console.warn('Cursor mesh extraction failed', error) }
+      } else if (primary.named && !primary.hit.object) {
+        mesh = { meshUnavailable: 'empty_selection' }
       }
+
       const region = {
-        objectId, partPath: path, faceIndex: hit.faceIndex, worldPoint: hit.point.toArray(), worldRadius: hit.radius,
-        modelLocalPoint: modelLocalBlob?.center ?? null, modelLocalBlob, selection,
+        objectId: primary.objectId, partPath: primary.path, faceIndex: primary.faceIndex,
+        worldPoint: hit.point.toArray(), worldRadius: hit.radius,
+        modelLocalPoint: primary.modelLocalPoint, modelLocalBlob: primary.modelLocalBlob,
+        ...(primary.surfaceNormal ? { surfaceNormal: primary.surfaceNormal } : {}),
+        ...(primary.brepFace ? { brepFace: primary.brepFace } : {}),
+        ...(primary.selection ? { selection: primary.selection } : {}),
+        ...(primary.named ? { namedRegion: primary.named } : {}),
+        ...(primary.subRegion ? { subRegion: primary.subRegion } : {}),
       }
       const size = renderer.getSize(new THREE.Vector2())
       const ratio = renderer.getPixelRatio()
@@ -590,6 +748,7 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
       const resolution = Math.min(1600, longest * 2)
       let image
       try {
+        updateNamedVisuals()
         renderer.setPixelRatio(1)
         for (const limit of new Set([resolution, Math.min(resolution, 960), Math.min(resolution, 640)])) {
           const factor = limit / longest
@@ -608,6 +767,7 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
         status: 'captured', capturedAt: new Date().toISOString(),
         identity: { sceneRevision, design: designIdentity },
         region,
+        ...(pins ? { pins } : {}),
         camera: { position: camera.position.toArray(), target: controls.target.toArray(), up: camera.up.toArray(), fov: camera.getEffectiveFOV(), aspect: camera.aspect },
         image, ...mesh,
       }

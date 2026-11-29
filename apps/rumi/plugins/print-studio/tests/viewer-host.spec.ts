@@ -444,7 +444,7 @@ it('returns a durable cursor image with its region through the tool output', asy
   expect(await f.run('viewer_cursor_snapshot', {}, 'other-session')).toEqual({ status: 'viewer_unavailable', reason: 'viewer_not_open' })
 })
 
-it('highlights a feature by name when the named cursor supplies no pointing reference', async () => {
+it('captures a named region cursor snapshot and highlights the saved feature by name', async () => {
   const root = await mkdtemp(join(tmpdir(), 'rumi-named-feature-'))
   const f = fixture(undefined, root)
   try {
@@ -467,15 +467,28 @@ it('highlights a feature by name when the named cursor supplies no pointing refe
       expect(value.cursorRequest).toEqual({ id: expect.any(String) })
       return value
     })
-    const noPointing = { status: 'viewer_unavailable', reason: 'named_regions' }
+    const namedSnapshot = {
+      status: 'captured', capturedAt: '2026-11-03T20:00:00.000Z',
+      identity: { sceneRevision: request.scene.revision, design: { path: design.path, revision: design.revision, url: design.url, transform: design.transform } },
+      region: {
+        objectId: null, partPath: [], faceIndex: null, worldPoint: [0, 0, 3], worldRadius: 1.5,
+        modelLocalPoint: [0, 0, 3], modelLocalBlob: null,
+        namedRegion: { id: feature.id, name: feature.name, kind: 'point', path: [{ id: feature.id, name: feature.name }] },
+      },
+      camera: { position: [0, -20, 20], target: [0, 0, 0], up: [0, 0, 1], fov: 40, aspect: 1 },
+      image: 'data:image/png;base64,cG5n', meshUnavailable: 'empty_selection',
+    }
     const cursor = await f.routes.get('/api/print-studio/viewer/cursor')!(new Request(
       'http://rumi/api/print-studio/viewer/cursor?sessionId=session-a', {
         method: 'POST',
-        body: JSON.stringify({ requestId: request.cursorRequest.id, snapshot: noPointing }),
+        body: JSON.stringify({ requestId: request.cursorRequest.id, snapshot: namedSnapshot }),
       },
     ))
     expect(cursor.status).toBe(200)
-    expect(await capture).toEqual(noPointing)
+    expect(await capture).toMatchObject({
+      status: 'captured', meshUnavailable: 'empty_selection',
+      region: { faceIndex: null, partPath: [], modelLocalPoint: [0, 0, 3], namedRegion: namedSnapshot.region.namedRegion },
+    })
     await expect(f.run('viewer_highlight', { ...args, region: 'missing' })).resolves.toMatchObject({ status: 'unknown_region' })
     await expect(f.run('viewer_highlight', { ...args, region: 'pin gap', regionMapKey: 'stale' })).resolves.toMatchObject({ status: 'stale_region' })
     const highlighting = f.run('viewer_highlight', { ...args, region: 'PIN GAP' })
@@ -1279,6 +1292,74 @@ def Mesh "Panel"
     expect(await f.run('viewer_analyze_surfaces', args)).toMatchObject({
       status: 'analyzed', coverage: { triangles: 40, uncoveredTriangles: 0, uncoveredAreaMm2: 0 }, parts: [], total: 0,
     })
+  } finally {
+    await f.dispose()
+    await rm(cwd, { recursive: true, force: true })
+  }
+})
+
+it('highlights named sub-regions directly without an STL and reports B-Rep faces in surface analysis', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'rumi-subregion-host-'))
+  const f = fixture(undefined, cwd)
+  try {
+    const dir = join(cwd, 'models', 'box')
+    await mkdir(dir, { recursive: true })
+    const path = 'models/box/model.usda'
+    const brepJson = JSON.stringify([
+      { id: 0, range: [0, 2], kind: 'plane', areaMm2: 400, centerMm: [0, 0, 10], normal: [0, 0, 1] },
+      { id: 1, range: [2, 12], kind: 'plane', areaMm2: 200, centerMm: [10, 0, 0], normal: [1, 0, 0] },
+    ])
+    const baseUsd = (await readFile(new URL('./fixtures/robot.usda', import.meta.url), 'utf8')).replaceAll(
+      'uniform token subdivisionScheme = "none"',
+      `uniform token subdivisionScheme = "none"\n        string rumi:brepFaces = ${JSON.stringify(brepJson)}`,
+    )
+    const usdBytes = Buffer.from(baseUsd, 'utf8')
+    await writeFile(join(cwd, path), usdBytes)
+    const sourceHash = createHash('sha256').update(usdBytes).digest('hex')
+    await writeFile(join(dir, 'model.regions.json'), JSON.stringify({
+      sourceHash,
+      regions: [
+        { id: 'body-shell', name: 'Body shell', location: { kind: 'surface', parts: [{ partPath: ['Model', 'Body'] }] } },
+        { id: 'pivot', name: 'Pivot', location: { kind: 'point', point: [0, 0, 0] } },
+      ],
+    }))
+
+    // viewer_analyze_surfaces exposes brepFaceCount and brepFaces when embedded in USD.
+    const parts = await f.run('viewer_analyze_surfaces', { path })
+    const bodyPart = parts.parts.find((p: { partPath: string[] }) => p.partPath.at(-1) === 'Body')
+    expect(bodyPart.brepFaceCount).toBe(2)
+    const faces = await f.run('viewer_analyze_surfaces', { path, sourceHash: parts.sourceHash, partPath: ['Model', 'Body'] })
+    expect(faces.brepFaceTotal).toBe(2)
+    expect(faces.brepFaces[0]).toMatchObject({ brepFaceId: 0, kind: 'plane', areaMm2: 400, normal: [0, 0, 1] })
+
+    // viewer_highlight accepts region + subRegion (canonical address or directional shorthand).
+    const loaded = await f.run('viewer_load', { path })
+    const { revision, url, transform } = loaded.design
+    const sendFeedback = (highlightId: string) => f.routes.get('/api/print-studio/viewer/feedback')!(new Request('http://rumi/api/print-studio/viewer/feedback?sessionId=session-a', {
+      method: 'POST', body: JSON.stringify({ revision, url, transform, highlightId, requestedHighlightId: highlightId, highlightStatus: 'rendered' }),
+    }))
+    const okDir = f.run('viewer_highlight', { path, revision, url, label: 'Body upper-left', region: 'body-shell', subRegion: 'upper-left' })
+    const queued1 = await vi.waitFor(async () => {
+      const { highlight } = (await f.state()).design
+      expect(highlight).toMatchObject({ regionId: 'body-shell', subRegion: 'upper-left', regionName: 'Body upper-left' })
+      return highlight
+    })
+    await sendFeedback(queued1.id)
+    expect(await okDir).toMatchObject({ status: 'rendered', subRegion: 'upper-left' })
+
+    const okAddr = f.run('viewer_highlight', { path, revision, url, label: 'Top corner', region: 'body-shell', subRegion: 'b0/01' })
+    const queued2 = await vi.waitFor(async () => {
+      const { highlight } = (await f.state()).design
+      expect(highlight).toMatchObject({ regionId: 'body-shell', subRegion: 'b0/01' })
+      return highlight
+    })
+    await sendFeedback(queued2.id)
+    expect(await okAddr).toMatchObject({ status: 'rendered', subRegion: 'b0/01' })
+
+    // Rejects subRegion on point region, subRegion without region, and malformed subRegion syntax.
+    expect(await f.run('viewer_highlight', { path, revision, url, label: 'Pivot top', region: 'pivot', subRegion: 'top' })).toMatchObject({ status: 'unknown_region' })
+    await expect(f.run('viewer_highlight', { path, revision, url, label: 'No region', meshPath: '', subRegion: 'top' })).rejects.toThrow(/requires a saved region/)
+    await expect(f.run('viewer_highlight', { path, revision, url, label: 'Bad', region: 'body-shell', subRegion: 'not-valid' })).rejects.toThrow(/subRegion/)
   } finally {
     await f.dispose()
     await rm(cwd, { recursive: true, force: true })

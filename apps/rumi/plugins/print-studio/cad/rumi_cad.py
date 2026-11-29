@@ -340,12 +340,138 @@ def _normalize_parts(parts: Any) -> list[tuple[str, str, Any]]:
     return result
 
 
-def tessellate_shape_with_faces(
+def _clean_float(value: float, decimals: int = 4) -> float:
+    rounded = round(float(value), decimals)
+    return 0.0 if rounded == 0.0 else rounded
+
+
+def _describe_brep_faces(
+    raw_faces: list[Any],
+    kept_brep_ids: list[int],
+    welded_pts: np.ndarray,
+    welded_tris: np.ndarray,
+) -> list[dict[str, Any]]:
+    """Summarize each tessellated OpenCASCADE B-Rep face with triangle ranges and analytic metadata."""
+    if not kept_brep_ids or len(welded_tris) == 0:
+        return []
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import (
+        GeomAbs_Cone,
+        GeomAbs_Cylinder,
+        GeomAbs_Plane,
+        GeomAbs_Sphere,
+        GeomAbs_Torus,
+    )
+
+    kind_map = {
+        GeomAbs_Plane: 'plane',
+        GeomAbs_Cylinder: 'cylinder',
+        GeomAbs_Cone: 'cone',
+        GeomAbs_Sphere: 'sphere',
+        GeomAbs_Torus: 'torus',
+    }
+
+    p0 = welded_pts[welded_tris[:, 0]]
+    p1 = welded_pts[welded_tris[:, 1]]
+    p2 = welded_pts[welded_tris[:, 2]]
+    cross = np.cross(p1 - p0, p2 - p0)
+    tri_areas = 0.5 * np.linalg.norm(cross, axis=1)
+    tri_centroids = (p0 + p1 + p2) / 3.0
+
+    # Triangles are emitted per B-Rep face in ascending face index order.
+    runs: list[tuple[int, int, int]] = []
+    start = 0
+    current = kept_brep_ids[0]
+    for idx in range(1, len(kept_brep_ids)):
+        fid = kept_brep_ids[idx]
+        if fid != current:
+            runs.append((current, start, idx))
+            current = fid
+            start = idx
+    runs.append((current, start, len(kept_brep_ids)))
+
+    result: list[dict[str, Any]] = []
+    for fid, tri_start, tri_end in runs:
+        face = raw_faces[fid]
+        surf = BRepAdaptor_Surface(face.wrapped, True)
+        surf_type = surf.GetType()
+        kind = kind_map.get(surf_type, 'freeform')
+
+        seg_areas = tri_areas[tri_start:tri_end]
+        total_tri_area = float(seg_areas.sum())
+        try:
+            exact_area = float(face.area)
+            area = exact_area if math.isfinite(exact_area) and exact_area > 0.0 else total_tri_area
+        except Exception:
+            area = total_tri_area
+
+        if total_tri_area > 1e-12:
+            centroid = (tri_centroids[tri_start:tri_end] * seg_areas[:, None]).sum(axis=0) / total_tri_area
+        else:
+            centroid = tri_centroids[tri_start:tri_end].mean(axis=0)
+
+        normal_vec: np.ndarray | None = None
+        if kind == 'plane':
+            try:
+                n = face.normal_at()
+                candidate = np.array([float(n.X), float(n.Y), float(n.Z)], dtype=np.float64)
+                norm = float(np.linalg.norm(candidate))
+                if math.isfinite(norm) and norm > 1e-9:
+                    normal_vec = candidate / norm
+            except Exception:
+                normal_vec = None
+        if normal_vec is None:
+            summed = cross[tri_start:tri_end].sum(axis=0)
+            norm = float(np.linalg.norm(summed))
+            if math.isfinite(norm) and norm > 1e-12:
+                normal_vec = summed / norm
+            else:
+                try:
+                    n = face.normal_at()
+                    candidate = np.array([float(n.X), float(n.Y), float(n.Z)], dtype=np.float64)
+                    c_norm = float(np.linalg.norm(candidate))
+                    normal_vec = candidate / c_norm if math.isfinite(c_norm) and c_norm > 1e-9 else np.array([0.0, 0.0, 1.0])
+                except Exception:
+                    normal_vec = np.array([0.0, 0.0, 1.0])
+
+        entry: dict[str, Any] = {
+            'id': int(fid),
+            'range': [int(tri_start), int(tri_end)],
+            'kind': kind,
+            'areaMm2': _clean_float(max(area, 1e-6), 3),
+            'centerMm': [_clean_float(centroid[0]), _clean_float(centroid[1]), _clean_float(centroid[2])],
+            'normal': [_clean_float(normal_vec[0], 5), _clean_float(normal_vec[1], 5), _clean_float(normal_vec[2], 5)],
+        }
+        try:
+            if surf_type == GeomAbs_Cylinder:
+                radius = float(surf.Cylinder().Radius())
+                if math.isfinite(radius) and radius > 0.0:
+                    entry['radiusMm'] = _clean_float(radius, 3)
+            elif surf_type == GeomAbs_Sphere:
+                radius = float(surf.Sphere().Radius())
+                if math.isfinite(radius) and radius > 0.0:
+                    entry['radiusMm'] = _clean_float(radius, 3)
+            elif surf_type == GeomAbs_Torus:
+                radius = float(surf.Torus().MajorRadius())
+                if math.isfinite(radius) and radius > 0.0:
+                    entry['radiusMm'] = _clean_float(radius, 3)
+        except Exception:
+            pass
+        result.append(entry)
+    return result
+
+
+def _tessellate_shape_with_topology(
     shape: Any,
     deflection: float = 0.05,
     angular_deflection: float = 0.25,
-) -> tuple[np.ndarray, np.ndarray, list[tuple[float, float, float, float] | None] | None]:
-    """Tessellate a build123d/OCP shape in mm, welding vertices and tracking per-triangle colors."""
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    list[tuple[float, float, float, float] | None] | None,
+    list[dict[str, Any]],
+]:
+    """Tessellate a build123d/OCP shape in mm, preserving per-triangle colors and B-Rep face ranges."""
     import build123d as bd
     from OCP.BRep import BRep_Tool
     from OCP.TopAbs import TopAbs_Orientation
@@ -364,10 +490,12 @@ def tessellate_shape_with_faces(
     pts_list: list[tuple[float, float, float]] = []
     tris_list: list[tuple[int, int, int]] = []
     tri_colors: list[tuple[float, float, float, float] | None] = []
+    tri_brep_ids: list[int] = []
     has_face_override = bool(region_painters)
     offset = 0
 
-    for face in bd_shape.faces():
+    raw_faces = list(bd_shape.faces())
+    for brep_idx, face in enumerate(raw_faces):
         raw_face = face.wrapped
         if raw_face is None:
             continue
@@ -394,23 +522,39 @@ def tessellate_shape_with_faces(
             else:
                 tris_list.append((tri.Value(1) + offset - 1, tri.Value(2) + offset - 1, tri.Value(3) + offset - 1))
             tri_colors.append(face_rgba)
+            tri_brep_ids.append(brep_idx)
 
         offset += n_nodes
 
     if not pts_list or not tris_list:
-        return np.zeros((0, 3), dtype=np.float64), np.zeros((0, 3), dtype=np.int64), None
+        return np.zeros((0, 3), dtype=np.float64), np.zeros((0, 3), dtype=np.int64), None, []
     pts = np.asarray(pts_list, dtype=np.float64)
     tri_arr = np.asarray(tris_list, dtype=np.int64)
     if not np.isfinite(pts).all():
         raise ValueError('Nonfinite coordinates in tessellated B-Rep shape')
 
     welded_pts, welded_tris, valid_mask = weld_mesh(pts, tri_arr, dist=1e-5, return_mask=True)
+    kept_brep_ids = [fid for fid, keep in zip(tri_brep_ids, valid_mask) if keep]
+    brep_faces = _describe_brep_faces(raw_faces, kept_brep_ids, welded_pts, welded_tris)
+
     if not has_face_override:
-        return welded_pts, welded_tris, None
+        return welded_pts, welded_tris, None, brep_faces
 
     filtered_colors = [c for c, keep in zip(tri_colors, valid_mask) if keep]
     _apply_region_painters(welded_pts, welded_tris, filtered_colors, region_painters)
-    return welded_pts, welded_tris, filtered_colors
+    return welded_pts, welded_tris, filtered_colors, brep_faces
+
+
+def tessellate_shape_with_faces(
+    shape: Any,
+    deflection: float = 0.05,
+    angular_deflection: float = 0.25,
+) -> tuple[np.ndarray, np.ndarray, list[tuple[float, float, float, float] | None] | None]:
+    """Tessellate a build123d/OCP shape in mm, welding vertices and tracking per-triangle colors."""
+    pts, tris, face_colors, _ = _tessellate_shape_with_topology(
+        shape, deflection=deflection, angular_deflection=angular_deflection
+    )
+    return pts, tris, face_colors
 
 
 def tessellate_shape(
@@ -434,7 +578,7 @@ def _tessellate_all(
         total_tris = 0
         all_pts_list: list[np.ndarray] = []
         for raw_label, usd_id, shape in normalized_parts:
-            pts_mm, tris, face_colors = tessellate_shape_with_faces(
+            pts_mm, tris, face_colors, brep_faces = _tessellate_shape_with_topology(
                 shape, deflection=deflection, angular_deflection=angular
             )
             if len(tris) == 0:
@@ -451,6 +595,8 @@ def _tessellate_all(
             }
             if face_colors is not None:
                 mesh_entry['face_colors'] = face_colors
+            if brep_faces:
+                mesh_entry['brep_faces'] = brep_faces
             meshes.append(mesh_entry)
         last_total = total_tris
         if 0 < total_tris <= MAX_TRIANGLES:

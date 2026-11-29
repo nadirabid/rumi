@@ -20,6 +20,7 @@ import '../plugins/print-studio/tests/viewer-glb.spec.ts'
 import '../plugins/print-studio/tests/assembly-motion.spec.ts'
 
 import '../plugins/print-studio/tests/cursor-surfaces.spec.ts'
+import '../plugins/print-studio/tests/sub-regions.spec.ts'
 import '../plugins/print-studio/tests/analog.spec.ts'
 
 import '../plugins/print-studio/tests/model-focus.spec.ts'

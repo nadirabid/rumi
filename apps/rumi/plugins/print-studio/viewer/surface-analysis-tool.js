@@ -14,17 +14,31 @@ const vector = (values, row) => Array.from(values.subarray(row * 3, row * 3 + 3)
 
 function partPage(parts, offset) {
   return { total: parts.length, parts: parts.slice(offset, offset + pageSize).map(part => ({
-    partPath: part.partPath, triangles: part.triangles, surfaceCount: part.surfaces.order.length, boundsMm: part.boundsMm.map(readable),
+    partPath: part.partPath, triangles: part.triangles, surfaceCount: part.surfaces.order.length,
+    ...(part.brepFaces?.length ? { brepFaceCount: part.brepFaces.length } : {}),
+    boundsMm: part.boundsMm.map(readable),
   })) }
 }
 
 function surfacePage(part, offset) {
   const data = part.surfaces
+  const brepFaces = part.brepFaces?.length
+    ? part.brepFaces.slice(offset, offset + pageSize).map(face => ({
+      brepFaceId: face.brepFaceId,
+      kind: face.kind,
+      triangles: face.triangles,
+      areaMm2: readable(face.areaMm2),
+      centerMm: face.centerMm.map(readable),
+      normal: face.normal.map(readable),
+      ...(face.radiusMm !== undefined ? { radiusMm: readable(face.radiusMm) } : {}),
+      ...(face.boundsMm ? { boundsMm: face.boundsMm.map(readable) } : {}),
+    }))
+    : undefined
   return { partPath: part.partPath, total: data.order.length, surfaces: Array.from(data.order.subarray(offset, offset + pageSize), row => ({
     surfaceId: data.surfaceIds[row], triangles: data.triangles[row], areaMm2: readable(data.areas[row]),
     centerMm: vector(data.centers, row), boundsMm: [...vector(data.minimums, row), ...vector(data.maximums, row)],
     meanNormal: vector(data.normals, row),
-  })) }
+  })), ...(brepFaces ? { brepFaceTotal: part.brepFaces.length, brepFaces } : {}) }
 }
 
 async function readCoverageMap(target, sourceHash, signal) {

@@ -42,11 +42,11 @@ Rumi 在创建或更新特征名称时读取模型源文件、查看从不同角
 
 调用 `viewer_analyze_surfaces` 时传入 `coverage: true`，可检查已保存的区域表中尚未命名的三角形。有效的区域表也可能存在覆盖缺口。概览返回全部与未覆盖三角形的数量和面积（平方毫米），并分页列出受影响的部件。指定 `partPath` 后，工具用 `surfaceIds`、`faceRanges` 或 `faceRangesPath` 所指的 JSON 数组给出未覆盖区域的精确选区。翻页时传入返回的 `sourceHash` 和 `regionMapKey`，确保继续查看相同版本的两个文件。
 
-模型有已保存的名称时，光标默认使用**命名区域**，否则使用**局部**。将指针悬停在特征上即可高亮该特征并显示其名称。放大可逐级显示已命名的细节，即使某个细节表面和包含它的特征同宽也能分别选中。较小的表面通过 `parentId` 指明包含它的命名表面。点击或轻触可固定当前选区，旋转或缩放时仍会保留。要在请求中引用特征，请说出或输入特征名称或已保存的别名。标签只显示在预览中。请求提及当前区域表中的特征时，`modelFocus.requests` 会记录匹配的特征及源码版本。
+模型有已保存的名称时，光标默认使用**命名区域**，否则使用**局部**。将指针悬停在特征上即可高亮该特征并显示其名称。放大可逐级显示已命名的细节，即使某个细节表面和包含它的特征同宽也能分别选中。继续放大超过叶级表面区域时，查看器会自动细化到单个 B-Rep 面（发布含 `rumi:brepFaces` 时）或连通几何表面，并递归将该面裁剪细分为精确子区域，最细可达 0.25 毫米（最多 8 级）。较小的已命名表面通过 `parentId` 指明包含它的命名表面。点击或轻触可固定当前选区，旋转或缩放时仍会保留；按住 Shift 点击可一次固定最多八个位置。要在请求中引用特征，请说出或输入特征名称或已保存的别名。标签只显示在预览中。请求提及当前区域表中的特征时，`modelFocus.requests` 会记录匹配的特征及源码版本。
 
-要以青绿色显示已保存的特征，请将名称、ID 或别名传给 `viewer_highlight.region`，并提供当前模型标识。查看器绘制的位置与命名区域模式相同。自定义 STL 高亮可通过 `regionName` 提供标签。高亮不影响测量、导出或封面。传入空字符串 `meshPath`、更换源码版本或切换模型会清除高亮。只有 `rendered` 表示可见查看器已绘制高亮。
+要以青绿色显示已保存的特征，请将名称、ID 或别名传给 `viewer_highlight.region`，并提供当前模型标识。传入 `viewer_highlight.subRegion`（例如精确的 `subRegion.address` 如 `b14/01`、`s12/01`，或方向词 `upper-left`、`front`、`top`、`center`）即可直接高亮裁剪后的子区域，无需生成 STL 文件。查看器绘制的位置与命名区域模式相同。自定义 STL 高亮可通过 `regionName` 提供标签。高亮不影响测量、导出或封面。传入空字符串 `meshPath`、更换源码版本或切换模型会清除高亮。只有 `rendered` 表示可见查看器已绘制高亮。
 
-`viewer_cursor_snapshot` 在调用方对话预览的几何光标模式下捕获固定选区或当前悬停目标。只要预览仍打开，即使窗口隐藏也可以捕获固定选区。结果包括 PNG、捕获时间、相机和模型标识。图片保持视口的取景范围，长边最多为 1,600 像素，必要时降低分辨率以符合上传大小限制。光标命中网格时，结果包括部件路径、三角形索引和命中点。在命名区域模式下，结果用 `named_regions` 表明指向功能不可用。预览关节时，`region.modelLocalPoint` 定位已保存的表面，世界坐标则随部件姿势改变。
+`viewer_cursor_snapshot` 在调用方对话预览的几何光标模式与命名区域模式下捕获固定选区（或按住 Shift 点击的多点选区）或当前悬停目标。只要预览仍打开，即使窗口隐藏也可以捕获固定选区。结果包括 PNG、捕获时间、相机和模型标识。图片保持视口的取景范围，长边最多为 1,600 像素，必要时降低分辨率以符合上传大小限制。光标命中网格时，结果包括部件路径、三角形索引、命中点、`surfaceNormal` 以及可选的 `brepFace` 元数据（`id`、`kind`、`areaMm2`、`centerMm`、`normal`、`radiusMm`）。在命名区域模式下，`region.namedRegion` 报告从根特征到命中特征的 `{ id, name, kind, path }`，放大命中还包含 `region.subRegion`（`address`、`label`、`level`、`depth`、`boundsMm`、`centerMm`、`sizeMm`、`normal`、`uAxis`、`vAxis`）并导出裁剪后的三角形；完整表面特征会导出其所有组成部件上选中的三角形并将 `selection.mode` 设为 `named`，而曲线和点特征报告 `faceIndex: null`、`partPath: []`、`modelLocalPoint`、`modelLocalBlob: null`，省略 `selection`，并将 `meshUnavailable` 设为 `empty_selection`。按住 Shift 固定多个点时，`pins[]` 会列出每个编号引用并在 `mesh.path` 中合并导出的三角形。预览关节时，`region.modelLocalPoint` 定位已保存的表面，世界坐标则随部件姿势改变。
 
 捕获包含可编辑模型中的选中三角形时，`mesh.path` 提供 `.rumi/cursor-selections` 下二进制 STL 文件的项目相对路径，`mesh.triangleCount` 报告导出的三角形数量。STL 使用模型局部毫米坐标，Z 轴朝上，应用已保存姿势下的部件变换，不含查看器的放置变换。要以青绿色显示用户选区，请先核对 `identity.design` 与当前模型，再将导出的路径原样传给 `viewer_highlight.meshPath`。无法导出时，`meshUnavailable` 报告 `unsupported_model`、`empty_selection`、`geometry_unavailable` 或 `storage_failed`。仍可查看图像和光标详情。
 

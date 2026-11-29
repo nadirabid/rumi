@@ -303,5 +303,20 @@ with tempfile.TemporaryDirectory(prefix='rumi-cad-publish-') as tmp:
     uni_usd = (uni_dir / 'model.usda').read_text(encoding='utf-8')
     assert 'GeomSubset' not in uni_usd
     assert 'primvars:displayColor' in uni_usd
+    assert 'rumi:brepFaces' in uni_usd
+    assert 'rumi:brepFaces' in kit_usd
 
-print('CAD_PUBLISH_CHECKS_OK: STEP/BREP/USD publish, RUMI_CHECKS, badges, multi-color GeomSubsets, and B-Rep control recipes')
+    # Verify B-Rep face ranges cover every triangle on a mixed plane + cylinder solid
+    bored = bd.Box(20, 12, 8) - bd.Cylinder(3, 20)
+    bored.label = 'BoredBlock'
+    bored_dir = project / 'models' / 'bored'
+    bored_report = CAD['publish'](bored_dir, [bored], check=False)
+    bored_usd = (bored_dir / 'model.usda').read_text(encoding='utf-8')
+    brep_line = next(line for line in bored_usd.splitlines() if 'rumi:brepFaces' in line)
+    brep_faces = json.loads(json.loads(brep_line.split('=', 1)[1].strip()))
+    assert len(brep_faces) == 7, brep_faces
+    assert sum(face['range'][1] - face['range'][0] for face in brep_faces) == bored_report['triangles']
+    cyl = next(face for face in brep_faces if face['kind'] == 'cylinder')
+    assert abs(cyl['radiusMm'] - 3.0) < 1e-3, cyl
+
+print('CAD_PUBLISH_CHECKS_OK: STEP/BREP/USD publish, RUMI_CHECKS, badges, multi-color GeomSubsets, B-Rep faces, and control recipes')

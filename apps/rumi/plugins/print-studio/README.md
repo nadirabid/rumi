@@ -38,6 +38,8 @@ Reviews use the configured Baseten credential with any primary model. Bison rece
 
 Each print project stores one JSON diagnostic per session turn in its `.rumi-diagnostics/skill-reviews/` directory, so a project folder copy includes the records for every session. The record identifies a skip reason or counts attempts, completed decisions, and failures. It lists the reminder kinds sent and the last failure stage when applicable. The first turn for a project imports its earlier Cordis storage records and preserves any project-local copy. The standard `/export` ZIP includes delivered reminders in the session log.
 
+The project also saves a private JSON diagnostic when each Bison call settles under `.rumi-diagnostics/skill-review-calls/`. Each record identifies the session, turn, and attempt and contains the exact JSON request body, validated decision scores, threshold, and reminder outcomes or failure. The body includes the bounded conversation excerpts sent to Bison. Authentication headers stay out of the diagnostic.
+
 ## Build and test
 
 After editing the viewer, rebuild its browser bundle with `pnpm --filter dsh-rumi run build:print-studio-client`. Package behavior tests live in [tests/](tests/). For changes that affect the installed app, follow [Rumi’s build instructions](../../../../RUMI.md#build) and [installed validation checks](../../tests/README.md#validation-tool-qualification).

@@ -51,20 +51,20 @@ async function ensureDirectory(path) {
   if (!(await lstat(path)).isDirectory()) throw new Error('The review directory is not a real directory')
 }
 
-/** Store Bison outcomes inside their project and import any records from the prior storage domain.
+/** Store Bison turn outcomes and call diagnostics in private project files.
  * @param {Function} diagnosticsDirectory Locate host-owned diagnostics under a canonical project root.
  * @param {object | undefined} legacyStore Open legacy domain to read, if available.
  * @returns {object} Project writer and asynchronous legacy-store cleanup.
  */
 export function createProjectSkillReviewStore(diagnosticsDirectory, legacyStore) {
   const migrations = new Map()
-  async function save(root, record, preserve) {
+  async function save(root, folder, suffix, entry, preserve = false) {
     const base = diagnosticsDirectory(root)
     await ensureDirectory(base)
-    const directory = join(base, 'skill-reviews')
+    const directory = join(base, folder)
     await ensureDirectory(directory)
-    const key = `${createHash('sha256').update(record.sessionId).digest('hex')}-${record.turn}`
-    const path = join(directory, `${key}.json`)
+    const key = createHash('sha256').update(entry.record.sessionId).digest('hex')
+    const path = join(directory, `${key}-${suffix}.json`)
     if (preserve) {
       const existing = await lstat(path).catch(error => {
         if (error.code !== 'ENOENT') throw error
@@ -76,7 +76,7 @@ export function createProjectSkillReviewStore(diagnosticsDirectory, legacyStore)
     try {
       const file = await open(temporary, 'wx', 0o600)
       try {
-        await file.writeFile(`${JSON.stringify({ version: skillReviewDomain.version, record })}\n`)
+        await file.writeFile(`${JSON.stringify(entry)}\n`)
         await file.sync()
       } finally { await file.close() }
       await rename(temporary, path)
@@ -87,8 +87,13 @@ export function createProjectSkillReviewStore(diagnosticsDirectory, legacyStore)
       await unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error })
     }
   }
+  const putTurn = (root, record, preserve) => save(root, 'skill-reviews', record.turn,
+    { version: skillReviewDomain.version, record }, preserve)
   return {
-    put(root, record) { return save(root, record, false) },
+    put: putTurn,
+    putCall(root, record) {
+      return save(root, 'skill-review-calls', `${record.turn}-${record.attempt}`, { version: 1, record })
+    },
     migrate(root, sessionIds) {
       if (!legacyStore) return
       const previous = migrations.get(root)
@@ -96,7 +101,7 @@ export function createProjectSkillReviewStore(diagnosticsDirectory, legacyStore)
       const ids = new Set(sessionIds)
       const operation = (async () => {
         for (const [, record] of legacyStore.table('turns').entries()) {
-          if (ids.has(record.sessionId)) await save(root, record, true)
+          if (ids.has(record.sessionId)) await putTurn(root, record, true)
         }
       })()
       migrations.set(root, operation)
@@ -229,12 +234,13 @@ async function regionStatus(cwd, path, hash) {
   }
 }
 
-async function review(transport, key, state, signal, threshold) {
+async function review(transport, key, call, signal) {
   const response = await transport(endpoint, {
     method: 'POST', redirect: 'error', signal,
     headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ model, state, questions }),
+    body: JSON.stringify(call.request),
   })
+  call.httpStatus = response.status
   if (!response.ok) {
     await response.body?.cancel()
     throw new Error(`Baseten returned HTTP ${response.status}`)
@@ -245,7 +251,7 @@ async function review(transport, key, state, signal, threshold) {
     if (answer?.type !== 'noul' || !Number.isFinite(answer.noul) || answer.noul < 0 || answer.noul > 1) {
       throw new Error('Baseten returned an invalid decision')
     }
-    return [name, answer.noul >= threshold]
+    return [name, answer.noul]
   }))
 }
 
@@ -284,7 +290,7 @@ function emptyProgress() {
 
 /**
  * Review completed steps in registered Print Studio conversations, one active review per project.
- * Store a per-turn outcome with counts and reminder kinds in the user's project.
+ * Store per-turn outcomes and settled Bison requests with their decisions in the user's project.
  * @param {object} ctx Host context.
  * @param {object} config Review cadence, limits and decision threshold.
  * @param {Function} resolveKey Resolve the Baseten credential at turn admission.
@@ -298,10 +304,10 @@ export function applySkillReminders(ctx, config, resolveKey, createUserMessage, 
   const writes = new Map()
   const lifetime = new AbortController()
 
-  function save(session, cwd, data) {
+  function save(session, cwd, data, put = reviewStore.put) {
     const previous = writes.get(session) ?? Promise.resolve()
-    const writing = previous.then(() => reviewStore.put(cwd, { sessionId: session.id, ...data })).catch(() => {
-      ctx.logger.warn('Print Studio could not record the Bison skill review status. Work will continue.')
+    const writing = previous.then(() => put(cwd, { sessionId: session.id, ...data })).catch(() => {
+      ctx.logger.warn('Print Studio could not save Bison review diagnostics. Work will continue.')
     })
     writes.set(session, writing)
     void writing.then(() => { if (writes.get(session) === writing) writes.delete(session) })
@@ -311,21 +317,28 @@ export function applySkillReminders(ctx, config, resolveKey, createUserMessage, 
     const { step, actions, plan, agent, reviewStats } = state
     const signal = AbortSignal.any([state.signal, AbortSignal.timeout(config.timeoutMs)])
     let stage = 'prepare'
+    let call
     try {
       const changes = await changedModels(state, config.maxModels, signal)
       signal.throwIfAborted()
       if (state.request !== request) return
       stage = 'provider'
-      reviewStats.attempts++
-      const flags = await review(transport, state.key, {
-        request: request.text, draft, completedStep: step, recentActions: actions, plan,
-        changedModels: changes.map(({ change, status }) => ({ change, regionMap: status })),
-      }, signal, config.threshold)
+      call = {
+        turn: state.turn, attempt: ++reviewStats.attempts, startedAt: Date.now(), threshold: config.threshold,
+        request: { model, questions, state: {
+          request: request.text, draft, completedStep: step, recentActions: actions, plan,
+          changedModels: changes.map(({ change, status }) => ({ change, regionMap: status })),
+        } },
+      }
+      const scores = await review(transport, state.key, call, signal)
+      call.scores = scores
       reviewStats.completed++
       stage = 'apply'
       const remindersSent = []
       const unresolved = []
-      if (flags.namedRegions && !state.sent.has('namedRegions')) {
+      const regionFlagged = scores.namedRegions >= config.threshold
+      const regionAlreadySent = state.sent.has('namedRegions')
+      if (regionFlagged && !regionAlreadySent) {
         for (const { path, signature, hash, status } of changes) {
           signal.throwIfAborted()
           if (!needsMap(status) || await fileSignature(join(state.cwd, path)) !== signature) continue
@@ -335,13 +348,28 @@ export function applySkillReminders(ctx, config, resolveKey, createUserMessage, 
           }
         }
       }
-      if (signal.aborted || state.request !== request || agent.inbox.nextStep.length || agent.status !== 'running') return
+      if (signal.aborted) call.blockedBy = state.signal.aborted ? 'turn-ended' : 'timeout'
+      else if (state.request !== request) call.blockedBy = 'request-changed'
+      else if (agent.inbox.nextStep.length) call.blockedBy = 'inbox-pending'
+      else if (agent.status !== 'running') call.blockedBy = 'agent-inactive'
+      if (call.blockedBy) return
+      const conciseFlagged = scores.conciseReply >= config.threshold
+      const conciseAlreadySent = state.sent.has('conciseReply')
+      const draftIsCurrent = textStep === state.textStep
+      const decisions = {
+        namedRegions: !regionFlagged ? 'below-threshold'
+          : regionAlreadySent ? 'already-sent' : unresolved.length ? 'eligible' : 'no-current-map-issue',
+        conciseReply: !conciseFlagged ? 'below-threshold'
+          : conciseAlreadySent ? 'already-sent'
+          : !draft ? 'no-draft' : draftIsCurrent ? 'eligible' : 'draft-changed',
+      }
+      call.decisions = decisions
       const reminders = []
       if (unresolved.length) {
         remindersSent.push('namedRegions')
         reminders.push(`Before ending this turn, follow name-model-regions and save maps that match the final revisions you keep. Use viewer_analyze_surfaces to identify physical features and audit each saved map for unnamed triangles. Finish any edits and validation first.\nCurrent region map findings\n${JSON.stringify(unresolved)}`)
       }
-      if (flags.conciseReply && draft && textStep === state.textStep && !state.sent.has('conciseReply')) {
+      if (decisions.conciseReply === 'eligible') {
         remindersSent.push('conciseReply')
         reminders.push('Reread the project reply guidance. Keep the reply short while preserving requested detail and safety information.')
       }
@@ -351,14 +379,21 @@ export function applySkillReminders(ctx, config, resolveKey, createUserMessage, 
           source: { kind: 'rumi-skill-reminder' },
           content: [{ type: 'text', text: [guidance, ...reminders].join('\n\n') }],
         }))
-        for (const kind of remindersSent) state.sent.add(kind)
+        for (const kind of remindersSent) {
+          state.sent.add(kind)
+          decisions[kind] = 'sent'
+        }
       }
     } catch (_error) {
+      const reason = state.signal.aborted ? 'turn-ended' : signal.aborted ? 'timeout' : 'error'
+      if (call) call.failure = { stage, reason }
       if (!state.signal.aborted) {
         reviewStats.failed++
-        reviewStats.lastFailure = { stage, reason: signal.aborted ? 'timeout' : 'error' }
+        reviewStats.lastFailure = { stage, reason }
         ctx.logger.warn('Print Studio could not complete a Bison skill review. Work will continue.')
       }
+    } finally {
+      if (call) save(agent.session, state.cwd, { ...call, finishedAt: Date.now() }, reviewStore.putCall)
     }
   }
 

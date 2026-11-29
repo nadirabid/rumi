@@ -3,17 +3,17 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write apps/rumi/plugins/print-studio/README.md
 /print-studio:
-  en: c39ceba195e54fa1
-  zh: e6b7376b1c21aa7c
+  en: ca46e27ca5de3b30
+  zh: adaf2954907224b4
 /print-studio/where-to-make-a-change:
-  en: f9c2cfb2e78c6254
-  zh: 0e6320b211cf67dc
+  en: 9519b3a3af26d2f3
+  zh: 7bac446a373bff08
 /print-studio/mechanical-badges:
-  en: 9569cf9d434c812c
+  en: e15adeeb9113363a
   zh: 45a36066cae4e886
 /print-studio/skill-reminders:
-  en: 77a7d0d7ba88eddc
-  zh: 5e40ab8efae24191
+  en: 0bf1a3bf6562517b
+  zh: b5a7a8f58ded7574
 /print-studio/build-and-test:
-  en: c4c9040c3e3b796a
-  zh: 7e56f80ee07525ab
+  en: 37543858ae06a1d1
+  zh: 3993fccadcad8062

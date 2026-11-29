@@ -9,7 +9,7 @@ import Storage from '@deepseek-ai/dsh-storage'
 import * as StorageDomain from '@deepseek-ai/dsh-storage-domain'
 import * as StorageJson from '@deepseek-ai/dsh-storage-json'
 import { createHash } from 'node:crypto'
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { expect, it, vi } from 'vitest'
@@ -70,7 +70,8 @@ it.each([
   { scenario: 'the region decision is negative', status: 'missing', score: 0.01, malformed: false, expected: ['project reply guidance'] },
   { scenario: 'both decisions are negative', status: 'missing', score: 0.01, conciseScore: 0.01, malformed: false, expected: [] },
   { scenario: 'the decision response is malformed', status: 'missing', score: 0.99, malformed: true, expected: [] },
-])('reviews one closing draft when $scenario', async ({ status, score, conciseScore, malformed, expected }) => {
+  { scenario: 'the provider rejects the call', status: 'missing', score: 0.99, malformed: false, httpError: 402, expected: [] },
+])('reviews one closing draft when $scenario', async ({ status, score, conciseScore, malformed, httpError, expected }) => {
   const root = await mkdtemp(join(tmpdir(), 'rumi-review-'))
   const ctx = new Context()
   try {
@@ -108,6 +109,7 @@ it.each([
         },
         questions: { namedRegions: { type: 'noul' }, conciseReply: { type: 'noul' } },
       })
+      if (httpError) return new Response('Private provider error body.', { status: httpError })
       return Response.json({ answers: {
         namedRegions: { type: 'noul', noul: malformed ? null : score },
         conciseReply: { type: 'noul', noul: conciseScore ?? 0.95 },
@@ -120,13 +122,41 @@ it.each([
     await agent.whenIdle()
     expect(fetchDecision).toHaveBeenCalledTimes(expected.length === 1 ? 2 : 1)
     const attempts = expected.length === 1 ? 2 : 1
+    const providerFailure = malformed || Boolean(httpError)
     expect(await savedReviews(ctx, root, agent.session)).toEqual([{
       sessionId, turn: 1, status: 'finished', outcome: 'completed', attempts,
-      completed: malformed ? 0 : attempts,
-      failed: malformed ? 1 : 0,
-      ...malformed ? { lastFailure: { stage: 'provider', reason: 'error' } } : {},
+      completed: providerFailure ? 0 : attempts,
+      failed: providerFailure ? 1 : 0,
+      ...providerFailure ? { lastFailure: { stage: 'provider', reason: 'error' } } : {},
       reminders: expected.map(text => text === 'name-model-regions' ? 'namedRegions' : 'conciseReply'),
     }])
+    const callDirectory = join(diagnosticsDirectory(root), 'skill-review-calls')
+    const callFiles = (await readdir(callDirectory)).sort()
+    expect(callFiles).toHaveLength(attempts)
+    for (const [index, name] of callFiles.entries()) {
+      const path = join(callDirectory, name)
+      const saved = await readFile(path, 'utf8')
+      expect((await stat(path)).mode & 0o777).toBe(0o600)
+      expect(saved).not.toContain('fixture-key')
+      expect(saved).not.toContain('Private provider error body.')
+      const entry = JSON.parse(saved)
+      expect(entry).toMatchObject({ version: 1, record: {
+        sessionId, turn: 1, attempt: index + 1, threshold: config.threshold, httpStatus: index === 0 ? httpError ?? 200 : 200,
+      } })
+      expect(entry.record.request).toEqual(JSON.parse(String(fetchDecision.mock.calls[index]?.[1]?.body)))
+    }
+    const { record: firstCall } = JSON.parse(await readFile(join(callDirectory, callFiles[0]!), 'utf8'))
+    expect(firstCall.finishedAt).toBeGreaterThanOrEqual(firstCall.startedAt)
+    if (providerFailure) {
+      expect(firstCall.failure).toEqual({ stage: 'provider', reason: 'error' })
+      expect(firstCall.scores).toBeUndefined()
+    } else {
+      expect(firstCall.scores).toEqual({ namedRegions: score, conciseReply: conciseScore ?? 0.95 })
+      expect(firstCall.decisions).toEqual({
+        namedRegions: expected.includes('name-model-regions') ? 'sent' : score < config.threshold ? 'below-threshold' : 'no-current-map-issue',
+        conciseReply: expected.includes('project reply guidance') ? 'sent' : 'below-threshold',
+      })
+    }
     const events = agent.session.snapshotEvents()
     const reminders = events.flatMap(event => event.type === 'user/message' && String(event.data.source.kind) === 'rumi-skill-reminder'
       ? event.data.content.flatMap(block => block.type === 'text' ? [block.text] : []) : [])

@@ -165,7 +165,7 @@ export function classifyShellCommand({ name, args }) {
     if (/collision|clearance|intersect|overlap/.test(low) && !/write_text|\.replace\(/.test(low)) return 'collision'
     if (/overhang|manifold|validate\.py|print3d|fdm/.test(low) && !/write_text|\.replace\(/.test(low)) return 'fdm'
     if (/pillow|pil|montage|concat|contact.?sheet/.test(low)) return 'look'
-    if (/build123d|rumi_cad|rumi_joints/.test(low)) return 'sculpt'
+    if (/build123d|rumi_cad|rumi_joints|rumi_shapes/.test(low)) return 'sculpt'
     if (/\.py['"]/.test(low) && /(?:write_text|open\(.*['"]w['"]|\.replace\()/.test(low)) return 'sculpt'
   }
   return null

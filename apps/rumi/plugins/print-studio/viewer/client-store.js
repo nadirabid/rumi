@@ -15,6 +15,7 @@ function sceneUnchanged(previous, next) {
     && JSON.stringify(previous.workingModels) === JSON.stringify(next.workingModels)
     && previous.agentRunning === next.agentRunning
     && (previous.agentActivity ?? null) === (next.agentActivity ?? null)
+    && JSON.stringify(previous.shapeRibbon ?? null) === JSON.stringify(next.shapeRibbon ?? null)
     && previous.selectedModel === next.selectedModel
     && previous.catalogFailed === next.catalogFailed
     && !previous.failed
@@ -141,8 +142,12 @@ export function createViewerClientStore({ ctx, route, kind, maxScenes, artifacts
       }
       if (stopped()) return
       publish(sessionId, { scene, view: viewOf(scene, sessionId) })
-      const opening = scene.design?.url ?? scene.revision
-      if ((scene.objects.length === 0 && !scene.design) || opened.get(sessionId) === opening) return
+      const hasModel = scene.objects.length > 0 || Boolean(scene.design)
+      const ribbonOpen = Boolean(scene.shapeRibbon?.open)
+      const opening = hasModel
+        ? (scene.design?.url ?? scene.revision)
+        : (ribbonOpen ? `ribbon:${scene.shapeRibbon.generation}` : null)
+      if (opening === null || opened.get(sessionId) === opening) return
       opened.set(sessionId, opening)
       ctx.sidebarRight.openTabIn(sessionId, kind)
     }

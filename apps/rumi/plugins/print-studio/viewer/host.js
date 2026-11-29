@@ -2,6 +2,8 @@
  * The mesh preview capability: wires session state, HTTP routes, agent tools,
  * system-prompt context injection, validation, print layout, and Live Voice capture.
  */
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { usdRequiresSeparatePrint } from './usd.js'
 import { registerPrintLayout } from './print-layout/host.js'
 import { createViewerDiagnostics } from './diagnostics.js'
@@ -18,6 +20,7 @@ import { summarizeValidationState } from './validation-summary.js'
 import { createViewerSessions, designIdentity, modelContextJson, sceneReport } from './host-state.js'
 import { registerViewerRoutes } from './host-routes.js'
 import { registerViewerTools } from './host-tools.js'
+import { createShapeRibbon } from './ribbon/analyzer.js'
 
 /**
  * Register the preview routes, prompt context, voice hook, and scene tools.
@@ -62,6 +65,106 @@ export function applyViewer(ctx, defineTool, diagnosticsDirectory, loadTimeoutMs
 
   store = createViewerSessions({ ctx, loads, receipts, events, cursors, focus, validation })
 
+  let liveVoiceBridge = null
+  let llmService = null
+  let sessionController = null
+  ctx.inject(['llm'], scoped => {
+    llmService = scoped.llm
+    scoped.effect(() => () => { if (llmService === scoped.llm) llmService = null }, 'print viewer: shape ribbon llm')
+  })
+  ctx.inject(['sessionController'], scoped => {
+    sessionController = scoped.sessionController
+    scoped.effect(() => () => { if (sessionController === scoped.sessionController) sessionController = null }, 'print viewer: shape ribbon session controller')
+  })
+  const ribbonContext = sessionId => {
+    const record = store.sessions.get(sessionId)
+    const design = record?.source?.state()
+    const dims = design?.report?.dimensions
+    const regions = design?.regionMap?.regions?.map(region => region.name) ?? []
+    return {
+      modelName: record?.models?.find(model => model.path === record.selectedModel)?.name ?? null,
+      dimensionsMm: dims ? { x: Math.round(dims.x), y: Math.round(dims.y), z: Math.round(dims.z) } : null,
+      regionNames: regions,
+    }
+  }
+  const ribbon = validationConfig?.shapeRibbon?.enabled
+    ? createShapeRibbon({
+      getLlm: () => llmService,
+      config: validationConfig.shapeRibbon,
+      diagnostics,
+      onChange: sessionId => events.notify(sessionId),
+      onSettled: (sessionId, snapshot) => {
+        if (!snapshot?.cards?.length) return
+        const list = snapshot.cards.map(card => `(${card.index}) ${card.label}`).join(', ')
+        liveVoiceBridge?.sendThinking(
+          sessionId,
+          `A vertical 3D shape ribbon is now visible on the right side of the viewer for "${snapshot.topic}" with numbered options: ${list}. Wait briefly if the child is choosing; if they pick a number or tap a card, delegate their choice.`,
+        )
+      },
+      onSelect: (sessionId, picked) => {
+        if (!picked) return
+        liveVoiceBridge?.sendThinking(
+          sessionId,
+          `The child selected shape ribbon option #${picked.index}: ${picked.label}. Delegate this choice when they finish describing where or how to apply it.`,
+        )
+      },
+    })
+    : null
+
+  async function useRibbonCard(sessionId, cardId, signal) {
+    if (!ribbon) return { ok: false, error: 'ribbon_unavailable' }
+    const summary = ribbon.agentSummary(sessionId)
+    const card = summary?.visibleCards?.find(item => item.index === summary.selectedCard?.index && cardId === ribbon.read(sessionId)?.selectedId)
+      ?? (() => {
+        const read = ribbon.read(sessionId)
+        const idx = read?.cards?.find(item => item.id === cardId)?.index
+        return idx ? summary?.visibleCards?.find(item => item.index === idx) : null
+      })()
+    if (!card) return { ok: false, error: 'card_not_found' }
+    if (!sessionController?.resolveAgent) return { ok: false, error: 'session_unavailable' }
+    const resolved = await sessionController.resolveAgent(SessionId(sessionId))
+    if ('error' in resolved) return { ok: false, error: 'session_unavailable' }
+    let cursorBlock = null
+    const record = store.sessions.get(sessionId)
+    const hasModel = Boolean(record?.source || record?.history?.current()?.objects?.length)
+    if (hasModel) {
+      const cursorSignal = signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(450)])
+        : AbortSignal.timeout(450)
+      try {
+        const snap = JSON.parse(await captureReference(sessionId, cursorSignal))
+        if (snap.status === 'captured') {
+          const { image, ...rest } = snap
+          cursorBlock = { snapshot: rest, image }
+        }
+      } catch (_cursorOptional) {
+        // Cursor capture is optional when the viewer tab is closed or no pin is active.
+      }
+    }
+    const detail = {
+      reference: 'shape-ribbon-selection',
+      topic: summary.topic,
+      selectedCard: card,
+      ...(cursorBlock ? { cursorSnapshot: cursorBlock.snapshot } : {}),
+      instruction: 'The child clicked Use on this 3D shape ribbon card. Build this exact piece using S.build(selectedCard["ops"], size_mm=...) from cad_status().shapes (or its jointsRecipe in rumi_joints.py for movable parts), oriented and scaled cleanly to the model or pinned region.',
+    }
+    const message = createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: `Use shape #${card.index} (${card.label}) from the shape ribbon.` }],
+    })
+    const reference = createUserMessage({
+      source: { kind: 'rumi-shape-ribbon', form: 'notice', summary: `Shape #${card.index}: ${card.label}`, userMessageId: message.id },
+      content: [
+        { type: 'text', text: JSON.stringify(detail) },
+        ...(cursorBlock?.image ? [{ type: 'image', attachment: cursorBlock.image }] : []),
+      ],
+    })
+    resolved.agent.inject(reference)
+    resolved.agent.steer(message)
+    ribbon.dismiss(sessionId)
+    return { ok: true }
+  }
+
   ctx.inject(['systemPrompt'], scoped => {
     scoped.effect(() => scoped.systemPrompt.section({
       name: 'rumi:naming-model-regions',
@@ -82,12 +185,14 @@ export function applyViewer(ctx, defineTool, diagnosticsDirectory, loadTimeoutMs
             ? {
                 ...sceneReport(record),
                 ...(validation ? { displayedDesign: designIdentity(record.source?.state()) } : {}),
+                ...(ribbon?.agentSummary(agent.session.id) ? { shapeRibbon: ribbon.agentSummary(agent.session.id) } : {}),
                 validation: summarizeValidationState(validation?.read(agent.session.id)),
                 workingModels: focus.paths(agent.session.id),
               }
             : {
                 status: 'unavailable',
                 reason: 'viewer_not_initialized',
+                ...(ribbon?.agentSummary(agent.session.id) ? { shapeRibbon: ribbon.agentSummary(agent.session.id) } : {}),
                 validation: summarizeValidationState(validation?.read(agent.session.id)),
               },
         })
@@ -112,6 +217,7 @@ export function applyViewer(ctx, defineTool, diagnosticsDirectory, loadTimeoutMs
 
   ctx.effect(() => async () => {
     store.close()
+    ribbon?.dispose()
     await validation?.dispose()
     await Promise.allSettled([...store.evictions])
     loads.dispose()
@@ -194,9 +300,14 @@ export function applyViewer(ctx, defineTool, diagnosticsDirectory, loadTimeoutMs
   }
 
   ctx.inject(['liveVoice'], scoped => {
+    liveVoiceBridge = scoped.liveVoice
+    scoped.effect(() => () => { if (liveVoiceBridge === scoped.liveVoice) liveVoiceBridge = null }, 'print viewer: live voice bridge')
     scoped.effect(() => scoped.liveVoice.register({
       id: 'print-studio-pointing',
-      instructions: () => 'Delegate all requests about what to highlight or change in the model, including ambiguous requests. Pass spoken feature names through as said. The modeling assistant can use a captured cursor reference for pointing, ask for clarification, and confirm the requested highlight using viewer_highlight. Wait for the rendered result before describing a visible highlight. When mesh shaping controls are active, delegate satisfaction, completion, cancellation, and changes of topic so the modeling assistant can resolve the current edit and clear its controls and highlight before proceeding. Do not merely acknowledge that it is done.',
+      instructions: () => 'Delegate all requests about what to highlight or change in the model, including ambiguous requests. Pass spoken feature names through as said. A vertical 3D shape ribbon of numbered options (1–5) may appear on the right side of the 3D preview while the child describes a shape; if they choose a number or tap a card, delegate their choice cleanly. The modeling assistant can use a captured cursor reference for pointing, ask for clarification, and confirm the requested highlight using viewer_highlight. Wait for the rendered result before describing a visible highlight. When mesh shaping controls are active, delegate satisfaction, completion, cancellation, and changes of topic so the modeling assistant can resolve the current edit and clear its controls and highlight before proceeding. Do not merely acknowledge that it is done.',
+      onTranscriptDelta: ({ sessionId, text }) => {
+        ribbon?.ingestText(sessionId, text, { source: 'voice', context: ribbonContext(sessionId) })
+      },
       captureRequest: async ({ sessionId, requestedAt, signal }) => {
         if (!store.sessions.has(sessionId)) return []
         const record = store.sessions.get(sessionId)
@@ -214,10 +325,22 @@ export function applyViewer(ctx, defineTool, diagnosticsDirectory, loadTimeoutMs
           }),
         }, ...(image ? [{ type: 'image', attachment: image }] : [])]
       },
+      captureDispatch: async ({ sessionId }) => {
+        const summary = ribbon?.agentSummary(sessionId)
+        if (!summary) return []
+        return [{
+          type: 'text',
+          text: JSON.stringify({
+            reference: 'shape-ribbon-at-dispatch',
+            ...summary,
+            instruction: 'The child saw these numbered 3D shape ribbon cards while speaking. If they picked selectedCard or referred to a numbered option (e.g. "number 3"), build from its exact ops via S.build(card["ops"], size_mm=...) from cad_status().shapes (or its jointsRecipe in rumi_joints.py for movable parts).',
+          }),
+        }]
+      },
     }), 'print viewer: spoken pointing references')
   })
 
-  registerViewerRoutes({ ctx, store, diagnostics, receipts, loads, events, cursors, focus, activity, validation })
+  registerViewerRoutes({ ctx, store, diagnostics, receipts, loads, events, cursors, focus, activity, validation, ribbon, ribbonContext, useRibbonCard })
   registerViewerTools({
     ctx, defineTool, store, diagnostics, receipts, loads, events, focus,
     loadTimeoutMs, validationConfig, loadJobs, captureJobs, captureReference,

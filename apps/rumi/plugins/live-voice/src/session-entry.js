@@ -126,6 +126,7 @@ export async function createEntry({
   };
 
   let speechContext = null;
+  let transcriptTurn = '';
   const speechLifetime = new AbortController();
   const submit = createVoiceDispatcher({
     resolveAgent: async () => {
@@ -149,8 +150,18 @@ export async function createEntry({
   });
 
   const dispatch = task => {
-    const content = speechContext ?? Promise.resolve([]);
+    const onset = speechContext ?? Promise.resolve([]);
     speechContext = null;
+    transcriptTurn = '';
+    const dispatchParts = Promise.all(registry.contributors().map(async contributor => {
+      if (!contributor.captureDispatch) return [];
+      try { return await contributor.captureDispatch({ sessionId, text: task.text, signal: speechLifetime.signal }); }
+      catch (_dispatchCaptureFailed) {
+        logger.warn(`Voice dispatch capture failed: ${contributor.id}`);
+        return [];
+      }
+    })).then(parts => parts.flat());
+    const content = Promise.all([onset, dispatchParts]).then(([a, b]) => [...a, ...b]);
     const turn = submit({ ...task, content });
     turns.add(turn);
     scheduleIdleClose();
@@ -201,6 +212,14 @@ export async function createEntry({
         }
       } else if (event.type === 'session.input_transcript.delta') {
         if (typeof event.delta === 'string' && event.delta.trim()) noteUserActivity();
+        if (typeof event.delta === 'string' && event.delta !== '') {
+          transcriptTurn = (transcriptTurn + event.delta).slice(-4000);
+          for (const contributor of registry.contributors()) {
+            if (!contributor.onTranscriptDelta) continue;
+            try { contributor.onTranscriptDelta({ sessionId, delta: event.delta, text: transcriptTurn }); }
+            catch (_transcriptListenerFailed) { logger.warn(`Voice transcript listener failed: ${contributor.id}`); }
+          }
+        }
         if (!speechContext && typeof event.delta === 'string' && event.delta.trim()) {
           if (!bridge.busy && !bridge.snapshot().waitingForTranscript) handoff(null, 'not_sent');
           const requestedAt = new Date().toISOString();
@@ -300,6 +319,14 @@ export async function createEntry({
   return {
     get closed() { return isClosed; },
     answer,
+    sendThinking(targetSessionId, content) {
+      if (isClosed || !live.open || targetSessionId !== sessionId) return false;
+      const trimmed = typeof content === 'string' ? content.trim().slice(0, 1200) : '';
+      if (!trimmed) return false;
+      const eventId = randomUUID();
+      journal.record('host.thinking', { delegationId: null, eventId, content: trimmed });
+      return live.send({ type: 'session.thinking.append', event_id: eventId, delegation_id: null, content: trimmed });
+    },
     noteBadges(scope, projectPath, awards) {
       if (isClosed || !live.open) return;
       let root;

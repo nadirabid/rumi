@@ -8,6 +8,7 @@ import { createLayoutAutosave } from './print-layout/autosave.js'
 import { printLayoutIdentity } from './print-layout/state.js'
 import { createPrintLayoutPanel } from './print-layout/panel.js'
 import { createModelSelector } from './model-selector.js'
+import { createShapeRibbonPanel } from './ribbon/panel.js'
 import { createAnalogPanel } from './analog/controls.js'
 import { createMovementControls } from './movement-controls.js'
 import { parseStl } from './stl.js'
@@ -59,6 +60,7 @@ export function installViewer(ctx, React, primitives) {
   const { PluginArtworkDefault, Button } = primitives
   const ModelSelector = createModelSelector(React, Button)
   const PrintLayoutPanel = createPrintLayoutPanel(React, primitives)
+  const ShapeRibbonPanel = createShapeRibbonPanel(React, primitives)
   const t = ctx.locale.bind(NS)
 
   ctx.effect(() => ctx.locale.register(NS, { en, zh }), 'print viewer: copy')
@@ -71,8 +73,50 @@ export function installViewer(ctx, React, primitives) {
 
   const store = createViewerClientStore({ ctx, route: ROUTE, kind: KIND, maxScenes: MAX_SCENES, artifacts })
 
+  // Forward live chat composer drafts to the host shape-ribbon analyzer without touching upstream chat code.
+  // Use capture phase because Lexical's contenteditable stops bubble propagation on input events.
+  ctx.effect(() => {
+    let draftTimer = null
+    let refreshTimer = null
+    let lastSent = ''
+    const onInput = event => {
+      const node = event.target instanceof Element
+        ? event.target.closest('textarea, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]')
+        : null
+      if (!node || !node.closest('[data-composer-card]')) return
+      const sessionId = ctx.sidebarRight.mounted.getSnapshot()
+      if (!sessionId) return
+      clearTimeout(draftTimer)
+      clearTimeout(refreshTimer)
+      draftTimer = setTimeout(() => {
+        draftTimer = null
+        if (!node.isConnected) return
+        const raw = typeof node.value === 'string' ? node.value : (node.textContent ?? '')
+        const text = raw.replace(/\s+/g, ' ').trim()
+        if (!text || text.split(/\s+/u).length < 3) { lastSent = ''; return }
+        if (text === lastSent) return
+        lastSent = text
+        void fetch(`${ROUTE}/ribbon?sessionId=${encodeURIComponent(sessionId)}`, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ action: 'draft', text: text.slice(0, 2000) }),
+        }).catch(() => {})
+        // Refresh quickly if the 3D preview tab is not yet open and long-polling.
+        refreshTimer = setTimeout(() => {
+          refreshTimer = null
+          void store.refresh(sessionId)
+        }, 450)
+      }, 220)
+    }
+    document.addEventListener('input', onInput, true)
+    return () => {
+      clearTimeout(draftTimer)
+      clearTimeout(refreshTimer)
+      document.removeEventListener('input', onInput, true)
+    }
+  }, 'print viewer: composer draft shape ribbon')
+
   /** The canvas and its three.js adapter; mounted only while the scene has objects. */
-  function Stage({ view, activity = 'idle', t }) {
+  function Stage({ view, activity = 'idle', ribbon = null, onPrintActive = () => {}, t }) {
     const holder = React.useRef(null)
     const regionMarker = React.useRef(null)
     const projectedRegion = React.useRef(null)
@@ -183,6 +227,18 @@ export function installViewer(ctx, React, primitives) {
     const analogRendered = React.useRef(null), analogInput = React.useRef(0)
     const analogValues = React.useRef(null), analogId = React.useRef(null), analogSequence = React.useRef(0), analogDelivery = React.useRef(Promise.resolve())
     const analogAbort = React.useRef(null)
+
+    React.useEffect(() => {
+      onPrintActive(Boolean(printState?.active))
+      return () => onPrintActive(false)
+    }, [printState?.active, onPrintActive])
+
+    const selectedRibbonCard = ribbon?.open && !working && !printState?.active && !view?.design?.analog
+      ? (ribbon.cards?.find(card => card.id === ribbon.selectedId) ?? null)
+      : null
+    React.useEffect(() => {
+      viewport.current?.setRibbonGhost?.(selectedRibbonCard?.spec ?? null)
+    }, [selectedRibbonCard?.id, ribbon?.generation, view?.design?.url, working, printState?.active, Boolean(view?.design?.analog)])
 
     React.useEffect(() => {
       viewport.current?.setActivity(activity)
@@ -463,31 +519,78 @@ export function installViewer(ctx, React, primitives) {
         ? h('p', { role: 'alert', className: view?.design?.analog ? 'pv-error av-error' : 'pv-error' }, t(buildError)) : null)
   }
 
-  function MeshPane({ useScene, t, selectModel }) {
+  function MeshPane({ sessionId, useScene, t, selectModel, ribbonAction }) {
     const state = useScene(value => value)
     const scene = state.scene
     const status = scene?.design ? printValidationLabel(scene) : validationLabel(scene)
     const [busy, setBusy] = React.useState(false)
     const [failed, setFailed] = React.useState(false)
+    const [printActive, setPrintActive] = React.useState(false)
+    const [ribbonBusy, setRibbonBusy] = React.useState(false)
     const request = React.useRef(null)
     React.useEffect(() => () => request.current?.abort(), [])
+
+    const hasModel = Boolean(scene && (scene.objects.length > 0 || scene.design))
+    const ribbonActiveOnEmpty = !hasModel && Boolean(scene?.shapeRibbon?.open || scene?.shapeRibbon?.streaming)
+    React.useEffect(() => {
+      if (!sessionId || !ribbonActiveOnEmpty) return
+      const controller = new AbortController()
+      let timer
+      const pump = async (after = 0) => {
+        try {
+          const response = await fetch(`${ROUTE}/events?sessionId=${encodeURIComponent(sessionId)}&after=${after}`, { signal: controller.signal, cache: 'no-store' })
+          if (!response.ok) throw new Error('Viewer events unavailable')
+          const event = await response.json()
+          if (controller.signal.aborted || event.closed) return
+          if (Number.isSafeInteger(event.version) && event.version !== after) {
+            await store.refresh(sessionId)
+            if (!controller.signal.aborted) void pump(event.version)
+          } else if (!controller.signal.aborted) timer = setTimeout(() => { void pump(after) }, 1000)
+        } catch (_eventsRetry) {
+          if (!controller.signal.aborted) timer = setTimeout(() => { void pump(after) }, 1000)
+        }
+      }
+      void pump()
+      return () => { controller.abort(); clearTimeout(timer) }
+    }, [sessionId, ribbonActiveOnEmpty])
+
     async function select(path) {
       request.current?.abort()
       const controller = new AbortController()
       request.current = controller
       setBusy(true); setFailed(false)
       try { await selectModel(path, controller.signal) }
-      catch { if (!controller.signal.aborted) setFailed(true) }
+      catch (_selectionError) { if (!controller.signal.aborted) setFailed(true) }
       finally { if (!controller.signal.aborted) setBusy(false) }
     }
+    const runRibbon = async (action, payload, trackBusy = false) => {
+      if (!ribbonAction) return
+      if (trackBusy) setRibbonBusy(true)
+      try { await ribbonAction(action, payload) }
+      catch (ribbonError) { console.warn('Shape ribbon action failed', ribbonError) }
+      finally { if (trackBusy) setRibbonBusy(false) }
+    }
+    const working = activityFor(scene) !== 'idle'
+    const hideRibbon = printActive || Boolean(scene?.design?.analog)
     return h('section', { className: 'rumi-print-viewer', 'aria-label': t('title') },
-      h(ModelSelector, { scene, busy: busy || activityFor(scene) !== 'idle', select, t }),
+      h(ModelSelector, { scene, busy: busy || working, select, t }),
       failed || scene?.catalogFailed ? h('p', { className: 'pv-catalog-error', role: 'alert' }, t(failed ? 'selectionFailed' : 'catalogFailed')) : null,
-      status && activityFor(scene) === 'idle' && h('span', { role: 'img', className: 'pv-validation-dot', 'data-tone': validationDotTone(status), 'aria-label': t(status), title: t(status) }),
-      h('div', { className: 'pv-content' }, h(MeshContent, { state, t })))
+      status && !working && h('span', { role: 'img', className: 'pv-validation-dot', 'data-tone': validationDotTone(status), 'aria-label': t(status), title: t(status) }),
+      h('div', { className: 'pv-content' },
+        h(MeshContent, { state, t, onPrintActive: setPrintActive }),
+        !hideRibbon && h(ShapeRibbonPanel, {
+          ribbon: scene?.shapeRibbon ?? null,
+          working,
+          busy: ribbonBusy,
+          t,
+          onSelect: cardId => { void runRibbon('select', { cardId }) },
+          onVary: cardId => { void runRibbon('vary', { cardId }, true) },
+          onUse: cardId => { void runRibbon('use', { cardId }, true) },
+          onDismiss: () => { void runRibbon('dismiss', {}) },
+        })))
   }
 
-  function MeshContent({ state, t }) {
+  function MeshContent({ state, t, onPrintActive }) {
     const scene = state.scene
     if (scene === null || (scene.objects.length === 0 && !scene.design)) {
       return h('section', { className: 'rumi-print-viewer', 'aria-label': t('title') },
@@ -500,7 +603,7 @@ export function installViewer(ctx, React, primitives) {
         h('p', { role: scene.failed ? 'alert' : 'status', className: scene.failed ? 'pv-message' : 'pv-loading' }, scene.failed ? t('previewFailed') : t('loading')))
     }
     return h('section', { className: 'rumi-print-viewer', 'aria-label': t('title') },
-      h(Stage, { key: state.view.sessionId, view: state.view, activity: activityFor(scene), t }),
+      h(Stage, { key: state.view.sessionId, view: state.view, activity: activityFor(scene), ribbon: scene.shapeRibbon ?? null, onPrintActive, t }),
       scene.design?.error?.kind === 'source' ? h('p', { role: 'alert', className: 'pv-error' }, t('sourceFailed')) : null,
       scene.failed ? h('p', { role: 'alert', className: 'pv-error' }, t('previewFailed')) : null)
   }
@@ -538,6 +641,7 @@ export function installViewer(ctx, React, primitives) {
   ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
     name: 'sidebar.right.pane.tab', key: ID, locale: NS,
     inject: sessionId => ({
+      sessionId,
       hooks: { scene: { subscribe: store.subscribe, getSnapshot: () => store.read(sessionId) } },
       selectModel: async (path, signal) => {
         if (!await autosave.flush(layoutSaveKey(store.read(sessionId).view))) throw new Error('Save the current layout before switching models')
@@ -548,6 +652,13 @@ export function installViewer(ctx, React, primitives) {
         })
         if (!response.ok) throw new Error('Model selection failed')
         if (!signal.aborted) await store.refresh(sessionId)
+      },
+      ribbonAction: async (action, payload = {}) => {
+        const response = await fetch(`${ROUTE}/ribbon?sessionId=${encodeURIComponent(sessionId)}`, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ action, ...payload }),
+        })
+        if (response.ok) await store.refresh(sessionId)
       },
     }),
   }, MeshPane)), 'print viewer: tab body')

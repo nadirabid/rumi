@@ -5,3 +5,4 @@ import '../plugins/print-studio/tests/print-layout-panel.spec.tsx'
 
 import '../plugins/print-studio/tests/layout-autosave.spec.ts'
 import '../plugins/print-studio/tests/badges-client.spec.tsx'
+import '../plugins/print-studio/tests/shape-ribbon-panel.spec.tsx'

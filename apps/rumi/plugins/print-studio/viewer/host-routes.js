@@ -16,7 +16,7 @@ const TRACE_PHASES = new Set([
  * @returns {void}
  */
 export function registerViewerRoutes({
-  ctx, store, diagnostics, receipts, loads, events, cursors, focus, activity, validation,
+  ctx, store, diagnostics, receipts, loads, events, cursors, focus, activity, validation, ribbon, ribbonContext, useRibbonCard,
 }) {
   const { sessions, displaySource, displayIdentity, recordFor, serialize, directoryFor, loadSource, discover } = store
 
@@ -57,6 +57,7 @@ export function registerViewerRoutes({
         workingModels: focus.paths(sessionId),
         agentRunning: focus.running(sessionId),
         agentActivity: activity.read(sessionId),
+        shapeRibbon: ribbon?.read(sessionId) ?? null,
         catalogFailed: Boolean(record.catalogError),
       },
     })
@@ -228,4 +229,39 @@ export function registerViewerRoutes({
       return json({ ok: true })
     } catch (error) { return json({ error: String(error.message ?? error) }, 400) }
   }, 'print viewer: control comparison evidence')
+
+  register('/ribbon', ['POST'], async request => {
+    const sessionId = new URL(request.url).searchParams.get('sessionId')
+    if (!sessionId) return json({ error: 'session_required' }, 400)
+    if (!ribbon) return json({ ok: false, error: 'ribbon_disabled' }, 404)
+    let value
+    try { value = JSON.parse(await request.text()) }
+    catch (_invalidJson) { return json({ error: 'invalid_ribbon_action' }, 400) }
+    const action = value?.action
+    if (action === 'draft') {
+      if (typeof value.text !== 'string' || value.text.length > 2000) return json({ error: 'invalid_draft' }, 400)
+      ribbon.ingestText(sessionId, value.text, { source: 'chat', context: ribbonContext?.(sessionId) ?? {} })
+      return json({ ok: true })
+    }
+    if (action === 'select') {
+      if (value.cardId !== null && typeof value.cardId !== 'string') return json({ error: 'invalid_card' }, 400)
+      const state = ribbon.select(sessionId, value.cardId)
+      return state ? json({ ok: true, shapeRibbon: state }) : json({ error: 'card_not_found' }, 404)
+    }
+    if (action === 'vary') {
+      if (typeof value.cardId !== 'string') return json({ error: 'invalid_card' }, 400)
+      const started = ribbon.vary(sessionId, value.cardId, ribbonContext?.(sessionId) ?? {})
+      return started ? json({ ok: true }) : json({ error: 'card_not_found' }, 404)
+    }
+    if (action === 'use') {
+      if (typeof value.cardId !== 'string') return json({ error: 'invalid_card' }, 400)
+      const outcome = await useRibbonCard(sessionId, value.cardId, request.signal)
+      return outcome.ok ? json(outcome) : json(outcome, 409)
+    }
+    if (action === 'dismiss') {
+      ribbon.dismiss(sessionId)
+      return json({ ok: true })
+    }
+    return json({ error: 'unknown_ribbon_action' }, 400)
+  }, 'print viewer: shape ribbon actions')
 }

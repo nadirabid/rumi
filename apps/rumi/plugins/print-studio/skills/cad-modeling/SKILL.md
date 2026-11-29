@@ -5,7 +5,7 @@ description: "Create, import, revise, or restore B-Rep CAD models with build123d
 
 # CAD modeling
 
-Call `cad_status` for the bundled `build123d` Python executable, export helper, and joints kit paths. Run scripts through the ordinary shell tool (`"<executable>" "<script>"`), using its permissions and cancellation; do not build a separate execution service. If the CAD runtime is unavailable, report the setup action returned by the tool.
+Call `cad_status` for the bundled `build123d` Python executable, export helper, joints kit, and shape-ribbon builder (`shapes`, `cad/rumi_shapes.py`) paths. Run scripts through the ordinary shell tool (`"<executable>" "<script>"`), using its permissions and cancellation; do not build a separate execution service. If the CAD runtime is unavailable, report the setup action returned by the tool. When `meshState.shapeRibbon` or voice dispatch context supplies a selected or numbered ribbon card, call `S = types.SimpleNamespace(**runpy.run_path(shapes_path)); part = S.build(card["ops"], size_mm=...)` (or use `card["jointsRecipe"]` from `rumi_joints.py` for movable parts) so the built B-Rep matches the chosen preview.
 
 ## Use checks at each stage
 

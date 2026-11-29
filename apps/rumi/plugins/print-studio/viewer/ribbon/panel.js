@@ -95,7 +95,6 @@ export function createShapeRibbonPanel(React, { Button, createRenderer = createR
 
     if (!open) return null
 
-    const topic = ribbon.topic || t('ribbonMatching')
     const skeletonCount = ribbon.streaming ? Math.max(0, 4 - cards.length) : 0
 
     const bindCanvas = cardId => element => {
@@ -118,8 +117,10 @@ export function createShapeRibbonPanel(React, { Button, createRenderer = createR
     return h('aside', {
       className: 'pv-ribbon',
       'aria-label': t('ribbonLabel'),
+      'aria-busy': Boolean(ribbon.streaming),
       'data-testid': 'shape-ribbon',
       'data-orientation': 'vertical',
+      'data-streaming': ribbon.streaming ? 'true' : 'false',
       onKeyDown,
     },
     selectedCard && h('div', {
@@ -127,9 +128,6 @@ export function createShapeRibbonPanel(React, { Button, createRenderer = createR
       role: 'group',
       'aria-label': t('ribbonSelected', { index: selectedCard.index, label: selectedCard.label }),
     },
-    h('div', { className: 'pv-ribbon-selected-meta' },
-      h('span', { className: 'pv-ribbon-selected-num', 'aria-hidden': 'true' }, selectedCard.index),
-      h('span', { className: 'pv-ribbon-selected-name', title: selectedCard.note || selectedCard.label }, selectedCard.label)),
     h(Button, {
       variant: 'primary', size: 'sm', className: 'pv-ribbon-btn pv-ribbon-btn-primary',
       disabled: working || busy,
@@ -140,49 +138,47 @@ export function createShapeRibbonPanel(React, { Button, createRenderer = createR
       disabled: busy || ribbon.streaming,
       onClick: () => onVary(selectedCard.id),
     }, t('ribbonMoreLike'))),
-    h('div', { className: 'pv-ribbon-glass pv-ribbon-tray' },
-      h('div', { className: 'pv-ribbon-header' },
-        h('span', { className: 'pv-ribbon-dot', 'data-streaming': ribbon.streaming ? 'true' : 'false', 'aria-hidden': 'true' }),
-        h('span', { className: 'pv-ribbon-topic', title: topic }, topic),
-        h('button', {
-          type: 'button', className: 'pv-ribbon-close',
-          'aria-label': t('ribbonDismiss'), title: t('ribbonDismiss'),
-          onClick: onDismiss,
-        }, h(CloseIcon))),
-      h('div', {
-        className: 'pv-ribbon-track',
-        role: 'listbox',
-        'aria-label': t('ribbonLabel'),
-        'aria-orientation': 'vertical',
-      },
-      cards.map(card => {
-        const isSelected = card.id === selectedId
-        const tooltip = card.note ? `${card.label} — ${card.note}` : card.label
-        return h('button', {
-          key: card.id,
-          type: 'button',
-          className: 'pv-ribbon-card',
-          role: 'option',
-          'aria-selected': isSelected,
-          'aria-pressed': isSelected,
-          'aria-label': t('ribbonCardTitle', { index: card.index, label: card.label }),
-          'data-card-id': card.id,
-          'data-card-index': card.index,
-          title: tooltip,
-          onClick: () => onSelect(card.id),
-          onMouseEnter: () => setHoveredId(card.id),
-          onMouseLeave: () => setHoveredId(current => (current === card.id ? null : current)),
-          onFocus: () => setHoveredId(card.id),
-          onBlur: () => setHoveredId(current => (current === card.id ? null : current)),
+    h('div', { className: 'pv-ribbon-column' },
+      h('button', {
+        type: 'button', className: 'pv-ribbon-glass pv-ribbon-close',
+        'aria-label': t('ribbonDismiss'), title: t('ribbonDismiss'),
+        onClick: onDismiss,
+      }, h(CloseIcon)),
+      h('div', { className: 'pv-ribbon-glass pv-ribbon-tray' },
+        h('div', {
+          className: 'pv-ribbon-track',
+          role: 'listbox',
+          'aria-label': t('ribbonLabel'),
+          'aria-orientation': 'vertical',
         },
-        h('span', { className: 'pv-ribbon-badge', 'aria-hidden': 'true' }, card.index),
-        h('canvas', { className: 'pv-ribbon-canvas', 'aria-hidden': 'true', ref: bindCanvas(card.id) }),
-        h('span', { className: 'pv-ribbon-label' }, card.label))
-      }),
-      Array.from({ length: skeletonCount }, (_, idx) => h('div', {
-        key: `skeleton-${idx}`,
-        className: 'pv-ribbon-skeleton',
-        'aria-hidden': 'true',
-      })))))
+        cards.map(card => {
+          const isSelected = card.id === selectedId
+          const tooltip = card.note ? `${card.label} — ${card.note}` : card.label
+          return h('button', {
+            key: card.id,
+            type: 'button',
+            className: 'pv-ribbon-card',
+            role: 'option',
+            'aria-selected': isSelected,
+            'aria-pressed': isSelected,
+            'aria-label': t('ribbonCardTitle', { index: card.index, label: card.label }),
+            'data-card-id': card.id,
+            'data-card-index': card.index,
+            title: tooltip,
+            onClick: () => onSelect(card.id),
+            onMouseEnter: () => setHoveredId(card.id),
+            onMouseLeave: () => setHoveredId(current => (current === card.id ? null : current)),
+            onFocus: () => setHoveredId(card.id),
+            onBlur: () => setHoveredId(current => (current === card.id ? null : current)),
+          },
+          h('span', { className: 'pv-ribbon-badge', 'aria-hidden': 'true' }, card.index),
+          h('canvas', { className: 'pv-ribbon-canvas', 'aria-hidden': 'true', ref: bindCanvas(card.id) }),
+          h('span', { className: 'pv-ribbon-label' }, card.label))
+        }),
+        Array.from({ length: skeletonCount }, (_, idx) => h('div', {
+          key: `skeleton-${idx}`,
+          className: 'pv-ribbon-skeleton',
+          'aria-hidden': 'true',
+        }))))))
   }
 }

@@ -1,61 +1,5 @@
 // Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
 
-exports[`blocks surface presentation when new triangle pairs intersect, regardless of agent assessment 1`] = `
-{
-  "assessments": null,
-  "evidenceId": null,
-  "expectations": [
-    {
-      "effect": "Raise crown",
-      "key": "p1",
-      "preserve": "Keep wall intact",
-    },
-  ],
-  "geometry": [
-    {
-      "baselineIntersectionPairs": 52,
-      "id": "p1:min",
-      "intersectionPairs": 52,
-      "newIntersectionPairs": 1,
-    },
-    {
-      "baselineIntersectionPairs": 52,
-      "id": "p1:max",
-      "intersectionPairs": 52,
-      "newIntersectionPairs": 1,
-    },
-    {
-      "baselineIntersectionPairs": 52,
-      "id": "combined:min",
-      "intersectionPairs": 52,
-      "newIntersectionPairs": 1,
-    },
-    {
-      "baselineIntersectionPairs": 52,
-      "id": "combined:max",
-      "intersectionPairs": 52,
-      "newIntersectionPairs": 1,
-    },
-  ],
-  "id": "<prepared-controls>",
-  "identity": {
-    "contentHash": "one",
-    "path": "/project/model.usda",
-    "revision": 1,
-    "url": "/source/one",
-  },
-  "next": "Revise the controls, then prepare and validate again.",
-  "report": null,
-  "status": "needs_revision",
-}
-`;
-
-exports[`delivers the saved model path in the first agent request on an ordinary follow-up 1`] = `
-[
-  "{"missingRegionMaps":["models/truck/model.usda"],"regionCheckErrors":[]}",
-]
-`;
-
 exports[`documents creating multiple models and bringing a named entry into view 1`] = `
 {
   "analog": "Prepare, validate, review, and present temporary visual mesh edit controls on the USD preview. prepare (or open) stages controls without showing them and requires an expected effect and preserved features for every axis. validate generates actual-mesh before/after and displacement-overlay images for endpoints and combinations. Inspect every image, then review each axis and combined effects using the evidenceId; accept only useful, well-behaved edits, otherwise revise and prepare again. present requires accepted current evidence. Changes to the model, fields, parts or ranges require new validation. Pending work is reminded in context. Freeze the latest visible values into a recipe JSON before translating the edit back into exact build123d B-Rep CAD edits (cut_solid for cuts; parametric dimensions, lofts, or fillets for deformations while preserving exact joints); close cancels. Read mesh-edit-controls for intent and quality guidance. Persistent joint controls are authored in USD, independently of this workflow.",
@@ -66,7 +10,7 @@ description: "Create, import, revise, or restore B-Rep CAD models with build123d
 
 # CAD modeling
 
-Call \`cad_status\` for the bundled \`build123d\` Python executable, export helper, and joints kit paths. Run scripts through the ordinary shell tool (\`"<executable>" "<script>"\`), using its permissions and cancellation; do not build a separate execution service. If the CAD runtime is unavailable, report the setup action returned by the tool.
+Call \`cad_status\` for the bundled \`build123d\` Python executable, export helper, joints kit, and shape-ribbon builder (\`shapes\`, \`cad/rumi_shapes.py\`) paths. Run scripts through the ordinary shell tool (\`"<executable>" "<script>"\`), using its permissions and cancellation; do not build a separate execution service. If the CAD runtime is unavailable, report the setup action returned by the tool. When \`meshState.shapeRibbon\` or voice dispatch context supplies a selected or numbered ribbon card, call \`S = types.SimpleNamespace(**runpy.run_path(shapes_path)); part = S.build(card["ops"], size_mm=...)\` (or use \`card["jointsRecipe"]\` from \`rumi_joints.py\` for movable parts) so the built B-Rep matches the chosen preview.
 
 ## Use checks at each stage
 
@@ -287,7 +231,7 @@ Use \`build123d\` B-Rep CAD Python scripts for saved 3D models and Three.js for 
 
 \`build123d\` works directly in **millimetres, Z up** — matching the viewer, measurements, cursor snapshots, and highlight regions with no unit scaling. Standard exported USD files use metres, Z up; the helper and viewer handle that conversion automatically. Keep named parts and parametric construction in your source scripts. Limit every solid part to **at most 2 colors** (prefer 1 color per part when practical, and split extra-colored details into separate assembled parts to avoid slow, wasteful filament swaps). Use the existing shell tool to run scripts with the \`cad_status\` Python executable (\`"<executable>" "<script>"\`); no GUI window is needed.
 
-Call \`viewer_load\` with a USD path to bring it into view; use the current \`meshState\` context for models, selection, load errors and measurements. Self-contained static USD previews support at most 64 MiB and 200,000 triangles. Keep detailed STEP/B-Rep originals when explicitly making a lighter preview. Failed exports or loads retain the last successful preview and are not completed edits. Use \`viewer_transform\` for placement and \`viewer_camera\` for the viewing angle. Preview checks do not establish print readiness.
+Call \`viewer_load\` with a USD path to bring it into view; use the current \`meshState\` context for models, selection, load errors and measurements. When the person picks a card from the live shape ribbon or refers to a numbered ribbon option (reported in \`meshState.shapeRibbon\` or voice dispatch context), build that exact piece using \`S.build(card["ops"], size_mm=...)\` from \`cad_status().shapes\` (or the card's \`jointsRecipe\` in \`rumi_joints.py\` for moving parts). Self-contained static USD previews support at most 64 MiB and 200,000 triangles. Keep detailed STEP/B-Rep originals when explicitly making a lighter preview. Failed exports or loads retain the last successful preview and are not completed edits. Use \`viewer_transform\` for placement and \`viewer_camera\` for the viewing angle. Preview checks do not establish print readiness.
 
 Executable \`model.js\`/\`model.mjs\` previews are disabled by project isolation. Preserve them when migrating their actual geometry into \`build123d\`. Do not modify the viewer or approximate an existing model from a screenshot.
 
@@ -645,135 +589,6 @@ Open controls before applying the requested cut. To restore material below an al
 }
 `;
 
-exports[`explains omitted field values and accepts the same controls when zero values are supplied 1`] = `[Error: Missing values object. Provide an initial numeric value for every control axis, for example values: {"width": 0}. For displacement fields, start every value at 0.]`;
-
-exports[`freezes the latest released field values and invalidates controls when the source changes 1`] = `
-{
-  "fields": [
-    {
-      "dimensions": [
-        3,
-        3,
-        3,
-      ],
-      "key": "crown",
-      "offsets": [
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        10,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-      ],
-      "origin": [
-        -10,
-        -10,
-        -10,
-      ],
-      "spacing": [
-        10,
-        10,
-        10,
-      ],
-    },
-  ],
-  "operation": "fields",
-  "values": {
-    "crown": -0.75,
-  },
-}
-`;
-
-exports[`keeps admitted references while browsing changes, with separate agent work and recorded context 1`] = `
-[
-  {
-    "name": "rumi:model-focus",
-    "text": "{"modelFocus":{"currentSelection":{"path":"models/dragon/model.glb","revision":2},"requests":[{"messageId":"request-one","selectionAtAdmission":{"path":"models/cup/model.glb","revision":2}}],"workingModel":"models/cup/model.glb","availableModels":[{"name":"cup","path":"models/cup/model.glb"}]}}",
-  },
-]
-`;
-
-exports[`keeps admitted references while browsing changes, with separate agent work and recorded context 2`] = `
-"You are an AI agent powered by DeepSeek Harness.
-
-Resolve model references before editing. Explicit model names and captured pointing references take precedence over the selected model. Resolve named regions from a feature name or alias the person says or types. namedRegionsMentioned lists exact name matches detected at admission, even in questions or corrections. Interpret the action and intended model from the message and verify the saved revision. For an otherwise unqualified request, use the selection captured when that request entered the inbox, not a later selection. Voice references include the selection at speech capture; prefer that over inbox-time selection. Continued work stays on its established model. If a new selection conflicts with ongoing work and intent is ambiguous, ask which model the person means. Browsing alone never retargets work. Call viewer_working_model with the discovered model entry before inspecting or editing that model; change it when your work changes targets. Clear it before asking a clarification or when no model is being worked on. The green dot reports your declared work, not a lock, proof of an edit, or the user selection. If the model does not exist yet, create its entry first. Use viewer_load only when you intend to change what the person sees."
-`;
-
 exports[`loads editable source and exposes placement, camera and revision-scoped errors > acknowledged highlight result 1`] = `
 {
   "message": "The visible viewer rendered this teal highlight. Use it as the visual reference for the requested change.",
@@ -782,149 +597,11 @@ exports[`loads editable source and exposes placement, camera and revision-scoped
 }
 `;
 
-exports[`preserves append-only runtime context across unchanged requests and emits fresh snapshots on changes and retries 1`] = `
-[
-  [
-    [
-      {
-        "text": "<system-reminder>
-The following information describes your current session:
-
-{"meshState":{"selection":"helmet","workingModel":"helmet"}}
-</system-reminder>",
-        "type": "text",
-      },
-    ],
-  ],
-  [
-    [
-      {
-        "text": "<system-reminder>
-The following information describes your current session:
-
-{"meshState":{"selection":"helmet","workingModel":"helmet"}}
-</system-reminder>",
-        "type": "text",
-      },
-    ],
-  ],
-  [
-    [
-      {
-        "text": "<system-reminder>
-The following information describes your current session:
-
-{"meshState":{"selection":"helmet","workingModel":"helmet"}}
-</system-reminder>",
-        "type": "text",
-      },
-    ],
-    [
-      {
-        "text": "<system-reminder>
-The following information describes your current session. It replaces earlier versions of this context, including any retained in conversation summaries.
-
-{"meshState":{"selection":"cube","workingModel":"helmet"}}
-</system-reminder>",
-        "type": "text",
-      },
-    ],
-  ],
-  [
-    [
-      {
-        "text": "<system-reminder>
-The following information describes your current session:
-
-{"meshState":{"selection":"helmet","workingModel":"helmet"}}
-</system-reminder>",
-        "type": "text",
-      },
-    ],
-    [
-      {
-        "text": "<system-reminder>
-The following information describes your current session. It replaces earlier versions of this context, including any retained in conversation summaries.
-
-{"meshState":{"selection":"cube","workingModel":"helmet"}}
-</system-reminder>",
-        "type": "text",
-      },
-    ],
-    [
-      {
-        "text": "<system-reminder>
-The following information describes your current session. It replaces earlier versions of this context, including any retained in conversation summaries.
-
-{"meshState":{"selection":"dragon","workingModel":"helmet"}}
-</system-reminder>",
-        "type": "text",
-      },
-    ],
-  ],
-  [
-    [
-      {
-        "text": "<system-reminder>
-The following information describes your current session:
-
-{"meshState":{"selection":"helmet","workingModel":"helmet"}}
-</system-reminder>",
-        "type": "text",
-      },
-    ],
-    [
-      {
-        "text": "<system-reminder>
-The following information describes your current session. It replaces earlier versions of this context, including any retained in conversation summaries.
-
-{"meshState":{"selection":"cube","workingModel":"helmet"}}
-</system-reminder>",
-        "type": "text",
-      },
-    ],
-    [
-      {
-        "text": "<system-reminder>
-The following information describes your current session. It replaces earlier versions of this context, including any retained in conversation summaries.
-
-{"meshState":{"selection":"dragon","workingModel":"helmet"}}
-</system-reminder>",
-        "type": "text",
-      },
-    ],
-  ],
-]
-`;
-
-exports[`publishes the analog workflow in model instructions and removes it on unload 1`] = `
-"You are an AI agent powered by DeepSeek Harness.
-
-For each new interactive mesh edit or correction, load the current mesh-edit-controls skill even if earlier conversation turns contain control advice. Design the interaction from their intent and the current model: identify the feature, useful degrees of freedom, and what must stay fixed before choosing an operation. Use surface profiles for connected outline changes and target-plane facets for flat patches when appropriate. Measure their effect and preserve interfaces; moving two parts together does not establish fit or wall thickness. Use built-in operations only when their actual geometry math matches that edit; otherwise generate model-specific displacement fields for supported connectivity-preserving variations. Do not require prepared controls files, subject-specific presets, or special user wording. Prepare a small set of meaningful controls with expected effects and preserved features. Run viewer_controls validation, inspect every returned before/after and displacement image, assess each axis and combined extremes, then present. Follow the pending-review context; generating evidence is not a quality pass. Revise unsuitable controls and revalidate. A rendered receipt confirms delivery, not suitability. When the person says controls are wrong or ineffective, re-read the skill, inspect the binding and revise the interaction; do not re-label the same operation or silently make a static edit. Preserve wanted unsaved adjustments and never bake a rejected preview. Executable JavaScript previews remain disabled. Keep controls open while exploring; freeze the latest visible values and translate the frozen recipe into exact build123d CAD edits (using cut_solid for exact cuts, and updating parametric dimensions, lofts, or fillets for deformations while preserving exact joints) only when resolving an accepted edit. Close on explicit cancel. Verify the published revision before claiming a save."
-`;
-
 exports[`records a refused presentation and repeats the pending review in the next agent request 1`] = `
 [
   {
     "text": "Error: Validate the controls and review the images before presenting them",
     "type": "text",
-  },
-]
-`;
-
-exports[`records explicit validation tools and their results within one agent turn > explicit validation instructions 1`] = `"For multi-part or movable prints, read cad-modeling and printable-joints, build connectors from the separate-print joints recipes, and publish a complete assembly with every physical mesh, root fixture, connection, axis, pivot and full movement range. Moving parts must print separately and assemble afterward; publish with mode="separate", connectors with practical insertion and retention (retainer where applicable), and disassembly actions (translate, rotate, snap) or paths for every nonroot part. Legacy print-in-place movement requires redesign, not just relabeling. Include pins, caps and axles. CAD publish writes STEP and USDA revisions and preserves assembly metadata. Preserve requested features, connectors, controls and ranges during repairs. Use RUMI_CHECKS from each publish to guide draft iteration. Keep exploring while draft findings are open. Once the design is ready, resolve blocking findings, call validation_mechanics, and if it returns needs_repair fix the failing geometry or disassembly step in the same turn, republish, and re-run validation_mechanics until it passes before calling validation_accept with the returned fingerprint. The bundled Bullet checker holds only the root, without ideal joints. The open viewer refreshes checks for the selected saved revision automatically; explicit validation tools reuse completed stages. No automatic repair turns run. Read the matching meshState.validation report before claiming acceptance. Missing descriptions, disconnected pieces and blocked movement require repair. Unavailable, unsupported or incomplete checks remain unverified. A passing rigid-contact test does not certify assembly accessibility, deformation, material strength or slicer readiness."`;
-
-exports[`records explicit validation tools and their results within one agent turn 1`] = `
-[
-  {
-    "printReady": false,
-    "stage": "mechanics",
-    "status": "passed",
-  },
-  {
-    "printReady": false,
-    "stage": "accepted",
-    "status": "accepted",
   },
 ]
 `;

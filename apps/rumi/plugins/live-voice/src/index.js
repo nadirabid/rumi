@@ -85,6 +85,11 @@ export function apply(ctx, config) {
   }, 'live-voice sessions');
 
   const registry = createLiveVoiceRegistry();
+  ctx.effect(() => registry.attachThinking((targetSessionId, content) => {
+    const current = reservation;
+    if (!current?.entry || current.stopping || lifetime.signal.aborted) return false;
+    return current.entry.sendThinking(targetSessionId, content);
+  }), 'live-voice thinking sink');
   ctx.provide('liveVoice', registry);
 
   const compose = (sessionId) => composeInstructions({

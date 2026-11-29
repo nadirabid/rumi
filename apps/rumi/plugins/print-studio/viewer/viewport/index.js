@@ -30,6 +30,7 @@ import { disposeModel } from './model.js'
 import { captureCoverThumbnail } from './cover.js'
 import { createPrintController } from './print-controller.js'
 import { createShapeController } from './shape-controller.js'
+import { buildRibbonPieceGroup } from '../ribbon/geometry.js'
 
 /** Fallbacks for a stage mounted outside a themed tree, such as a test fixture. */
 const FALLBACK_INK = '#8a8a8a'
@@ -77,6 +78,7 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
   const poses = new Map()
   let highlightOverlay = null, highlightId = null, highlightVisible = true
   let surfaceOverlay = null, surfaceMaterial = null
+  let ribbonGhost = null
   let design = null, designUrl = null, requestedUrl = null, generation = 0, cameraCommand = null
   let sceneRevision = 0, sceneGeneration = 0
   let designSpec = null, designVolume = null, designPending = null, requestedRenderRequest = null
@@ -321,6 +323,7 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     (pointer, ray) => shapeController.active ? editPicker.pick(pointer, ray, surfaceOverlay ? [...volumeNodes, surfaceOverlay] : volumeNodes) : undefined,
     (hit, ray, _pinned, allPins) => {
       updateNamedHit(hit, allPins)
+      if (ribbonGhost) updateRibbonGhostPlacement()
       if (!marker) return
       marker.hit = marker.pick(hit, ray)
     },
@@ -397,10 +400,69 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     surfaceMaterial = null
     surfaceOverlay = null
   }
+  function clearRibbonGhost() {
+    if (!ribbonGhost) return
+    ribbonGhost.group.removeFromParent()
+    ribbonGhost.dispose()
+    ribbonGhost = null
+  }
+  function updateRibbonGhostPlacement() {
+    if (!ribbonGhost) return
+    const ready = !printController.active && !shapeController.active && highlightVisible
+    const modelBounds = previewBounds()
+    if (!ready || modelBounds.isEmpty()) {
+      ribbonGhost.group.visible = false
+      return
+    }
+    ribbonGhost.group.visible = true
+    const sphere = modelBounds.getBoundingSphere(new THREE.Sphere())
+    const targetSize = THREE.MathUtils.clamp(sphere.radius * 0.42, 8, 60)
+    const gSize = ribbonGhost.bounds.getSize(new THREE.Vector3())
+    const gCenter = ribbonGhost.bounds.getCenter(new THREE.Vector3())
+    const longest = Math.max(gSize.x, gSize.y, gSize.z, 0.2)
+    const scale = targetSize / longest
+    const pin = hover.pins().at(-1) ?? null
+    const root = ribbonGhost.group
+    root.scale.setScalar(scale)
+    if (pin?.point) {
+      const normal = new THREE.Vector3(0, 0, 1)
+      if (pin.object && Number.isInteger(pin.faceIndex)) {
+        const savedHit = motionPreview?.savedHit(pin.object, pin.point)
+        const localN = triangleModelLocalNormal(savedHit?.node ?? pin.object, designRoot, pin.faceIndex)
+        if (localN) normal.fromArray(localN).transformDirection(designRoot.matrixWorld).normalize()
+      } else if (pin.subRegion?.normal) {
+        normal.fromArray(pin.subRegion.normal).transformDirection(designRoot.matrixWorld).normalize()
+      } else {
+        normal.subVectors(pin.point, sphere.center)
+        if (normal.lengthSq() > 1e-6) normal.normalize()
+        else normal.set(0, 0, 1)
+      }
+      const localOut = ribbonGhost.mountWall ? new THREE.Vector3(0, -1, 0) : new THREE.Vector3(0, 0, 1)
+      root.quaternion.setFromUnitVectors(localOut, normal)
+      const anchorLocal = ribbonGhost.mountWall
+        ? new THREE.Vector3(gCenter.x, ribbonGhost.bounds.max.y, gCenter.z)
+        : new THREE.Vector3(gCenter.x, gCenter.y, ribbonGhost.bounds.min.z)
+      const worldOffset = anchorLocal.multiplyScalar(scale).applyQuaternion(root.quaternion)
+      root.position.copy(pin.point).sub(worldOffset)
+    } else {
+      root.quaternion.identity()
+      const clearance = Math.max(2, sphere.radius * 0.08)
+      root.position.set(
+        sphere.center.x - gCenter.x * scale,
+        sphere.center.y - gCenter.y * scale,
+        modelBounds.max.z + clearance - ribbonGhost.bounds.min.z * scale,
+      )
+    }
+    root.updateMatrixWorld(true)
+  }
   function showOverlay(visible) {
     highlightOverlay?.setVisible(visible)
     if (surfaceOverlay) surfaceOverlay.visible = visible && !printController.active
     if (namedAgent) namedAgent.root.visible = visible && !printController.active && !shapeController.active
+    if (ribbonGhost) {
+      if (visible) updateRibbonGhostPlacement()
+      else ribbonGhost.group.visible = false
+    }
   }
 
   function clearHighlight() {
@@ -505,6 +567,7 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
       controls.update()
     }
     syncHighlight()
+    if (ribbonGhost) updateRibbonGhostPlacement()
     hover.invalidate()
     render()
     return measurement.report
@@ -747,7 +810,9 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
       const longest = Math.max(size.x, size.y, 1)
       const resolution = Math.min(1600, longest * 2)
       let image
+      const ghostVisible = ribbonGhost?.group.visible ?? false
       try {
+        if (ribbonGhost) ribbonGhost.group.visible = false
         updateNamedVisuals()
         renderer.setPixelRatio(1)
         for (const limit of new Set([resolution, Math.min(resolution, 960), Math.min(resolution, 640)])) {
@@ -758,6 +823,7 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
           if (image.length <= MAX_CURSOR_IMAGE_CHARS) break
         }
       } finally {
+        if (ribbonGhost) ribbonGhost.group.visible = ghostVisible
         renderer.setPixelRatio(ratio)
         renderer.setSize(size.x, size.y, false)
         render()
@@ -783,6 +849,20 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     },
     /** Reveal a named region for keyboard focus and retain its existing mouse or touch state. */
     setRegionFocused(focused) { regionFocused = focused; render() },
+    /** Show or clear a translucent 3D shape-ribbon ghost anchored to the pinned surface or above the model. */
+    setRibbonGhost(spec) {
+      clearRibbonGhost()
+      if (spec && !closed) {
+        ribbonGhost = buildRibbonPieceGroup(spec, { ghost: true, showMountWall: false })
+        if (ribbonGhost) {
+          ribbonGhost.group.name = 'Rumi shape ribbon ghost'
+          ribbonGhost.group.renderOrder = 2
+          scene.add(ribbonGhost.group)
+          updateRibbonGhostPlacement()
+        }
+      }
+      render()
+    },
     /** Set local presentation visibility without confirming the proposed region. */
     setHighlightVisible(visible) {
       highlightVisible = visible
@@ -934,6 +1014,7 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
       updateNamedHit(null)
       namedIndex = null; namedMap = null; namedDesign = null
       clearHighlight()
+      clearRibbonGhost()
       if (design) { shapeController.clear(); disposeDesign(design) }
       design = null
       measurement = null

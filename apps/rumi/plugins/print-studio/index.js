@@ -100,6 +100,18 @@ export const Config = z.object({
     maxModels: z.number().step(1).min(1).max(64).default(16),
     threshold: z.number().min(0.5).max(1).default(0.8),
   }).default({}),
+  shapeRibbon: z.object({
+    enabled: z.boolean().default(true),
+    provider: z.string().min(1).default('rumi-chatgpt'),
+    model: z.string().min(1).default('gpt-6.2-sol'),
+    fallbackProvider: z.string().min(1).default('baseten'),
+    fallbackModel: z.string().min(1).default('deepseek-ai/DeepSeek-V4.1-Flash-1017-Fast'),
+    debounceMs: z.number().step(1).min(50).max(2000).default(280),
+    wordStride: z.number().step(1).min(2).max(20).default(6),
+    timeoutMs: z.number().step(1).min(1000).max(20000).default(8000),
+    maxCards: z.number().step(1).min(2).max(6).default(5),
+    maxOutputTokens: z.number().step(1).min(128).max(2048).default(700),
+  }).default({}),
   viewerLoadTimeoutMs: z.number().step(1).min(1).max(25000).default(8000),
   viewerDiagnosticsDirectory: z.string().default(join(homedir(), '.rumi', 'viewer-logs')),
 })

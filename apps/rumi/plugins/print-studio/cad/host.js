@@ -30,8 +30,9 @@ export async function cadStatus(configured, home) {
         executable: resolve(path),
         helper: fileURLToPath(new URL('./rumi_cad.py', import.meta.url)).replace(`${sep}app.asar${sep}`, `${sep}app.asar.unpacked${sep}`),
         joints: fileURLToPath(new URL('./rumi_joints.py', import.meta.url)).replace(`${sep}app.asar${sep}`, `${sep}app.asar.unpacked${sep}`),
+        shapes: fileURLToPath(new URL('./rumi_shapes.py', import.meta.url)).replace(`${sep}app.asar${sep}`, `${sep}app.asar.unpacked${sep}`),
         skill: 'cad-modeling',
-        execution: 'Use the shell tool: executable script.py. build123d runs locally in millimetres, Z up, without a window. Read cad-modeling before editing. helper["publish"] saves STEP and USDA revisions and prints RUMI_CHECKS findings. joints is the separate-print millimetre modelling kit with ready-made joint recipes; read printable-joints before modelling moving parts.',
+        execution: 'Use the shell tool: executable script.py. build123d runs locally in millimetres, Z up, without a window. Read cad-modeling before editing. helper["publish"] saves STEP and USDA revisions and prints RUMI_CHECKS findings. joints is the separate-print millimetre modelling kit with ready-made joint recipes; read printable-joints before modelling moving parts. shapes builds exact build123d solids directly from a chosen shape-ribbon card op tree (S.build(card["ops"], size_mm=...)).',
       }
     } catch (error) {
       if (!['ENOENT', 'ENOTDIR', 'EACCES'].includes(error.code)) throw error

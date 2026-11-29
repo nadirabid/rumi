@@ -1,7 +1,7 @@
 /** Contributor registry for Live Voice context. */
 
 /** Contributor fields the host will call. */
-export const CONTRIBUTOR_FIELDS = ['instructions', 'thinking', 'commentary', 'captureRequest'];
+export const CONTRIBUTOR_FIELDS = ['instructions', 'thinking', 'commentary', 'captureRequest', 'captureDispatch', 'onTranscriptDelta'];
 
 /**
  * Contributors consulted when a live session needs context.
@@ -9,11 +9,13 @@ export const CONTRIBUTOR_FIELDS = ['instructions', 'thinking', 'commentary', 'ca
  * The host owns the wire: delegation ids, channel caps, and timing. A
  * contributor supplies content and never touches the socket. Registration is
  * ordered and disposable; a duplicate id fails rather than silently replacing.
- * @returns {{register: (contributor: object) => () => void, contributors: () => {id: string, order: number}[]}} the registry.
+ * @returns {{register: (contributor: object) => () => void, contributors: () => {id: string, order: number}[], sendThinking: (sessionId: string, content: string) => boolean, attachThinking: (fn: (sessionId: string, content: string) => boolean) => () => void}} the registry.
  */
 export function createLiveVoiceRegistry() {
   /** @type {{id: string, order: number}[]} */
   const entries = [];
+  /** @type {((sessionId: string, content: string) => boolean) | null} */
+  let thinkingSink = null;
   return {
     register(contributor) {
       const id = contributor?.id;
@@ -35,6 +37,16 @@ export function createLiveVoiceRegistry() {
     /** Contributions in `order`, as the host reads them at session start. */
     contributors() {
       return [...entries];
+    },
+    /** Send an out-of-band silent thinking note to the active live voice session for `sessionId`. */
+    sendThinking(sessionId, content) {
+      if (!thinkingSink || typeof sessionId !== 'string' || typeof content !== 'string' || !content.trim()) return false;
+      return thinkingSink(sessionId, content.trim());
+    },
+    /** Bind the host-owned active session sink for silent thinking updates. */
+    attachThinking(fn) {
+      thinkingSink = fn;
+      return () => { if (thinkingSink === fn) thinkingSink = null; };
     },
   };
 }

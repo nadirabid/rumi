@@ -101,6 +101,13 @@ export const en = {
   webgl: 'The 3D view is unavailable. Ask Rumi about the model instead.',
   view: '3D model. Drag to orbit, scroll to zoom.',
   previewFailed: 'The model could not be loaded. Ask Rumi to show it again.',
+  ribbonLabel: 'Shape options',
+  ribbonDismiss: 'Hide shape options',
+  ribbonMoreLike: 'More like this',
+  ribbonUse: 'Use #{index}',
+  ribbonMatching: 'Finding shapes…',
+  ribbonSelected: 'Selected shape #{index}: {label}',
+  ribbonCardTitle: 'Shape {index}: {label}',
 }
 
 export const zh = {
@@ -205,4 +212,11 @@ export const zh = {
   webgl: '3D 视图不可用。可以让 Rumi 介绍这个模型',
   view: '3D 模型。拖动旋转，滚动缩放。',
   previewFailed: '模型加载失败。请 Rumi 再次展示',
+  ribbonLabel: '形状选项',
+  ribbonDismiss: '隐藏形状选项',
+  ribbonMoreLike: '更多类似形状',
+  ribbonUse: '使用 #{index}',
+  ribbonMatching: '正在寻找形状…',
+  ribbonSelected: '已选择形状 #{index}：{label}',
+  ribbonCardTitle: '形状 {index}：{label}',
 }

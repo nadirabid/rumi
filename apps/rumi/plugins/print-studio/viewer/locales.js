@@ -105,7 +105,6 @@ export const en = {
   ribbonDismiss: 'Hide shape options',
   ribbonMoreLike: 'More like this',
   ribbonUse: 'Use #{index}',
-  ribbonMatching: 'Finding shapes…',
   ribbonSelected: 'Selected shape #{index}: {label}',
   ribbonCardTitle: 'Shape {index}: {label}',
 }
@@ -216,7 +215,6 @@ export const zh = {
   ribbonDismiss: '隐藏形状选项',
   ribbonMoreLike: '更多类似形状',
   ribbonUse: '使用 #{index}',
-  ribbonMatching: '正在寻找形状…',
   ribbonSelected: '已选择形状 #{index}：{label}',
   ribbonCardTitle: '形状 {index}：{label}',
 }

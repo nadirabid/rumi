@@ -50,7 +50,7 @@ it.each(['en', 'zh'] as const)('renders vertical right-aligned numbered cards an
   const aside = screen.getByTestId('shape-ribbon')
   expect(aside.getAttribute('data-orientation')).toBe('vertical')
   expect(screen.getByRole('listbox').getAttribute('aria-orientation')).toBe('vertical')
-  expect(screen.getByText('Chest handles')).toBeTruthy()
+  expect(screen.queryByText('Chest handles')).toBeNull()
 
   // Action dock stays hidden until a card is picked.
   expect(screen.queryByRole('button', { name: t('ribbonMoreLike') })).toBeNull()

@@ -40,6 +40,8 @@ Rumi 将徽章、待处理评审和评审请求的私有记录保存在 `~/.rumi
 
 每个打印项目在自己的 `.rumi-diagnostics/skill-reviews/` 目录中为每个会话轮次保存一条 JSON 诊断记录，复制项目文件夹即可带走所有会话的记录。记录说明跳过原因，或统计尝试次数、已完成的判定和失败次数。记录还列出已发送的提醒类型以及最近的失败阶段（若有）。项目的首个轮次会导入先前的 Cordis 存储记录，并保留已有的项目内副本。标准 `/export` ZIP 在会话日志中包含已发送的提醒。
 
+每次 Bison 调用结束后，项目也会在 `.rumi-diagnostics/skill-review-calls/` 下保存一条私有 JSON 诊断记录。记录标明会话、轮次和尝试次数，并包含实际发送的 JSON 请求体、通过验证的判定分数、阈值以及提醒结果或失败信息。请求体包含发送给 Bison 的有限对话摘录。诊断记录不会保存身份验证请求头。
+
 ## 构建与测试
 
 修改查看器后，运行 `pnpm --filter dsh-rumi run build:print-studio-client` 重新构建浏览器端。插件行为测试在 [tests/](tests/) 目录中。若变更影响已安装的应用，请参阅 [Rumi 构建说明](../../../../RUMI.md#build)和[安装后验证检查](../../tests/README.zh.md#validation-tool-qualification)。

@@ -3,16 +3,18 @@ import * as THREE from 'three'
 import { createSurfaceIndex } from './surfaces.js'
 
 const CLICK_SLOP = 4
+const MAX_PINS = 8
 
 /**
  * Track the nearest visible model surface and let primary clicks pin and release it.
+ * Shift-click appends additional pins (up to 8) for multi-point addressing.
  * @param {HTMLCanvasElement} canvas - Pointer event target.
  * @param {THREE.PerspectiveCamera} camera - Interactive camera.
  * @param {() => THREE.Object3D[]} roots - Current model roots, excluding printer guides.
  * @param {() => void} render - Draw after the hover uniform changes.
  * @param {Function} [onMode] Receives the scope selected in the viewer.
  * @param {Function} [pickPreview] Picks edited geometry. Returns null for a miss or undefined to use the CPU surface index.
- * @param {Function} [onPoint] Receives the current visible hit, ray and whether the hit is pinned.
+ * @param {Function} [onPoint] Receives the current visible hit, ray, whether pinned, and all active pins.
  * @param {Function} [onClick] Called for a completed primary click, including a click on empty canvas.
  * @param {Function} [pickNamed] Resolves a named feature from the visible model and cursor ray.
  * @returns {object} Shared sphere uniform, invalidation, clearing and disposal controls.
@@ -26,7 +28,8 @@ export function createHover(canvas, camera, roots, render, onMode = () => {}, pi
   const mesh = { value: -1 }, surface = { value: -1 }, mode = { value: 0 }
   const inverse = new THREE.Matrix4(), ray = new THREE.Ray()
   let pending = null, inside = false, closed = false
-  let clientX = 0, clientY = 0, pinned = null, press = null
+  let clientX = 0, clientY = 0, pinnedList = [], press = null
+  const primaryPin = () => pinnedList.at(-1) ?? null
 
   function show(hit) {
     if (hit && !hit.named) {
@@ -64,9 +67,9 @@ export function createHover(canvas, camera, roots, render, onMode = () => {}, pi
     return hit
   }
 
-  function update(pin = false) {
+  function update(pin = false, { append = false } = {}) {
     pending = null
-    if (closed || !inside || pinned) return null
+    if (closed || !inside || (pinnedList.length > 0 && !append)) return null
     const rect = canvas.getBoundingClientRect()
     let target = null
     if (rect.width > 0 && rect.height > 0 && clientX >= rect.left && clientX <= rect.left + rect.width
@@ -84,14 +87,21 @@ export function createHover(canvas, camera, roots, render, onMode = () => {}, pi
         target = { ...hit, radius: 60 * depth * pixelScale, mode: mode.value }
       }
     }
-    if (pin) pinned = target
-    show(target)
-    onPoint(target, raycaster.ray, Boolean(pinned))
+    if (pin) {
+      if (append) {
+        if (target && pinnedList.length < MAX_PINS) pinnedList = [...pinnedList, target]
+      } else {
+        pinnedList = target ? [target] : []
+      }
+    }
+    const active = pinnedList.length > 0 ? primaryPin() : target
+    show(active)
+    onPoint(active, raycaster.ray, pinnedList.length > 0, pinnedList)
     render()
-    return target
+    return active
   }
   function invalidate() {
-    if (closed || !inside || pinned) return false
+    if (closed || !inside || pinnedList.length > 0) return false
     if (pending === null) pending = requestAnimationFrame(() => update())
     return true
   }
@@ -100,7 +110,7 @@ export function createHover(canvas, camera, roots, render, onMode = () => {}, pi
   }
   function move(event) {
     if (press && press.id === event.pointerId && moved(event)) press = null
-    if (event.pointerType === 'touch' || pinned) return
+    if (event.pointerType === 'touch' || pinnedList.length > 0) return
     clientX = event.clientX; clientY = event.clientY
     inside = true
     invalidate()
@@ -114,8 +124,15 @@ export function createHover(canvas, camera, roots, render, onMode = () => {}, pi
     press = null
     if (!click) return
     onClick()
-    const release = Boolean(pinned)
-    pinned = null
+    if (event.shiftKey) {
+      cancelUpdate()
+      clientX = event.clientX; clientY = event.clientY
+      inside = true
+      update(true, { append: true })
+      return
+    }
+    const release = pinnedList.length > 0
+    pinnedList = []
     cancelUpdate()
     clientX = event.clientX; clientY = event.clientY
     inside = true
@@ -129,13 +146,13 @@ export function createHover(canvas, camera, roots, render, onMode = () => {}, pi
     inside = false
     press = null
     cancelUpdate()
-    if (pinned) return
+    if (pinnedList.length > 0) return
     show(null)
-    onPoint(null)
+    onPoint(null, undefined, false, [])
     if (!closed) render()
   }
   function clear() {
-    pinned = null
+    pinnedList = []
     leave()
   }
   const visibility = () => { if (document.hidden) leave() }
@@ -156,25 +173,38 @@ export function createHover(canvas, camera, roots, render, onMode = () => {}, pi
       mode.value = modes[command]
       onMode(command)
       if (changedNamedMode) {
-        pinned = null
+        pinnedList = []
         cancelUpdate()
         show(null)
-        onPoint(null)
+        onPoint(null, undefined, false, [])
         if (!invalidate()) render()
-      } else if (pinned) { pinned = { ...pinned, mode: mode.value }; show(pinned); render() }
-      else invalidate()
+      } else if (pinnedList.length > 0) {
+        pinnedList = pinnedList.map(hit => ({ ...hit, mode: mode.value }))
+        show(primaryPin())
+        render()
+      } else invalidate()
     },
     /** Move an existing pin with its surface and discard the old live hover. */
     replacePin(hit) {
       cancelUpdate()
       inside = false
       press = null
-      pinned = hit
+      pinnedList = hit ? [hit] : []
       show(hit)
-      onPoint(null)
+      onPoint(null, undefined, pinnedList.length > 0, pinnedList)
     },
+    /** Move multiple existing pins with their surfaces and discard the old live hover. */
+    replacePins(hits) {
+      cancelUpdate()
+      inside = false
+      press = null
+      pinnedList = (hits ?? []).filter(Boolean).slice(0, MAX_PINS)
+      show(primaryPin())
+      onPoint(null, undefined, pinnedList.length > 0, pinnedList)
+    },
+    pins() { return [...pinnedList] },
     snapshot({ pinnedOnly = false } = {}) {
-      if (pinned || pinnedOnly) return pinned
+      if (pinnedList.length > 0 || pinnedOnly) return primaryPin()
       cancelUpdate()
       return update()
     },

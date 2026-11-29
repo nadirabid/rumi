@@ -366,6 +366,7 @@ def write_robot_usd(
             'normals': item.get('normals'),
             'color': _normalize_color(item.get('color')),
             'face_colors': raw_face_colors,
+            'brep_faces': item.get('brep_faces'),
         }
         ordered_ids.append(pid)
 
@@ -594,6 +595,9 @@ def write_robot_usd(
             f'        point3f[] points = {_format_vec3_array(pts)}',
             '        uniform token subdivisionScheme = "none"',
         ])
+        if mesh.get('brep_faces'):
+            brep_json = json.dumps(mesh['brep_faces'], allow_nan=False, separators=(',', ':'))
+            lines.append(f'        string rumi:brepFaces = {_quote_usd_string(brep_json)}')
         if pid in mesh_subsets:
             for mat_name, subset_indices in mesh_subsets[pid]:
                 idx_str = '[' + ', '.join(str(i) for i in subset_indices) + ']'

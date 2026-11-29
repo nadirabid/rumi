@@ -117,6 +117,94 @@ function robotDescription(specs, objects) {
   nodes: meshes.map((path, mesh) => ({ name: name(path), mesh })) }
 }
 
+const BREP_FACE_KINDS = new Set(['plane', 'cylinder', 'cone', 'sphere', 'torus', 'freeform'])
+
+function viewerTrianglePermutation(specs, meshPath, faceCounts) {
+  let triangleCount = 0
+  const offsets = new Int32Array(faceCounts.length)
+  for (let i = 0; i < faceCounts.length; i++) {
+    offsets[i] = triangleCount
+    if (faceCounts[i] >= 3) triangleCount += faceCounts[i] - 2
+  }
+  const subsetPrefix = `${meshPath}/`
+  const subsets = []
+  for (const [path, spec] of Object.entries(specs)) {
+    if (spec.specType !== 6 || spec.fields?.typeName !== 'GeomSubset') continue
+    if (!path.startsWith(subsetPrefix) || path.slice(subsetPrefix.length).includes('/')) continue
+    const indices = specs[`${path}.indices`]?.fields?.default
+    if (indices && indices.length > 0) subsets.push(indices)
+  }
+  if (!subsets.length) return null
+  const triangleToSubset = new Int32Array(triangleCount).fill(-1)
+  for (let si = 0; si < subsets.length; si++) {
+    for (const faceIdx of subsets[si]) {
+      if (faceIdx < 0 || faceIdx >= faceCounts.length) continue
+      const triStart = offsets[faceIdx]
+      const triCount = faceCounts[faceIdx] - 2
+      for (let t = 0; t < triCount; t++) triangleToSubset[triStart + t] = si
+    }
+  }
+  const order = Array.from({ length: triangleCount }, (_, original) => ({ original, subset: triangleToSubset[original] }))
+  order.sort((a, b) => a.subset - b.subset)
+  const permutation = new Int32Array(triangleCount)
+  for (let i = 0; i < triangleCount; i++) permutation[i] = order[i].original
+  return permutation
+}
+
+function attachBrepFaces(specs, objects) {
+  const vec3 = value => Array.isArray(value) && value.length === 3 && value.every(Number.isFinite)
+  for (const [path, object] of objects) {
+    if (!object?.isMesh) continue
+    const raw = specs[`${path}.rumi:brepFaces`]?.fields?.default
+    if (typeof raw !== 'string') continue
+    let parsed
+    try { parsed = JSON.parse(raw) } catch (_error) { continue }
+    if (!Array.isArray(parsed) || !parsed.length) continue
+    const geometry = object.geometry
+    const viewerCount = (geometry.index?.count ?? geometry.getAttribute('position')?.count ?? 0) / 3
+    if (!Number.isInteger(viewerCount) || viewerCount <= 0) continue
+    const faceCounts = specs[`${path}.faceVertexCounts`]?.fields?.default
+    const permutation = faceCounts?.length ? viewerTrianglePermutation(specs, path, faceCounts) : null
+    if (permutation && permutation.length !== viewerCount) continue
+    const origFaceToBrep = new Int32Array(viewerCount).fill(-1)
+    const faces = []
+    const byId = new Map()
+    let valid = true
+    for (const entry of parsed) {
+      if (!entry || !Number.isInteger(entry.id) || entry.id < 0 || byId.has(entry.id)
+        || !Array.isArray(entry.range) || entry.range.length !== 2
+        || !Number.isInteger(entry.range[0]) || !Number.isInteger(entry.range[1])
+        || entry.range[0] < 0 || entry.range[1] <= entry.range[0] || entry.range[1] > viewerCount
+        || !BREP_FACE_KINDS.has(entry.kind)
+        || !Number.isFinite(entry.areaMm2) || entry.areaMm2 <= 0
+        || !vec3(entry.centerMm) || !vec3(entry.normal)) {
+        valid = false
+        break
+      }
+      const radiusMm = entry.radiusMm !== undefined && Number.isFinite(entry.radiusMm) && entry.radiusMm > 0 ? entry.radiusMm : undefined
+      const normalized = {
+        id: entry.id,
+        kind: entry.kind,
+        areaMm2: entry.areaMm2,
+        centerMm: [...entry.centerMm],
+        normal: [...entry.normal],
+        ...(radiusMm !== undefined ? { radiusMm } : {}),
+      }
+      faces.push(normalized)
+      byId.set(entry.id, normalized)
+      origFaceToBrep.fill(entry.id, entry.range[0], entry.range[1])
+    }
+    if (!valid || !faces.length) continue
+    const faceToBrep = permutation ? new Int32Array(viewerCount) : origFaceToBrep
+    if (permutation) {
+      for (let i = 0; i < viewerCount; i++) faceToBrep[i] = origFaceToBrep[permutation[i]]
+    }
+    const metadata = { faces, byId, faceToBrep }
+    object.userData.rumiBrepFaces = metadata
+    geometry.userData.rumiBrepFaces = metadata
+  }
+}
+
 /** Parse a self-contained robot USD; malformed joints remain visible but cannot create controls.
  * @param {ArrayBuffer} buffer Immutable ASCII USD bytes.
  * @returns {Promise<object>} Owned millimetre/Z-up model with optional movement controls.
@@ -143,6 +231,7 @@ export async function parseUsdModel(buffer) {
     }
   }
   collect(scene, '')
+  attachBrepFaces(specs, objects)
   let model
   try {
     model = buildModel(() => root)

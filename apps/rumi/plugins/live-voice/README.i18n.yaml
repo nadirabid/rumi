@@ -3,8 +3,8 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write apps/rumi/plugins/live-voice/README.md
 /live-voice:
-  en: fd8709e43bb56501
-  zh: c8757b24cab5e4ef
+  en: 691035a4079667c9
+  zh: 8a1d894e98b0c351
 /live-voice/configuration:
   en: ac7092b0a74a8184
   zh: 5254c5e2d3019478
@@ -12,11 +12,11 @@
   en: a6e823d2396e5719
   zh: 3f5591319b99edfb
 /live-voice/context:
-  en: 5bc1089f9a171642
-  zh: 1a27cfe2af4359d5
+  en: bdf1b484089cfa82
+  zh: 5f3dc58b8d130672
 /live-voice/handoff-evidence:
   en: 302022369cb500f8
   zh: 3421dd22e2ae9b89
 /live-voice/verification:
-  en: 3588900c8af982d7
-  zh: 6cc243385b279d6f
+  en: 44ba0d2f301248b4
+  zh: 91f468cbcb1b212a

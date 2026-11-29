@@ -7,6 +7,7 @@ import { createHistory } from './document.js'
 import { STL_LIMITS, encodeStl, parseStl } from './stl.js'
 import { discoverModels, saveSelection } from './catalog.js'
 import { findModelRegion } from './model-regions.js'
+import { normalizeSubRegionSpec } from './viewport/sub-regions.js'
 import {
   datablockFor,
   HIGHLIGHT_FAILURES,
@@ -39,7 +40,7 @@ export function registerViewerTools({
 
   register({
     name: 'viewer_cursor_snapshot',
-    description: 'Capture the pinned blue region or fresh hover hit with a PNG and model identity. Use a geometry cursor mode for pointing. In Named regions, ask the person to say or type the feature name. For a mesh selection, mesh.path is a project-relative STL in model-local millimetres, Z up, before placement. Pass mesh.path to viewer_highlight to repeat the triangle selection. For each new pointing request use its own voice capture or call this tool. See clarify-mesh-changes.',
+    description: 'Capture the pinned selection (or Shift-clicked multi-pin set) or fresh hover hit with a PNG and model identity across geometry and Named regions modes. Returns region.surfaceNormal, optional region.brepFace ({ id, kind, areaMm2, centerMm, normal, radiusMm }), optional region.namedRegion ({ id, name, kind, path }), optional zoom-refined region.subRegion ({ address, label, level, depth, boundsMm, centerMm, sizeMm, normal, uAxis, vAxis }), and optional pins[] when multiple locations are pinned. Pass region + subRegion.address (or mesh.path) to viewer_highlight. For each new pointing request use its own voice capture or call this tool. See clarify-mesh-changes.',
     parameters: {},
     output: {
       schema: { type: 'string' },
@@ -157,15 +158,16 @@ export function registerViewerTools({
 
   register({
     name: 'viewer_highlight',
-    description: 'Show a saved named region or a project STL in teal on the editable model. Use the saved region for a request about its name or alias. Use the current displayedDesign identity and wait for rendered before describing the highlight as visible. See clarify-mesh-changes.',
+    description: 'Show a saved named region, a fast sub-region inside it, or a project STL in teal on the editable model. Use region (with optional subRegion address or directional words such as "upper-left", "front", "top") for instant visual clarification without writing an STL. Use the current displayedDesign identity and wait for rendered before describing the highlight as visible. See clarify-mesh-changes.',
     parameters: {
       path: { type: 'string', required: true, description: 'Exact design.path or selectedModel from the current meshState context.' },
       revision: { type: 'integer', required: true, description: 'Exact design.revision from the current meshState context.' },
       url: { type: 'string', required: true, description: 'Exact design.url from the current meshState context; identifies the loaded instance.' },
       label: { type: 'string', required: true, description: 'Short label up to 200 characters. For a saved region use its name. May be empty when clearing.' },
       region: { type: 'string', description: 'Saved feature name, alias or ID from the current model’s region map. Supply this or meshPath.' },
+      subRegion: { type: 'string', description: 'Optional sub-region inside region for instant highlighting: either a subRegion.address from viewer_cursor_snapshot (e.g. "b14/01", "s12/01") or directional words (e.g. "upper-left", "front", "top", "center"). Requires region.' },
       regionMapKey: { type: 'string', description: 'Region map key from the resolved named feature. Supply with region to require that edition of the map.' },
-      regionName: { type: 'string', description: 'Optional name shown on an STL overlay, up to 64 characters. Use a unique meshPath for each named overlay.' },
+      regionName: { type: 'string', description: 'Optional name shown on an STL or sub-region overlay, up to 64 characters. Use a unique meshPath for each named STL overlay.' },
       meshPath: { type: 'string', description: 'Project-relative ASCII or binary STL outside the watched model directory. Use model-local millimetres, Z up, including part transforms before placement. Empty string clears the highlight.' },
     },
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
@@ -183,6 +185,8 @@ export function registerViewerTools({
           exec.signal.throwIfAborted()
           if ((args.region === undefined) === (args.meshPath === undefined)) throw new Error('Supply either a saved region or a project-relative STL meshPath')
           if (args.region === undefined && args.regionMapKey !== undefined) throw new Error('A region map key requires a saved region')
+          if (args.region === undefined && args.subRegion !== undefined) throw new Error('A subRegion requires a saved region')
+          const subRegion = args.subRegion === undefined ? undefined : normalizeSubRegionSpec(args.subRegion)
           const source = displaySource(record)
           const design = source?.state()
           const path = args.path === record.selectedModel ? design?.path : args.path
@@ -202,6 +206,9 @@ export function registerViewerTools({
                   : { status: 'unknown_region', message: 'The current model has no matching named region. Check its region map or ask the person to point.' },
               }
             }
+            if (subRegion && match.region.location.kind !== 'surface') {
+              return { result: { status: 'unknown_region', message: 'Sub-regions require a surface named region.' } }
+            }
             named = match.region
           }
           let bytes = null
@@ -216,10 +223,19 @@ export function registerViewerTools({
             exec.signal.throwIfAborted()
           }
           const target = named
-            ? { ...args, path, label: named.name, regionId: named.id, regionMapKey: design.regionMap.key, regionName: named.name }
+            ? {
+              ...args, path,
+              label: subRegion ? (args.label.trim() || named.name) : named.name,
+              regionId: named.id, regionMapKey: design.regionMap.key,
+              ...(subRegion ? { subRegion } : {}),
+              regionName: subRegion ? (args.regionName ?? (args.label.trim().slice(0, 64) || named.name)) : named.name,
+            }
             : { ...args, path, triangleCount: bytes ? (bytes.byteLength - 84) / 50 : 0 }
           const result = source?.highlight(target) ?? { status: 'awaiting_validation', message: 'No accepted model is displayed yet.' }
-          if (result.status === 'queued' && named) result.namedRegion = named
+          if (result.status === 'queued' && named) {
+            result.namedRegion = named
+            if (subRegion) result.subRegion = subRegion
+          }
           let receipt = null
           if (result.status === 'queued') {
             record.highlightMesh = bytes ? { id: result.highlight.id, bytes } : null

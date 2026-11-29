@@ -196,7 +196,7 @@ export function applyViewer(ctx, defineTool, diagnosticsDirectory, loadTimeoutMs
   ctx.inject(['liveVoice'], scoped => {
     scoped.effect(() => scoped.liveVoice.register({
       id: 'print-studio-pointing',
-      instructions: () => 'Delegate all requests about what to highlight or change in the model, including ambiguous requests. Pass spoken feature names through as said. The modeling assistant can use a captured geometry reference for pointing, ask for clarification, and confirm the requested highlight using viewer_highlight. Wait for the rendered result before describing a visible highlight. When mesh shaping controls are active, delegate satisfaction, completion, cancellation, and changes of topic so the modeling assistant can resolve the current edit and clear its controls and highlight before proceeding. Do not merely acknowledge that it is done.',
+      instructions: () => 'Delegate all requests about what to highlight or change in the model, including ambiguous requests. Pass spoken feature names through as said. The modeling assistant can use a captured cursor reference for pointing, ask for clarification, and confirm the requested highlight using viewer_highlight. Wait for the rendered result before describing a visible highlight. When mesh shaping controls are active, delegate satisfaction, completion, cancellation, and changes of topic so the modeling assistant can resolve the current edit and clear its controls and highlight before proceeding. Do not merely acknowledge that it is done.',
       captureRequest: async ({ sessionId, requestedAt, signal }) => {
         if (!store.sessions.has(sessionId)) return []
         const record = store.sessions.get(sessionId)
@@ -210,7 +210,7 @@ export function applyViewer(ctx, defineTool, diagnosticsDirectory, loadTimeoutMs
             requestedAt,
             selectionAtSpeech,
             snapshot,
-            instruction: 'Use the captured geometry for pointing in this request. Resolve named regions from the person’s words. Highlight the intended area and ask for clarification when needed.',
+            instruction: 'Use the captured cursor reference (including any named region or mesh) for pointing in this request. Also resolve named regions from the person’s words. Highlight the intended area and ask for clarification when needed.',
           }),
         }, ...(image ? [{ type: 'image', attachment: image }] : [])]
       },

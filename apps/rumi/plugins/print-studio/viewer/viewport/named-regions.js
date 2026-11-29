@@ -1,6 +1,7 @@
 /** The same saved model features drive hit testing and highlights. */
 import * as THREE from 'three'
 import { modelPartPath } from './cursor-geometry.js'
+import { createSubRegionResolver } from './sub-regions.js'
 import { createSurfaceIndex } from './surfaces.js'
 
 const MIN_DETAIL_PIXELS = 36
@@ -57,19 +58,19 @@ function compileRegion(region, parts, indexes) {
   }
 }
 
-function detailExtents(entry, parent) {
+function detailExtents(entry, parent = null) {
   const extents = new Map()
   const bounds = new THREE.Box3()
   const point = new THREE.Vector3()
   for (const [node, faces] of entry.selectors) {
-    const parentFaces = parent.selectors.get(node)
-    if (!parentFaces) return null
+    const parentFaces = parent ? parent.selectors.get(node) : null
+    if (parent && !parentFaces) return null
     const { index } = node.geometry
     const positions = node.geometry.getAttribute('position')
     bounds.makeEmpty()
     for (let face = 0; face < faces.length; face++) {
       if (!faces[face]) continue
-      if (!parentFaces[face]) return null
+      if (parentFaces && !parentFaces[face]) return null
       for (let corner = face * 3; corner < face * 3 + 3; corner++) {
         point.fromBufferAttribute(positions, index ? index.getX(corner) : corner)
         bounds.expandByPoint(point)
@@ -80,21 +81,24 @@ function detailExtents(entry, parent) {
   return extents
 }
 
-function matchingDetail(entry, savedNode, face, matrix, minimumExtent, parentBreadth = Infinity) {
+function extentBreadth(size, matrix) {
   const elements = matrix.elements
+  const width = size.x * Math.hypot(elements[0], elements[1], elements[2])
+  const height = size.y * Math.hypot(elements[4], elements[5], elements[6])
+  const depth = size.z * Math.hypot(elements[8], elements[9], elements[10])
+  // A long edge still needs enough width to become a separate target.
+  return Math.max(Math.min(width, height), Math.min(width, depth), Math.min(height, depth))
+}
+
+function matchingDetail(entry, savedNode, face, matrix, minimumExtent, parentBreadth = Infinity) {
   for (const child of entry.children) {
     if (!child.selectors.get(savedNode)?.[face]) continue
-    const { x, y, z } = child.extents.get(savedNode)
-    const width = x * Math.hypot(elements[0], elements[1], elements[2])
-    const height = y * Math.hypot(elements[4], elements[5], elements[6])
-    const depth = z * Math.hypot(elements[8], elements[9], elements[10])
-    // A long edge still needs enough width to become a separate target.
-    const breadth = Math.max(Math.min(width, height), Math.min(width, depth), Math.min(height, depth))
+    const breadth = extentBreadth(child.extents.get(savedNode), matrix)
     // Nested rings can span the same diameter. Keep a zoom interval for the parent.
     const revealBreadth = Math.min(breadth, parentBreadth / MIN_NESTED_ZOOM_RATIO)
     if (revealBreadth >= minimumExtent) return matchingDetail(child, savedNode, face, matrix, minimumExtent, revealBreadth)
   }
-  return entry
+  return { entry, revealBreadth: parentBreadth }
 }
 
 /**
@@ -118,12 +122,16 @@ export function createNamedRegionIndex(root, placement, regions) {
     if (!entry) return null
     const { id, parentId } = entry.region
     if (byId.has(id)) return byId.get(id)
+    byId.set(id, null)
     const parent = parentId ? resolve(compiled.get(parentId)) : null
     if (parentId) {
       const extents = parent && detailExtents(entry, parent)
-      if (!extents) { byId.set(id, null); return null }
+      if (!extents) return null
       entry.extents = extents
+    } else if (entry.selectors) {
+      entry.extents = detailExtents(entry)
     }
+    entry.path = [...(parent?.path ?? []), { id, name: entry.region.name }]
     byId.set(id, entry)
     return entry
   }
@@ -135,23 +143,37 @@ export function createNamedRegionIndex(root, placement, regions) {
     if (parentId) byId.get(parentId).children.push(entry)
     else roots.push(entry)
   }
+  const subRegions = createSubRegionResolver(placement, indexes)
   const ray = new THREE.Ray(), inverse = new THREE.Matrix4()
   const rayPoint = new THREE.Vector3(), curvePoint = new THREE.Vector3()
   return {
     get(id) { return byId.get(id) ?? undefined },
-    pick(surface, savedNode, worldRay, pixelScale) {
+    resolveSubRegion(id, spec, cameraAxes = null) {
+      const entry = byId.get(id)
+      return entry ? subRegions.resolveSpec(entry, spec, cameraAxes) : null
+    },
+    pick(surface, savedNode, worldRay, pixelScale, cameraAxes = null, savedModelPoint = null) {
       placement.updateWorldMatrix(true, false)
       ray.copy(worldRay).applyMatrix4(inverse.copy(placement.matrixWorld).invert())
-      const modelHit = surface && surface.point.clone().applyMatrix4(inverse)
-      const modelDistance = modelHit ? ray.origin.distanceTo(modelHit) : Infinity
+      const modelHit = surface && (savedModelPoint ? savedModelPoint.clone() : surface.point.clone().applyMatrix4(inverse))
+      const modelDistance = surface ? ray.origin.distanceTo(surface.point.clone().applyMatrix4(inverse)) : Infinity
       for (const entry of roots) {
         if (entry.selectors) {
           if (!surface || !entry.selectors.get(savedNode)?.[surface.faceIndex]) continue
-          const named = entry.children.length
+          const worldUnitsPerPixel = pixelScale * worldRay.origin.distanceTo(surface.point)
+          const rootSize = entry.extents?.get(savedNode)
+          const rootBreadth = rootSize ? extentBreadth(rootSize, surface.object.matrixWorld) : Infinity
+          const matched = entry.children.length
             ? matchingDetail(entry, savedNode, surface.faceIndex, surface.object.matrixWorld,
-              MIN_DETAIL_PIXELS * pixelScale * worldRay.origin.distanceTo(surface.point))
-            : entry
-          return { ...surface, named }
+              MIN_DETAIL_PIXELS * worldUnitsPerPixel, rootBreadth)
+            : { entry, revealBreadth: rootBreadth }
+          const subRegion = matched.entry.children.length === 0
+            ? subRegions.refine(
+              matched.entry, savedNode, surface.faceIndex, modelHit,
+              surface.object.matrixWorld, placement.matrixWorld, worldUnitsPerPixel, matched.revealBreadth, cameraAxes,
+            )
+            : null
+          return { ...surface, named: matched.entry, ...(subRegion ? { subRegion } : {}) }
         }
         let picked = null, nearest = Infinity
         const accept = (point, distance) => {
@@ -216,7 +238,23 @@ export function createNamedRegionVisual(entry, parent, placement, color, posedNo
   const anchor = new THREE.Vector3()
   const center = new THREE.Vector3()
   let anchorNode = root
-  if (entry.selectors) {
+  const clippedParts = entry.parts ?? (entry.node && entry.nodeLocalPositions ? [{ node: entry.node, nodeLocalPositions: entry.nodeLocalPositions }] : null)
+  if (clippedParts) {
+    for (const { node, nodeLocalPositions } of clippedParts) {
+      const geometry = new THREE.BufferGeometry()
+      geometry.setAttribute('position', new THREE.BufferAttribute(nodeLocalPositions, 3))
+      const mesh = new THREE.Mesh(geometry, surface)
+      mesh.matrixAutoUpdate = false
+      mesh.renderOrder = 2
+      transforms.set(mesh, node)
+      if (anchorNode === root && nodeLocalPositions.length >= 9) {
+        anchorNode = mesh
+        geometry.computeBoundingBox()
+        geometry.boundingBox.getCenter(anchor)
+      }
+      root.add(mesh)
+    }
+  } else if (entry.selectors) {
     for (const [node, faces] of entry.selectors) {
       const geometry = new THREE.BufferGeometry()
       geometry.setAttribute('position', new THREE.BufferAttribute(surfacePositions(node, faces, new THREE.Matrix4()), 3))
@@ -246,11 +284,12 @@ export function createNamedRegionVisual(entry, parent, placement, color, posedNo
     root.traverse(node => { node.renderOrder = 3 })
   }
   parent.add(root)
+  const hasSurfaceMesh = Boolean(clippedParts || entry.selectors)
   return {
     root, entry, anchor: { mesh: anchorNode, point: anchor },
     update() {
       if (!root.visible) return
-      if (!entry.selectors) {
+      if (!hasSurfaceMesh) {
         placement.updateWorldMatrix(true, false)
         root.matrix.copy(placement.matrixWorld)
         root.matrixWorldNeedsUpdate = true

@@ -88,9 +88,14 @@ export function createRibbonRenderer() {
       if (!entry) return false
       const dist = entry.radius * 3.15
       const elev = 0.44
+      // Mount-local meshes project outward toward +Y, so view from the +Y front 3/4 side.
+      const effectiveYaw = entry.space === 'mount_mm' ? yaw + Math.PI : yaw
+      camera.near = Math.max(0.05, dist * 0.02)
+      camera.far = Math.max(100, dist * 12)
+      camera.updateProjectionMatrix()
       camera.position.set(
-        dist * Math.cos(elev) * Math.sin(yaw),
-        -dist * Math.cos(elev) * Math.cos(yaw),
+        dist * Math.cos(elev) * Math.sin(effectiveYaw),
+        -dist * Math.cos(elev) * Math.cos(effectiveYaw),
         dist * Math.sin(elev),
       )
       camera.lookAt(0, 0, 0)

@@ -72,7 +72,54 @@ def main() -> None:
         ],
     }, 48.0)
 
-    # 6. Invalid ops must raise ValueError cleanly.
+    # 6. Exact mount_mm exoskeleton cage with sharp smooth=False polyline sweeps placed onto a wall mount.
+    exo_ops = {
+        'op': 'compose',
+        'space': 'mount_mm',
+        'children': [
+            {
+                'op': 'sweep',
+                'path': [[27.0, 0.0, 10.0], [27.0, 46.0, 10.0], [27.0, 46.0, -10.0], [27.0, 0.0, -10.0]],
+                'rStart': 2.0,
+                'rEnd': 2.0,
+                'section': 'oct',
+                'smooth': False,
+                'mirror': 'x',
+            },
+            {
+                'op': 'sweep',
+                'path': [[-27.0, 46.0, 10.0], [27.0, 46.0, 10.0]],
+                'rStart': 2.0,
+                'rEnd': 2.0,
+                'section': 'oct',
+                'smooth': False,
+            },
+            {
+                'op': 'sweep',
+                'path': [[-27.0, 46.0, -10.0], [27.0, 46.0, -10.0]],
+                'rStart': 2.0,
+                'rEnd': 2.0,
+                'section': 'oct',
+                'smooth': False,
+            },
+        ],
+    }
+    wall_mount = {
+        'anchorMm': [0.0, -30.0, 32.0],
+        'normal': [0.0, -1.0, 0.0],
+        'uAxis': [1.0, 0.0, 0.0],
+        'vAxis': [0.0, 0.0, 1.0],
+    }
+    exo = build(exo_ops, label='front_exo', mount=wall_mount)
+    assert exo.label == 'front_exo'
+    assert exo.volume > 1000.0, f'Expected positive manifold volume for exoskeleton cage, got {exo.volume}'
+    eb = exo.bounding_box()
+    assert abs(eb.size.X - 58.0) < 1.0, f'Expected X span ~58 mm, got {eb.size.X}'
+    assert abs(eb.max.Y - (-30.0)) < 1.5, f'Expected wall root flush at y=-30, got {eb.max.Y}'
+    assert abs(eb.min.Y - (-78.0)) < 1.5, f'Expected forward reach to y=-78, got {eb.min.Y}'
+    assert abs(eb.max.Z - 44.0) < 1.5 and abs(eb.min.Z - 20.0) < 1.5, f'Expected Z in [20, 44], got [{eb.min.Z}, {eb.max.Z}]'
+
+    # 7. Invalid ops must raise ValueError cleanly.
     for bad in [{}, {'op': 'unknown'}, {'op': 'revolve', 'profile': [[0.5, 0.0]]}, {'op': 'compose', 'children': []}]:
         try:
             build(bad)

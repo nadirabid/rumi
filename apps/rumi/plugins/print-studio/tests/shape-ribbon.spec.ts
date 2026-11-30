@@ -7,8 +7,18 @@ import {
   expandPieceSpec,
   normalizeRibbonCard,
 } from '../viewer/ribbon/catalog.js'
+import * as THREE from 'three'
 import { buildRibbonPieceGroup } from '../viewer/ribbon/geometry.js'
+import { createRibbonMountVisuals } from '../viewer/viewport/ribbon-mounts.js'
+import { extractMountingSurfaces } from '../viewer/viewport/mounting-surfaces.js'
 import { createShapeRibbon } from '../viewer/ribbon/analyzer.js'
+import {
+  buildFallbackMounts,
+  compactRegionsForPrompt,
+  createCustomSurfaceMount,
+  normalizeMountCandidate,
+  sanitizeRegionSummaries,
+} from '../viewer/ribbon/placement.js'
 import { applyViewer } from '../viewer/host.js'
 import { createLiveVoiceRegistry } from '../../live-voice/src/registry.js'
 
@@ -444,16 +454,512 @@ describe('viewer host Cordis ribbon route integration', () => {
       expect(stateJson.scene.shapeRibbon?.cards).toHaveLength(1)
 
       const cardId = stateJson.scene.shapeRibbon.cards[0].id
+      const customMountResp = await ribbonRoute(new Request('http://localhost/api/print-studio/viewer/ribbon?sessionId=s-cordis', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          action: 'mount',
+          custom: { pointMm: [0, -68, 22], normal: [0, -1, 0], regionName: 'Front steering axle' },
+        }),
+      }))
+      expect(customMountResp.status).toBe(200)
+      const customJson = await customMountResp.json()
+      expect(customJson.shapeRibbon?.selectedMountId).toBe('custom')
+      expect(customJson.shapeRibbon?.mounts?.some((m: { id: string }) => m.id === 'custom')).toBe(true)
+
       const useResp = await ribbonRoute(new Request('http://localhost/api/print-studio/viewer/ribbon?sessionId=s-cordis', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ action: 'use', cardId }),
+        body: JSON.stringify({ action: 'use', cardId, mountId: 'custom' }),
       }))
       expect(useResp.status).toBe(200)
       expect(injected).toHaveLength(1)
       expect(steered).toHaveLength(1)
+      const injectedText = (injected[0] as { content: { text: string }[] }).content[0]!.text
+      const detail = JSON.parse(injectedText)
+      expect(detail.confirmedPlacement?.id).toBe('custom')
+      expect(detail.confirmedPlacement?.anchorMm).toEqual([0, -68, 22])
     } finally {
       await owner.fiber.dispose()
+    }
+  })
+})
+
+describe('on-model placement mounts', () => {
+  const boxKartRegions = sanitizeRegionSummaries({
+    boundsMm: { min: [-52, -92, 0], max: [52, 88, 68] },
+    regions: [
+      { id: 'front_steering_axle', name: 'Front steering axle', centerMm: [0, -64, 18], sizeMm: [76, 16, 14], minMm: [-38, -72, 11], maxMm: [38, -56, 25], normal: [0, -1, 0], moving: true },
+      { id: 'front_left_wheel', name: 'Front left wheel', centerMm: [-44, -64, 18], sizeMm: [14, 34, 34], minMm: [-51, -81, 1], maxMm: [-37, -47, 35], normal: [-1, 0, 0], moving: true },
+      { id: 'front_right_wheel', name: 'Front right wheel', centerMm: [44, -64, 18], sizeMm: [14, 34, 34], minMm: [37, -81, 1], maxMm: [51, -47, 35], normal: [1, 0, 0], moving: true },
+      { id: 'front_bumper', name: 'Front bumper', centerMm: [0, -86, 18], sizeMm: [72, 10, 14], minMm: [-36, -91, 11], maxMm: [36, -81, 25], normal: [0, -1, 0] },
+      { id: 'rear_deck', name: 'Rear deck', centerMm: [0, 72, 34], sizeMm: [68, 26, 8], minMm: [-34, 59, 30], maxMm: [34, 85, 38], normal: [0, 0, 1] },
+      { id: 'left_side_panel', name: 'Left side panel', centerMm: [-36, 0, 30], sizeMm: [6, 90, 26], minMm: [-39, -45, 17], maxMm: [-33, 45, 43], normal: [-1, 0, 0] },
+    ],
+  })!
+
+  it('validates LLM mount candidates, auto-clears adjacent moving wheels, and rejects unknown regions', () => {
+    expect(boxKartRegions.regions).toHaveLength(6)
+    const axleMount = normalizeMountCandidate({
+      mount: true,
+      label: 'Over front axle',
+      regionId: 'front_steering_axle',
+      relation: 'wrap_over',
+      clearanceMm: 1,
+      recommended: true,
+    }, 1, boxKartRegions)
+    expect(axleMount).not.toBeNull()
+    expect(axleMount!.regionId).toBe('front_steering_axle')
+    expect(axleMount!.clearanceMm).toBeGreaterThanOrEqual(2.5)
+    expect(axleMount!.clearMoving.map((m: { id: string }) => m.id)).toEqual(
+      expect.arrayContaining(['front_steering_axle', 'front_left_wheel', 'front_right_wheel']),
+    )
+    expect(axleMount!.anchorMm[1]).toBeCloseTo(-64, 0)
+    expect(axleMount!.anchorMm[2]).toBeGreaterThan(25)
+
+    // Unknown/hallucinated regionId must be rejected.
+    expect(normalizeMountCandidate({ mount: true, regionId: 'imaginary_turret', relation: 'on_top' }, 2, boxKartRegions)).toBeNull()
+
+    // Mirror pair exposes symmetric mirrorAxisX.
+    const pairMount = normalizeMountCandidate({
+      mount: true,
+      label: 'Both side panels',
+      regionId: 'left_side_panel',
+      relation: 'mirror_pair',
+    }, 2, boxKartRegions)
+    expect(pairMount?.mirrorX).toBe(true)
+    expect(pairMount?.mirrorAxisX).toBe(0)
+
+    // Direct custom click creates a valid custom_surface mount.
+    const custom = createCustomSurfaceMount({
+      pointMm: [0, 72, 38],
+      normal: [0, 0, 1],
+      regionId: 'rear_deck',
+    }, boxKartRegions)
+    expect(custom?.id).toBe('custom')
+    expect(custom?.isCustom).toBe(true)
+    expect(custom?.anchorMm).toEqual([0, 72, 38])
+
+    // Fallback mounts ground on the front axle from utterance tokens when LLM omits mounts.
+    const fallbacks = buildFallbackMounts('add a cage around the front axle', boxKartRegions)
+    expect(fallbacks.length).toBeGreaterThanOrEqual(2)
+    expect(fallbacks[0]!.regionId).toBe('front_steering_axle')
+    expect(fallbacks[0]!.relation).toBe('wrap_over')
+  })
+
+  it('streams candidate mounts, switches mounts, preserves mounts on vary, and restores them on back', async () => {
+    vi.useFakeTimers()
+    let callCount = 0
+    const streams = [
+      [
+        '{"show":true,"topic":"Axle cage"}\n',
+        '{"label":"Round Hoop","preset":"arch_handle","params":{"edgeStyle":"round"}}\n',
+        '{"label":"Double Hoop","preset":"u_handle","params":{"edgeStyle":"chamfered"}}\n',
+        '{"mount":true,"label":"Over front axle","regionId":"front_steering_axle","relation":"wrap_over","clearanceMm":3,"recommended":true}\n',
+        '{"mount":true,"label":"Front bumper","regionId":"front_bumper","relation":"in_front"}\n',
+      ],
+      [
+        '{"show":true,"topic":"Like Double Hoop"}\n',
+        '{"label":"Wide Hoop","preset":"u_handle","params":{"span":1.4}}\n',
+      ],
+    ]
+    const ctx = {
+      llm: {
+        prepareCall: vi.fn(async cfg => ({
+          config: cfg,
+          stream: mockStream(streams[callCount++] ?? []),
+        })),
+      },
+    }
+    const onMount = vi.fn()
+    const ribbon = createShapeRibbon({
+      ctx,
+      onMount,
+      config: {
+        enabled: true,
+        provider: 'rumi-chatgpt',
+        model: 'gpt-6.2-sol',
+        fallbackProvider: 'baseten',
+        fallbackModel: 'deepseek-ai/DeepSeek-V4.1-Flash-1017-Fast',
+        debounceMs: 20,
+        wordStride: 3,
+        timeoutMs: 4000,
+        maxCards: 5,
+        maxOutputTokens: 950,
+      },
+    })
+    try {
+      ribbon.ingestText('sess-mounts', 'add a protective cage around the front axle', {
+        source: 'chat',
+        context: { modelName: 'Box Kart', regionSummaries: boxKartRegions },
+      })
+      await vi.runAllTimersAsync()
+
+      const snap = ribbon.read('sess-mounts')
+      expect(snap?.mounts).toHaveLength(2)
+      expect(snap?.selectedMountId).toBe('m1')
+      expect(snap?.mounts[0]?.label).toBe('Over front axle')
+
+      // Lock alternative mount #2 and verify agentSummary reflects it.
+      ribbon.selectMount('sess-mounts', 'm2')
+      expect(onMount).toHaveBeenCalledTimes(1)
+      expect(ribbon.agentSummary('sess-mounts')?.selectedPlacement?.regionId).toBeUndefined()
+      expect(ribbon.agentSummary('sess-mounts')?.selectedPlacement?.targetRegion?.id).toBe('front_bumper')
+
+      // Vary preserves the locked mount selection!
+      ribbon.vary('sess-mounts', snap!.cards[1]!.id, { modelName: 'Box Kart', regionSummaries: boxKartRegions })
+      await vi.runAllTimersAsync()
+      expect(ribbon.read('sess-mounts')?.selectedMountId).toBe('m2')
+      expect(ribbon.read('sess-mounts')?.cards[0]?.label).toBe('Wide Hoop')
+
+      // Back restores prior cards and mounts cleanly.
+      const backSnap = ribbon.back('sess-mounts')
+      expect(backSnap?.cards).toHaveLength(2)
+      expect(backSnap?.selectedMountId).toBe('m2')
+    } finally {
+      ribbon.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('renders 3D flush on-mesh mounting pads, raycast-picks hovered pads or regions, and projects the hover label', () => {
+    const scene = new THREE.Scene()
+    const designRoot = new THREE.Group()
+    scene.add(designRoot)
+    const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 1000)
+    camera.position.set(0, -180, 120)
+    camera.lookAt(0, -64, 24)
+    camera.updateMatrixWorld(true)
+    camera.updateProjectionMatrix()
+
+    const bounds = new THREE.Box3(new THREE.Vector3(-52, -92, 0), new THREE.Vector3(52, 88, 68))
+    const visuals = createRibbonMountVisuals({
+      scene,
+      camera,
+      designRoot,
+      getDesign: () => ({}),
+      getNamedIndex: () => null,
+      getMotionPreview: () => null,
+      getPreviewBounds: () => bounds,
+      getMarkerRadius: () => 0.5,
+    })
+
+    const m1 = normalizeMountCandidate({ mount: true, label: 'Over front axle', regionId: 'front_steering_axle', relation: 'wrap_over', recommended: true }, 1, boxKartRegions)!
+    const m2 = normalizeMountCandidate({ mount: true, label: 'Front bumper', regionId: 'front_bumper', relation: 'in_front' }, 2, boxKartRegions)!
+
+    visuals.setMounts([m1, m2], m1.id)
+    expect(visuals.hasMounts()).toBe(true)
+    expect(visuals.projectedHoverLabel()).toBeNull()
+
+    // Direct 3D raycast hits mount pad m1.
+    const target = new THREE.Vector3(...m1.anchorMm)
+    const dir = target.clone().sub(camera.position).normalize()
+    const pickedByRay = visuals.pick(new THREE.Ray(camera.position.clone(), dir))
+    expect(pickedByRay?.id).toBe('m1')
+
+    // Hovering the named region on the mesh enables its mount even if the ray misses the center pad.
+    const missRay = new THREE.Ray(new THREE.Vector3(200, 200, 200), new THREE.Vector3(0, 0, -1))
+    const pickedByRegion = visuals.pick(missRay, { named: { region: { id: 'front_bumper' } } })
+    expect(pickedByRegion?.id).toBe('m2')
+
+    // Setting hovered projects one crisp label pill.
+    expect(visuals.setHovered('m1')).toBe(true)
+    const label = visuals.projectedHoverLabel()
+    expect(label?.id).toBe('m1')
+    expect(label?.label).toBe('Over front axle')
+    expect(label?.active).toBe(true)
+
+    visuals.dispose()
+    expect(visuals.hasMounts()).toBe(false)
+  })
+
+  it('grounds cages around moving parts onto the rigid facing cabin wall with 4 exact corner anchors and forward reach', () => {
+    const withSurfaces = sanitizeRegionSummaries({
+      boundsMm: { min: [-75, -75, 0], max: [75, 75, 55] },
+      frontAxis: '-y',
+      regions: [
+        { id: 'front-steering-axle', name: 'Front steering axle', centerMm: [0, -62, 23], sizeMm: [76, 16, 14], minMm: [-38, -70, 16], maxMm: [38, -54, 30], normal: [0, -1, 0], moving: true },
+        { id: 'front-left-wheel', name: 'Front left wheel', centerMm: [-70, -59, 24], sizeMm: [14, 34, 34], minMm: [-77, -76, 7], maxMm: [-63, -42, 41], normal: [-1, 0, 0], moving: true },
+        { id: 'front-right-wheel', name: 'Front right wheel', centerMm: [70, -59, 24], sizeMm: [14, 34, 34], minMm: [63, -76, 7], maxMm: [77, -42, 41], normal: [1, 0, 0], moving: true },
+        { id: 'cockpit', name: 'Cockpit', centerMm: [0, 0, 32], sizeMm: [62, 64, 28], minMm: [-31, -30, 18], maxMm: [31, 34, 46], normal: [0, 0, 1] },
+      ],
+      surfaces: [
+        {
+          id: 'face:Frame:88',
+          mesh: 'Frame',
+          faceId: 88,
+          regionId: 'cockpit',
+          regionName: 'Cockpit',
+          facing: 'front',
+          areaMm2: 753,
+          centerMm: [0, -30, 32],
+          normal: [0, -1, 0],
+          uAxis: [1, 0, 0],
+          vAxis: [0, 0, 1],
+          widthMm: 61,
+          heightMm: 26,
+          cornersMm: [[-27, -30, 42], [27, -30, 42], [-27, -30, 21], [27, -30, 21]],
+        },
+        {
+          id: 'face:Frame:106',
+          mesh: 'Frame',
+          faceId: 106,
+          regionId: 'front-hood',
+          regionName: 'Front hood',
+          facing: 'top',
+          areaMm2: 1172,
+          centerMm: [0, -50, 34],
+          normal: [0, 0, 1],
+          uAxis: [1, 0, 0],
+          vAxis: [0, 1, 0],
+          widthMm: 53,
+          heightMm: 36,
+          cornersMm: [[-23, -35, 34], [23, -35, 34], [-23, -65, 34], [23, -65, 34]],
+        },
+      ],
+    })!
+
+    // Explicit surfaceId + targetRegionId produces 4 exact wall corners at y=-30 and reach past the axle (-70).
+    const explicit = normalizeMountCandidate({
+      mount: true,
+      label: 'Front cabin wall',
+      surfaceId: 'face:Frame:88',
+      targetRegionId: 'front-steering-axle',
+      relation: 'project_around',
+      anchorPattern: '4_corners',
+      clearanceMm: 3,
+      recommended: true,
+    }, 1, withSurfaces)!
+    expect(explicit.surfaceId).toBe('face:Frame:88')
+    expect(explicit.anchorPattern).toBe('4_corners')
+    expect(explicit.anchorPointsMm).toHaveLength(4)
+    expect(explicit.anchorPointsMm.every((pt: number[]) => pt[1] === -30)).toBe(true)
+    expect(explicit.reachDepthMm).toBeGreaterThanOrEqual(43)
+    expect(explicit.normal).toEqual([0, -1, 0])
+
+    // Even if LLM only cites the moving front axle regionId, structural grounding snaps onto face:Frame:88!
+    const autoGrounded = normalizeMountCandidate({
+      mount: true,
+      label: 'Around front axle',
+      regionId: 'front-steering-axle',
+      relation: 'wrap_over',
+    }, 2, withSurfaces)!
+    expect(autoGrounded.surfaceId).toBe('face:Frame:88')
+    expect(autoGrounded.anchorPattern).toBe('4_corners')
+    expect(autoGrounded.anchorPointsMm).toHaveLength(4)
+
+    // Fallback mounts for "cage around the front axle" also pick the rigid front cabin wall first.
+    const fallbacks = buildFallbackMounts('add a cage around the front axle', withSurfaces)
+    expect(fallbacks[0]?.surfaceId).toBe('face:Frame:88')
+    expect(fallbacks[0]?.anchorPattern).toBe('4_corners')
+  })
+
+  it('extracts planar mounting surfaces from Three.js rumiBrepFaces.faceToBrep (matching usd.js output)', () => {
+    const placement = new THREE.Group()
+    const root = new THREE.Group()
+    placement.add(root)
+    // Box representing a 60x60x26 mm cabin at y=[-30, 30], z=[18, 44].
+    const geom = new THREE.BoxGeometry(60, 60, 26)
+    geom.translate(0, 0, 31)
+    const nonIndexed = geom.toNonIndexed()
+    const triCount = nonIndexed.getAttribute('position').count / 3
+    // Assign each of the 6 box faces (2 triangles each) a B-Rep face id 0..5.
+    const faceToBrep = new Int32Array(triCount)
+    for (let t = 0; t < triCount; t++) faceToBrep[t] = Math.floor(t / 2)
+    const faces = Array.from({ length: 6 }, (_, id) => ({
+      id,
+      kind: 'plane',
+      areaMm2: id < 4 ? 1560 : 3600,
+      centerMm: [0, 0, 31],
+      normal: [0, 0, 1],
+    }))
+    const mesh = new THREE.Mesh(nonIndexed)
+    mesh.name = 'Frame'
+    mesh.userData.rumiBrepFaces = { faces, byId: new Map(faces.map(f => [f.id, f])), faceToBrep }
+    root.add(mesh)
+
+    const extracted = extractMountingSurfaces({
+      root,
+      placement,
+      movingMeshNames: new Set(),
+      modelBounds: { min: [-30, -30, 18], max: [30, 30, 44] },
+      regions: [{ id: 'front-hood', name: 'Front hood', centerMm: [0, -45, 30] }],
+    })
+    expect(extracted.frontAxis).toBe('-y')
+    expect(extracted.surfaces.length).toBeGreaterThanOrEqual(4)
+    const frontWall = extracted.surfaces.find((s: { facing: string }) => s.facing === 'front')
+    expect(frontWall).toBeDefined()
+    expect(frontWall.cornersMm).toHaveLength(4)
+    expect(frontWall.cornersMm.every((pt: number[]) => Math.abs(pt[1]! - -30) < 0.2)).toBe(true)
+    geom.dispose()
+    nonIndexed.dispose()
+  })
+
+  it('projects inFront obstacle bounds in mount_mm coordinates and couples per-card mounts with mount_mm meshes', async () => {
+    const withSurfaces = sanitizeRegionSummaries({
+      boundsMm: { min: [-75, -75, 0], max: [75, 75, 55] },
+      frontAxis: '-y',
+      regions: [
+        { id: 'front-steering-axle', name: 'Front steering axle', centerMm: [0, -62, 23], sizeMm: [76, 16, 14], minMm: [-38, -70, 16], maxMm: [38, -54, 30], normal: [0, -1, 0], moving: true },
+        { id: 'cockpit', name: 'Cockpit', centerMm: [0, 0, 32], sizeMm: [62, 64, 28], minMm: [-31, -30, 18], maxMm: [31, 34, 46], normal: [0, 0, 1] },
+      ],
+      surfaces: [
+        {
+          id: 'face:Frame:88',
+          mesh: 'Frame',
+          faceId: 88,
+          regionId: 'cockpit',
+          regionName: 'Cockpit',
+          facing: 'front',
+          areaMm2: 753,
+          centerMm: [0, -30, 32],
+          normal: [0, -1, 0],
+          uAxis: [1, 0, 0],
+          vAxis: [0, 0, 1],
+          widthMm: 61,
+          heightMm: 26,
+          cornersMm: [[-27, -30, 42], [27, -30, 42], [-27, -30, 21], [27, -30, 21]],
+        },
+        {
+          id: 'face:Frame:106',
+          mesh: 'Frame',
+          faceId: 106,
+          regionId: 'cockpit',
+          regionName: 'Cockpit',
+          facing: 'top',
+          areaMm2: 1172,
+          centerMm: [0, -50, 34],
+          normal: [0, 0, 1],
+          uAxis: [1, 0, 0],
+          vAxis: [0, 1, 0],
+          widthMm: 53,
+          heightMm: 36,
+          cornersMm: [[-23, -35, 34], [23, -35, 34], [-23, -65, 34], [23, -65, 34]],
+        },
+      ],
+    })!
+
+    // compactRegionsForPrompt projects front-steering-axle into face:Frame:88's mount_mm frame (+Y outward from y=-30 -> y=[24,40], z=[-16,-2]).
+    const compact = compactRegionsForPrompt(withSurfaces)!
+    const frontSurface = compact.surfaces.find((s: { id: string }) => s.id === 'face:Frame:88')
+    expect(frontSurface.inFront).toHaveLength(1)
+    expect(frontSurface.inFront[0]).toEqual({
+      id: 'front-steering-axle',
+      x: [-38, 38],
+      y: [24, 40],
+      z: [-16, -2],
+      moving: true,
+    })
+
+    // Coupled (mount + mount_mm mesh) card normalization & Three.js geometry build preserves real mm dimensions.
+    const exoCard = normalizeRibbonCard({
+      label: 'Box Exo Frame',
+      space: 'mount_mm',
+      op: 'compose',
+      children: [
+        { op: 'sweep', path: [[27, 0, 10], [27, 46, 10], [27, 46, -10], [27, 0, -10]], rStart: 2.0, section: 'oct', smooth: false, mirror: 'x' },
+        { op: 'sweep', path: [[-27, 46, 10], [27, 46, 10]], rStart: 2.0, section: 'oct', smooth: false },
+      ],
+    }, 1)!
+    expect(exoCard.spec.space).toBe('mount_mm')
+    const built = buildRibbonPieceGroup(exoCard.spec, { ghost: true, showMountWall: false })!
+    expect(built.space).toBe('mount_mm')
+    const builtSize = built.bounds.getSize(new THREE.Vector3())
+    expect(builtSize.x).toBeGreaterThan(50)
+    expect(builtSize.y).toBeGreaterThan(44)
+    expect(builtSize.z).toBeGreaterThan(18)
+    built.dispose()
+
+    // Unified stream: each card carries its own coupled mount & alternates; selecting switches mounts cleanly.
+    vi.useFakeTimers()
+    const ctx = {
+      llm: {
+        prepareCall: vi.fn(async cfg => ({
+          config: cfg,
+          stream: mockStream([
+            '{"show":true,"topic":"Front exoskeleton"}\n',
+            JSON.stringify({
+              label: 'Wall Exo Cage',
+              mount: {
+                label: 'Front cabin wall',
+                surfaceId: 'face:Frame:88',
+                targetRegionId: 'front-steering-axle',
+                relation: 'project_around',
+                anchorPattern: '4_corners',
+                clearanceMm: 3,
+                alternates: [{ surfaceId: 'face:Frame:106', label: 'Front hood deck' }],
+              },
+              space: 'mount_mm',
+              op: 'compose',
+              children: [
+                { op: 'sweep', path: [[27, 0, 10], [27, 46, 10]], rStart: 2.0, section: 'oct', smooth: false, mirror: 'x' },
+              ],
+            }) + '\n',
+            JSON.stringify({
+              label: 'Deck Guard Frame',
+              mount: {
+                label: 'Front hood deck',
+                surfaceId: 'face:Frame:106',
+                targetRegionId: 'front-steering-axle',
+                relation: 'project_around',
+                anchorPattern: '2_sides',
+                clearanceMm: 3,
+              },
+              space: 'mount_mm',
+              op: 'compose',
+              children: [
+                { op: 'sweep', path: [[22, 0, 0], [22, 24, 0], [-22, 24, 0], [-22, 0, 0]], rStart: 2.2, section: 'rect', smooth: false },
+              ],
+            }) + '\n',
+          ]),
+        })),
+      },
+    }
+    const ribbon = createShapeRibbon({
+      ctx,
+      config: {
+        enabled: true,
+        provider: 'rumi-chatgpt',
+        model: 'gpt-6.2-sol',
+        fallbackProvider: 'baseten',
+        fallbackModel: 'deepseek-ai/DeepSeek-V4.1-Flash-1017-Fast',
+        debounceMs: 20,
+        wordStride: 3,
+        timeoutMs: 4000,
+        maxCards: 5,
+        maxOutputTokens: 2200,
+      },
+    })
+    try {
+      ribbon.ingestText('sess-coupled', 'build an exoskeleton cage around the front axle', {
+        source: 'chat',
+        context: { modelName: 'Box Kart', regionSummaries: withSurfaces },
+      })
+      await vi.runAllTimersAsync()
+
+      const initial = ribbon.read('sess-coupled')!
+      expect(initial.cards).toHaveLength(2)
+      expect(initial.cards[0]?.space).toBe('mount_mm')
+      expect(initial.cards[0]?.primarySurfaceId).toBe('face:Frame:88')
+      expect(initial.cards[1]?.primarySurfaceId).toBe('face:Frame:106')
+      expect(initial.mounts).toHaveLength(2)
+      expect(initial.mounts[0]?.surfaceId).toBe('face:Frame:88')
+
+      // Selecting card #2 immediately switches the active mounts to card #2's own mount!
+      const sel2 = ribbon.select('sess-coupled', initial.cards[1]!.id)!
+      expect(sel2.mounts).toHaveLength(1)
+      expect(sel2.mounts[0]?.surfaceId).toBe('face:Frame:106')
+      expect(sel2.mounts[0]?.anchorPattern).toBe('2_sides')
+      expect(sel2.selectedMountId).toBe(sel2.mounts[0]?.id)
+
+      const summary = ribbon.agentSummary('sess-coupled')!
+      expect(summary.selectedCard?.ops?.space).toBe('mount_mm')
+      expect(summary.selectedPlacement?.mountSurface?.id).toBe('face:Frame:106')
+      expect(summary.selectedPlacement?.mountSurface?.uAxis).toEqual([1, 0, 0])
+      expect(summary.visibleCards?.[0]?.placement?.mountSurface?.id).toBe('face:Frame:88')
+    } finally {
+      ribbon.dispose()
+      vi.useRealTimers()
     }
   })
 })

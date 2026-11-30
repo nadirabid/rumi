@@ -176,7 +176,7 @@ function attachBrepFaces(specs, objects) {
         || !Number.isInteger(entry.range[0]) || !Number.isInteger(entry.range[1])
         || entry.range[0] < 0 || entry.range[1] <= entry.range[0] || entry.range[1] > viewerCount
         || !BREP_FACE_KINDS.has(entry.kind)
-        || !Number.isFinite(entry.areaMm2) || entry.areaMm2 <= 0
+        || !Number.isFinite(entry.areaMm2) || entry.areaMm2 < 0
         || !vec3(entry.centerMm) || !vec3(entry.normal)) {
         valid = false
         break

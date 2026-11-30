@@ -81,10 +81,16 @@ export function applyViewer(ctx, defineTool, diagnosticsDirectory, loadTimeoutMs
     const design = record?.source?.state()
     const dims = design?.report?.dimensions
     const regions = design?.regionMap?.regions?.map(region => region.name) ?? []
+    const spatial = record?.regionSummaries
+      && record.regionSummaries.url === design?.url
+      && record.regionSummaries.regionMapKey === (design?.regionMap?.key ?? null)
+      ? record.regionSummaries.summary
+      : null
     return {
       modelName: record?.models?.find(model => model.path === record.selectedModel)?.name ?? null,
       dimensionsMm: dims ? { x: Math.round(dims.x), y: Math.round(dims.y), z: Math.round(dims.z) } : null,
       regionNames: regions,
+      ...(spatial ? { regionSummaries: spatial } : {}),
     }
   }
   const ribbon = validationConfig?.shapeRibbon?.enabled
@@ -96,16 +102,27 @@ export function applyViewer(ctx, defineTool, diagnosticsDirectory, loadTimeoutMs
       onSettled: (sessionId, snapshot) => {
         if (!snapshot?.cards?.length) return
         const list = snapshot.cards.map(card => `(${card.index}) ${card.label}`).join(', ')
+        const mountNote = snapshot.mounts?.length
+          ? ` On-model placement mounts are ready (${snapshot.mounts.map(m => m.label).join(', ')}).`
+          : ''
         liveVoiceBridge?.sendThinking(
           sessionId,
-          `A vertical 3D shape ribbon is now visible on the right side of the viewer for "${snapshot.topic}" with numbered options: ${list}. Wait briefly if the child is choosing; if they pick a number or tap a card, delegate their choice.`,
+          `A vertical 3D shape ribbon is now visible on the right side of the viewer for "${snapshot.topic}" with numbered options: ${list}.${mountNote} Wait briefly if the child is choosing; if they pick a number or tap a card, delegate their choice.`,
         )
       },
-      onSelect: (sessionId, picked) => {
+      onSelect: (sessionId, picked, _snap, activeMount) => {
         if (!picked) return
+        const where = activeMount ? ` at mount "${activeMount.label}"` : ''
         liveVoiceBridge?.sendThinking(
           sessionId,
-          `The child selected shape ribbon option #${picked.index}: ${picked.label}. Delegate this choice when they finish describing where or how to apply it.`,
+          `The child selected shape ribbon option #${picked.index}: ${picked.label}${where}. Delegate this choice when they finish describing where or how to apply it.`,
+        )
+      },
+      onMount: (sessionId, mount) => {
+        if (!mount) return
+        liveVoiceBridge?.sendThinking(
+          sessionId,
+          `The child chose on-model placement mount "${mount.label}" (${mount.relation}${mount.regionName ? ` on ${mount.regionName}` : ''}).`,
         )
       },
     })
@@ -141,19 +158,27 @@ export function applyViewer(ctx, defineTool, diagnosticsDirectory, loadTimeoutMs
         // Cursor capture is optional when the viewer tab is closed or no pin is active.
       }
     }
+    const confirmedPlacement = summary?.selectedPlacement ?? null
     const detail = {
       reference: 'shape-ribbon-selection',
       topic: summary.topic,
       selectedCard: card,
+      ...(confirmedPlacement ? { confirmedPlacement } : {}),
+      ...(summary.candidateMounts?.length ? { candidateMounts: summary.candidateMounts } : {}),
       ...(cursorBlock ? { cursorSnapshot: cursorBlock.snapshot } : {}),
-      instruction: 'The child clicked Use on this 3D shape ribbon card. Build this exact piece using S.build(selectedCard["ops"], size_mm=...) from cad_status().shapes (or its jointsRecipe in rumi_joints.py for movable parts), oriented and scaled cleanly to the model or pinned region.',
+      instruction: confirmedPlacement
+        ? card.ops?.space === 'mount_mm'
+          ? 'The child selected this 3D shape ribbon card with a confirmed mount_mm placement. Build it at exact 1:1 millimetre proportions and coordinates directly with S.build(selectedCard["ops"], mount=confirmedPlacement) from cad_status().shapes (do NOT rescale or manually re-derive proportions), fuse/attach it cleanly onto mountSurface, and verify at least clearanceMm (min 0.3 mm) from every moving part in clearMoving.'
+          : 'The child selected this 3D shape ribbon card with a confirmed structural on-mesh mount. Build this exact piece using S.build(selectedCard["ops"], size_mm=confirmedPlacement["targetSpanMm"]) from cad_status().shapes (or its jointsRecipe in rumi_joints.py for movable parts), anchor its mounting ends directly to confirmedPlacement["anchorPointsMm"] on mountSurface (honoring anchorPattern, normal, reachDepthMm, footprintMm, centerMm, and mirrorX), and maintain at least clearanceMm (min 0.3 mm) from every moving part listed in clearMoving.'
+        : 'The child selected this 3D shape ribbon card. Build this exact piece using S.build(selectedCard["ops"], size_mm=...) from cad_status().shapes (or its jointsRecipe in rumi_joints.py for movable parts), oriented and scaled cleanly to the model or pinned region.',
     }
+    const whereClause = confirmedPlacement ? ` at "${confirmedPlacement.label}"` : ''
     const message = createUserMessage({
       source: { kind: 'user' },
-      content: [{ type: 'text', text: `Use shape #${card.index} (${card.label}) from the shape ribbon.` }],
+      content: [{ type: 'text', text: `Use shape #${card.index} (${card.label})${whereClause} from the shape ribbon.` }],
     })
     const reference = createUserMessage({
-      source: { kind: 'rumi-shape-ribbon', form: 'notice', summary: `Shape #${card.index}: ${card.label}`, userMessageId: message.id },
+      source: { kind: 'rumi-shape-ribbon', form: 'notice', summary: `Shape #${card.index}: ${card.label}${whereClause}`, userMessageId: message.id },
       content: [
         { type: 'text', text: JSON.stringify(detail) },
         ...(cursorBlock?.image ? [{ type: 'image', attachment: cursorBlock.image }] : []),
@@ -350,7 +375,7 @@ export function applyViewer(ctx, defineTool, diagnosticsDirectory, loadTimeoutMs
           text: JSON.stringify({
             reference: 'shape-ribbon-at-dispatch',
             ...summary,
-            instruction: 'The child saw these numbered 3D shape ribbon cards (and recentNames cached from this session). If they picked selectedCard, referred to a numbered option (e.g. "number 3"), or named an earlier piece present in matchedRecentCards, build from its exact ops via S.build(card["ops"], size_mm=...) from cad_status().shapes (or its jointsRecipe in rumi_joints.py for movable parts).',
+            instruction: 'The child saw these numbered 3D shape ribbon cards (and recentNames cached from this session) along with any confirmed on-model placement mount in selectedPlacement (and alternatives in candidateMounts). If they picked selectedCard, referred to a numbered option (e.g. "number 3"), or named an earlier piece present in matchedRecentCards, build from its exact ops via S.build(card["ops"], size_mm=...) from cad_status().shapes (or its jointsRecipe in rumi_joints.py for movable parts) and place it at selectedPlacement (honoring centerMm, sizeMm, rotationDeg, relation, mirrorX, and clearMoving clearances).',
           }),
         }]
       },

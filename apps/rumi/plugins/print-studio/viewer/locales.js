@@ -108,6 +108,8 @@ export const en = {
   ribbonUse: 'Use #{index}',
   ribbonSelected: 'Selected shape #{index}: {label}',
   ribbonCardTitle: 'Shape {index}: {label}',
+  ribbonMounts: 'Placement mounts',
+  ribbonMountOption: 'Place at {label}',
 }
 
 export const zh = {
@@ -219,4 +221,6 @@ export const zh = {
   ribbonUse: '使用 #{index}',
   ribbonSelected: '已选择形状 #{index}：{label}',
   ribbonCardTitle: '形状 {index}：{label}',
+  ribbonMounts: '放置位置',
+  ribbonMountOption: '放置在{label}',
 }

@@ -148,9 +148,91 @@ export function createNamedRegionIndex(root, placement, regions) {
   const rayPoint = new THREE.Vector3(), curvePoint = new THREE.Vector3()
   return {
     get(id) { return byId.get(id) ?? undefined },
+    entries() { return [...byId.values()].filter(Boolean) },
     resolveSubRegion(id, spec, cameraAxes = null) {
       const entry = byId.get(id)
       return entry ? subRegions.resolveSpec(entry, spec, cameraAxes) : null
+    },
+    summarize(movingMeshNames = new Set()) {
+      placement.updateWorldMatrix(true, true)
+      inverse.copy(placement.matrixWorld).invert()
+      const modelBounds = new THREE.Box3()
+      const nodeToModel = new THREE.Matrix4()
+      const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3()
+      const ab = new THREE.Vector3(), ac = new THREE.Vector3(), triNormal = new THREE.Vector3()
+      root.traverse(node => {
+        if (!node.isMesh) return
+        const pos = node.geometry?.getAttribute('position')
+        if (!pos) return
+        nodeToModel.multiplyMatrices(inverse, node.matrixWorld)
+        for (let i = 0; i < pos.count; i++) {
+          a.fromBufferAttribute(pos, i).applyMatrix4(nodeToModel)
+          modelBounds.expandByPoint(a)
+        }
+      })
+      if (modelBounds.isEmpty()) return null
+      const modelCenter = modelBounds.getCenter(new THREE.Vector3())
+      const round1 = value => Math.round(value * 10) / 10
+      const round3 = value => Math.round(value * 1000) / 1000
+      const summaries = []
+      for (const entry of byId.values()) {
+        if (!entry) continue
+        const box = new THREE.Box3()
+        const normalSum = new THREE.Vector3()
+        let moving = false
+        if (entry.selectors) {
+          for (const [node, faces] of entry.selectors) {
+            if (movingMeshNames.has(node.name)) moving = true
+            nodeToModel.multiplyMatrices(inverse, node.matrixWorld)
+            const positions = node.geometry.getAttribute('position')
+            const index = node.geometry.index
+            for (let face = 0; face < faces.length; face++) {
+              if (!faces[face]) continue
+              const i0 = index ? index.getX(face * 3) : face * 3
+              const i1 = index ? index.getX(face * 3 + 1) : face * 3 + 1
+              const i2 = index ? index.getX(face * 3 + 2) : face * 3 + 2
+              a.fromBufferAttribute(positions, i0).applyMatrix4(nodeToModel)
+              b.fromBufferAttribute(positions, i1).applyMatrix4(nodeToModel)
+              c.fromBufferAttribute(positions, i2).applyMatrix4(nodeToModel)
+              box.expandByPoint(a).expandByPoint(b).expandByPoint(c)
+              ab.subVectors(b, a)
+              ac.subVectors(c, a)
+              triNormal.crossVectors(ab, ac)
+              normalSum.add(triNormal)
+            }
+          }
+        } else if (entry.points) {
+          for (const pt of entry.points) box.expandByPoint(pt)
+        } else if (entry.point) {
+          box.expandByPoint(entry.point)
+        }
+        if (box.isEmpty()) continue
+        const center = box.getCenter(new THREE.Vector3())
+        const size = box.getSize(new THREE.Vector3())
+        if (normalSum.lengthSq() > 1e-6) normalSum.normalize()
+        else {
+          normalSum.subVectors(center, modelCenter)
+          if (normalSum.lengthSq() > 1e-6) normalSum.normalize()
+          else normalSum.set(0, 0, 1)
+        }
+        summaries.push({
+          id: entry.region.id,
+          name: entry.region.name,
+          centerMm: [round1(center.x), round1(center.y), round1(center.z)],
+          sizeMm: [round1(size.x), round1(size.y), round1(size.z)],
+          minMm: [round1(box.min.x), round1(box.min.y), round1(box.min.z)],
+          maxMm: [round1(box.max.x), round1(box.max.y), round1(box.max.z)],
+          normal: [round3(normalSum.x), round3(normalSum.y), round3(normalSum.z)],
+          ...(moving ? { moving: true } : {}),
+        })
+      }
+      return {
+        boundsMm: {
+          min: [round1(modelBounds.min.x), round1(modelBounds.min.y), round1(modelBounds.min.z)],
+          max: [round1(modelBounds.max.x), round1(modelBounds.max.y), round1(modelBounds.max.z)],
+        },
+        regions: summaries,
+      }
     },
     pick(surface, savedNode, worldRay, pixelScale, cameraAxes = null, savedModelPoint = null) {
       placement.updateWorldMatrix(true, false)

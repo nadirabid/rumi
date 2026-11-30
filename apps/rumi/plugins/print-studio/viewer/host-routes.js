@@ -4,6 +4,7 @@ import { USD_MAX_BYTES } from './usd.js'
 import { MAX_CURSOR_BODY_CHARS } from './cursor.js'
 import { discoverModels } from './catalog.js'
 import { HIGHLIGHT_FAILURES, loadIdentity, MESH_HEADERS, ROUTE, sceneReport, sceneState } from './host-state.js'
+import { sanitizeRegionSummaries } from './ribbon/placement.js'
 
 const TRACE_PHASES = new Set([
   'apply_started', 'apply_finished', 'feedback_started', 'feedback_failed',
@@ -136,7 +137,7 @@ export function registerViewerRoutes({
     const source = displayedRecord && displaySource(displayedRecord)
     if (!source) return json({ error: 'preview_not_found' }, 404)
     const body = await request.text()
-    if (body.length > 32_000) return json({ error: 'feedback_too_large' }, 413)
+    if (body.length > 128_000) return json({ error: 'feedback_too_large' }, 413)
     let value
     try { value = JSON.parse(body) } catch (_error) { return json({ error: 'invalid_feedback' }, 400) }
     if (!value || !Number.isInteger(value.revision)) return json({ error: 'invalid_feedback' }, 400)
@@ -164,6 +165,12 @@ export function registerViewerRoutes({
     const record = sessions.get(sessionId)
     const matchesCurrent = value.revision === current.revision && value.url === current.url
       && JSON.stringify(value.transform) === JSON.stringify(current.transform)
+    if (record?.source === source && matchesCurrent && value.regionSummaries !== undefined) {
+      const sanitized = sanitizeRegionSummaries(value.regionSummaries)
+      record.regionSummaries = sanitized
+        ? { url: current.url, regionMapKey: current.regionMap?.key ?? null, summary: sanitized }
+        : null
+    }
     if (record?.source === source && matchesCurrent
       && JSON.stringify(value.volume) === JSON.stringify(record.history.current().volume)
       && value.renderRequest === current.renderRequest) {
@@ -248,6 +255,15 @@ export function registerViewerRoutes({
       const state = ribbon.select(sessionId, value.cardId)
       return state ? json({ ok: true, shapeRibbon: state }) : json({ error: 'card_not_found' }, 404)
     }
+    if (action === 'mount') {
+      if (value.custom && typeof value.custom === 'object') {
+        const state = ribbon.setCustomMount(sessionId, value.custom, ribbonContext?.(sessionId) ?? {})
+        return state ? json({ ok: true, shapeRibbon: state }) : json({ error: 'invalid_mount' }, 400)
+      }
+      if (typeof value.mountId !== 'string') return json({ error: 'invalid_mount' }, 400)
+      const state = ribbon.selectMount(sessionId, value.mountId)
+      return state ? json({ ok: true, shapeRibbon: state }) : json({ error: 'mount_not_found' }, 404)
+    }
     if (action === 'vary') {
       if (typeof value.cardId !== 'string') return json({ error: 'invalid_card' }, 400)
       const started = ribbon.vary(sessionId, value.cardId, ribbonContext?.(sessionId) ?? {})
@@ -255,6 +271,7 @@ export function registerViewerRoutes({
     }
     if (action === 'use') {
       if (typeof value.cardId !== 'string') return json({ error: 'invalid_card' }, 400)
+      if (typeof value.mountId === 'string') ribbon.selectMount(sessionId, value.mountId)
       const outcome = await useRibbonCard(sessionId, value.cardId, request.signal)
       return outcome.ok ? json(outcome) : json(outcome, 409)
     }

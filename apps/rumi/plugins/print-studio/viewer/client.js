@@ -631,7 +631,7 @@ export function installViewer(ctx, React, primitives) {
       void runRibbon('mount', { custom })
     }, [ribbonAction])
     const working = activityFor(scene) !== 'idle'
-    const hideRibbon = printActive || Boolean(scene?.design?.analog)
+    const hideRibbon = working || printActive || Boolean(scene?.design?.analog)
     return h('section', { className: 'rumi-print-viewer', 'aria-label': t('title') },
       h(ModelSelector, { scene, busy: busy || working, select, t }),
       failed || scene?.catalogFailed ? h('p', { className: 'pv-catalog-error', role: 'alert' }, t(failed ? 'selectionFailed' : 'catalogFailed')) : null,

@@ -878,33 +878,51 @@ body[data-ds-dark-theme] .rumi-print-viewer {
   user-select: none;
 }
 .rumi-print-viewer .pv-ribbon-glass {
-  background: var(--pv-lg-bg);
-  box-shadow: var(--pv-lg-shadow), var(--pv-lg-inner);
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 76%, transparent);
+  box-shadow:
+    0 1px 2px color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent),
+    0 0 0 0.5px color-mix(in srgb, var(--dsw-alias-label-primary) 10%, transparent),
+    var(--pv-lg-inner);
   color: var(--dsw-alias-label-primary);
   box-sizing: border-box;
   pointer-events: auto;
+}
+body[data-ds-dark-theme] .rumi-print-viewer .pv-ribbon-glass {
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 68%, transparent);
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.24),
+    0 0 0 0.5px color-mix(in srgb, var(--pv-lg-white) 12%, transparent),
+    var(--pv-lg-inner);
 }
 .rumi-print-viewer .pv-ribbon-column {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 6px;
+  gap: 8px;
   max-height: 100%;
   min-height: 0;
   pointer-events: none;
   animation: pv-ribbon-arrive 200ms cubic-bezier(0.22, 1.28, 0.36, 1);
 }
+.rumi-print-viewer .pv-ribbon-top-controls {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-shrink: 0;
+  pointer-events: none;
+}
 .rumi-print-viewer .pv-ribbon-tray {
-  width: 144px;
+  width: 132px;
   flex: 0 1 auto;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  padding: 8px;
-  border-radius: 24px;
-  corner-shape: round;
+  padding: 0;
+  background: transparent;
+  pointer-events: none;
 }
-.rumi-print-viewer .pv-ribbon-close {
+.rumi-print-viewer .pv-ribbon-icon-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -914,31 +932,30 @@ body[data-ds-dark-theme] .rumi-print-viewer {
   padding: 0;
   border-radius: 999px;
   corner-shape: round;
-  background: var(--pv-lg-bg-clear);
-  backdrop-filter: var(--pv-lg-blur-clear);
-  -webkit-backdrop-filter: var(--pv-lg-blur-clear);
-  box-shadow: var(--pv-lg-shadow-sm), var(--pv-lg-inner);
   color: var(--dsw-alias-label-secondary);
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease, transform 140ms ease;
+  pointer-events: auto;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
 }
-.rumi-print-viewer .pv-ribbon-close:hover {
-  background: var(--pv-lg-bg);
+.rumi-print-viewer .pv-ribbon-icon-btn:hover {
+  background: var(--dsw-alias-bg-layer-2);
   color: var(--dsw-alias-label-primary);
 }
-.rumi-print-viewer .pv-ribbon-close:focus-visible {
+.rumi-print-viewer .pv-ribbon-icon-btn:focus-visible {
   outline: 2px solid var(--pv-lg-accent);
   outline-offset: 2px;
 }
 .rumi-print-viewer .pv-ribbon-track {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 1px;
+  padding: 8px 12px;
+  margin: -8px -12px;
   scrollbar-width: none;
+  pointer-events: none;
 }
 .rumi-print-viewer .pv-ribbon-track::-webkit-scrollbar { display: none; }
 .rumi-print-viewer .pv-ribbon-card {
@@ -949,42 +966,46 @@ body[data-ds-dark-theme] .rumi-print-viewer {
   gap: 3px;
   width: 100%;
   flex-shrink: 0;
-  padding: 6px 6px 7px;
+  padding: 7px 7px 8px;
   border: 0;
   border-radius: 16px;
   corner-shape: round;
-  background: var(--pv-lg-well-bg);
-  box-shadow: inset 0 0 0 0.5px var(--pv-lg-well-border);
   color: var(--dsw-alias-label-primary);
   cursor: pointer;
+  pointer-events: auto;
   box-sizing: border-box;
   transition: transform 160ms cubic-bezier(0.22, 1.28, 0.36, 1), background-color 140ms ease, box-shadow 140ms ease;
 }
 .rumi-print-viewer .pv-ribbon-card:hover {
   transform: translateX(-2px);
-  background: color-mix(in srgb, var(--pv-lg-white) 56%, var(--pv-lg-well-bg));
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 92%, transparent);
   box-shadow:
-    inset 0 0 0 0.75px color-mix(in srgb, var(--pv-lg-white) 72%, transparent),
-    0 4px 12px color-mix(in srgb, var(--dsw-alias-label-primary) 10%, transparent);
+    0 3px 10px -4px color-mix(in srgb, var(--dsw-alias-label-primary) 10%, transparent),
+    0 0 0 0.5px color-mix(in srgb, var(--dsw-alias-label-primary) 15%, transparent),
+    var(--pv-lg-inner);
 }
 body[data-ds-dark-theme] .rumi-print-viewer .pv-ribbon-card:hover {
-  background: color-mix(in srgb, var(--pv-lg-white) 10%, var(--pv-lg-well-bg));
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 86%, transparent);
   box-shadow:
-    inset 0 0 0 0.75px color-mix(in srgb, var(--pv-lg-white) 24%, transparent),
-    0 4px 12px color-mix(in srgb, var(--dsw-alias-label-primary) 22%, transparent);
+    0 3px 10px -4px rgba(0, 0, 0, 0.36),
+    0 0 0 0.5px color-mix(in srgb, var(--pv-lg-white) 20%, transparent),
+    var(--pv-lg-inner);
 }
 .rumi-print-viewer .pv-ribbon-card[aria-pressed='true'] {
-  background: var(--pv-lg-accent-soft);
-  box-shadow: inset 0 0 0 1.5px var(--pv-lg-accent), 0 4px 14px var(--pv-lg-accent-glow);
+  background: color-mix(in srgb, var(--pv-lg-accent) 10%, var(--dsw-alias-bg-layer-2));
+  box-shadow:
+    inset 0 0 0 1.5px var(--pv-lg-accent),
+    0 2px 8px -3px var(--pv-lg-accent-glow);
 }
+.rumi-print-viewer .pv-ribbon-card[aria-pressed='true']::before { display: none; }
 .rumi-print-viewer .pv-ribbon-card:focus-visible {
   outline: 2px solid var(--pv-lg-accent);
   outline-offset: 2px;
 }
 .rumi-print-viewer .pv-ribbon-badge {
   position: absolute;
-  top: 5px;
-  left: 5px;
+  top: 6px;
+  left: 6px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -995,7 +1016,7 @@ body[data-ds-dark-theme] .rumi-print-viewer .pv-ribbon-card:hover {
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   color: var(--dsw-alias-label-secondary);
-  background: var(--pv-lg-bg-clear);
+  background: var(--pv-lg-well-bg);
   box-shadow: inset 0 0 0 0.5px var(--pv-lg-well-border);
   pointer-events: none;
 }
@@ -1024,11 +1045,10 @@ body[data-ds-dark-theme] .rumi-print-viewer .pv-ribbon-card:hover {
 }
 .rumi-print-viewer .pv-ribbon-skeleton {
   width: 100%;
-  height: 102px;
+  height: 104px;
   flex-shrink: 0;
   border-radius: 16px;
-  background: var(--pv-lg-well-bg);
-  box-shadow: inset 0 0 0 0.5px var(--pv-lg-well-border);
+  corner-shape: round;
   animation: pv-ribbon-pulse 1.2s ease-in-out infinite;
 }
 .rumi-print-viewer .pv-ribbon-actions {
@@ -1077,18 +1097,18 @@ body[data-ds-dark-theme] .rumi-print-viewer .pv-ribbon-card:hover {
   50% { opacity: 0.95; }
 }
 @container print-viewer (max-width: 440px) {
-  .rumi-print-viewer .pv-ribbon-tray { width: 116px; padding: 7px 6px; }
+  .rumi-print-viewer .pv-ribbon-tray { width: 112px; }
   .rumi-print-viewer .pv-ribbon-canvas { height: 64px; }
-  .rumi-print-viewer .pv-ribbon-actions { width: 116px; padding: 7px; }
+  .rumi-print-viewer .pv-ribbon-actions { width: 114px; padding: 6px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .rumi-print-viewer .pv-ribbon-column,
   .rumi-print-viewer .pv-ribbon-actions,
   .rumi-print-viewer .pv-ribbon-skeleton { animation: none; }
   .rumi-print-viewer .pv-ribbon-card,
-  .rumi-print-viewer .pv-ribbon-close { transition: none; }
+  .rumi-print-viewer .pv-ribbon-icon-btn { transition: none; }
 }
 @media (pointer: coarse) {
-  .rumi-print-viewer .pv-ribbon-close { width: 36px; height: 36px; }
+  .rumi-print-viewer .pv-ribbon-icon-btn { width: 36px; height: 36px; }
   .rumi-print-viewer .pv-ribbon-btn { min-height: 44px; }
 }

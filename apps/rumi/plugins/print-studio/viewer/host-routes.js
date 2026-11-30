@@ -258,6 +258,10 @@ export function registerViewerRoutes({
       const outcome = await useRibbonCard(sessionId, value.cardId, request.signal)
       return outcome.ok ? json(outcome) : json(outcome, 409)
     }
+    if (action === 'back') {
+      const state = ribbon.back(sessionId)
+      return state ? json({ ok: true, shapeRibbon: state }) : json({ error: 'no_previous_ribbon' }, 404)
+    }
     if (action === 'dismiss') {
       ribbon.dismiss(sessionId)
       return json({ ok: true })

@@ -165,6 +165,22 @@ export function applyViewer(ctx, defineTool, diagnosticsDirectory, loadTimeoutMs
     return { ok: true }
   }
 
+  const latestUserText = session => {
+    if (!session || typeof session.seq !== 'number' || typeof session.eventAt !== 'function') return ''
+    const floor = Math.max(0, session.seq - 12)
+    for (let seq = session.seq - 1; seq >= floor; seq--) {
+      const event = session.eventAt(seq)
+      if (event?.type !== 'user/message' || event.data?.source?.kind !== 'user') continue
+      const text = (event.data.content ?? [])
+        .filter(block => block?.type === 'text' && typeof block.text === 'string')
+        .map(block => block.text)
+        .join(' ')
+        .trim()
+      if (text) return text
+    }
+    return ''
+  }
+
   ctx.inject(['systemPrompt'], scoped => {
     scoped.effect(() => scoped.systemPrompt.section({
       name: 'rumi:naming-model-regions',
@@ -180,19 +196,20 @@ export function applyViewer(ctx, defineTool, diagnosticsDirectory, loadTimeoutMs
       text: ({ agent }) => {
         if (!agent) return ''
         const record = store.sessions.get(agent.session.id)
+        const shapeRibbon = ribbon?.agentSummary(agent.session.id, latestUserText(agent.session)) ?? null
         return modelContextJson({
           meshState: record
             ? {
                 ...sceneReport(record),
                 ...(validation ? { displayedDesign: designIdentity(record.source?.state()) } : {}),
-                ...(ribbon?.agentSummary(agent.session.id) ? { shapeRibbon: ribbon.agentSummary(agent.session.id) } : {}),
+                ...(shapeRibbon ? { shapeRibbon } : {}),
                 validation: summarizeValidationState(validation?.read(agent.session.id)),
                 workingModels: focus.paths(agent.session.id),
               }
             : {
                 status: 'unavailable',
                 reason: 'viewer_not_initialized',
-                ...(ribbon?.agentSummary(agent.session.id) ? { shapeRibbon: ribbon.agentSummary(agent.session.id) } : {}),
+                ...(shapeRibbon ? { shapeRibbon } : {}),
                 validation: summarizeValidationState(validation?.read(agent.session.id)),
               },
         })
@@ -325,15 +342,15 @@ export function applyViewer(ctx, defineTool, diagnosticsDirectory, loadTimeoutMs
           }),
         }, ...(image ? [{ type: 'image', attachment: image }] : [])]
       },
-      captureDispatch: async ({ sessionId }) => {
-        const summary = ribbon?.agentSummary(sessionId)
+      captureDispatch: async ({ sessionId, text }) => {
+        const summary = ribbon?.agentSummary(sessionId, text)
         if (!summary) return []
         return [{
           type: 'text',
           text: JSON.stringify({
             reference: 'shape-ribbon-at-dispatch',
             ...summary,
-            instruction: 'The child saw these numbered 3D shape ribbon cards while speaking. If they picked selectedCard or referred to a numbered option (e.g. "number 3"), build from its exact ops via S.build(card["ops"], size_mm=...) from cad_status().shapes (or its jointsRecipe in rumi_joints.py for movable parts).',
+            instruction: 'The child saw these numbered 3D shape ribbon cards (and recentNames cached from this session). If they picked selectedCard, referred to a numbered option (e.g. "number 3"), or named an earlier piece present in matchedRecentCards, build from its exact ops via S.build(card["ops"], size_mm=...) from cad_status().shapes (or its jointsRecipe in rumi_joints.py for movable parts).',
           }),
         }]
       },

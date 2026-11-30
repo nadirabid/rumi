@@ -5,6 +5,8 @@
 import { CATALOG_PROMPT_SUMMARY, expandPieceSpec, normalizeRibbonCard } from './catalog.js'
 
 const MAX_SESSIONS = 8
+const MAX_RECENT_CARDS = 50
+const MAX_HISTORY = 5
 const FALLBACK_ERROR_CODES = new Set([
   'MISSING_CREDENTIAL',
   'INVALID_CREDENTIAL',
@@ -28,7 +30,7 @@ const RIBBON_SYSTEM_PROMPT = [
   '  {"show":false}',
   'or:',
   '  {"show":true,"topic":"2-4 word topic"}',
-  'Use {"show":false} for greetings, colors/painting, undo/delete, print checks, questions, bare size-only nudges ("make it 2 cm taller"), or unclear fragments with no shape/part intent.',
+  'Use {"show":false} ONLY for greetings, pure color/painting requests, undo/delete, print checks, or fragments with no shape/part intent.',
   '',
   'When show is true, emit 4–5 lines (never more than maxCards), each describing one 3D piece:',
   'Catalog pick (preferred when a piece fits — fastest & cleanest):',
@@ -77,6 +79,55 @@ function tryParseJsonLine(line) {
   catch (_malformedLine) { return null }
 }
 
+function normalizeNameKey(label) {
+  return typeof label === 'string' ? label.trim().toLowerCase().replace(/\s+/g, ' ') : ''
+}
+
+function extractTokens(text) {
+  const clean = typeof text === 'string' ? text.toLowerCase().replace(/[^a-z0-9\s-]/g, ' ') : ''
+  return clean.split(/[\s-]+/).filter(token => token.length >= 3)
+}
+
+function rememberCard(entry, card) {
+  const key = normalizeNameKey(card?.label)
+  if (!key) return
+  entry.recent.delete(key)
+  entry.recent.set(key, {
+    label: card.label,
+    ...(card.note ? { note: card.note } : {}),
+    kind: card.kind,
+    family: card.family,
+    ...(card.jointsRecipe ? { jointsRecipe: card.jointsRecipe } : {}),
+    spec: card.spec,
+    ops: card.ops,
+  })
+  while (entry.recent.size > MAX_RECENT_CARDS) {
+    const oldest = entry.recent.keys().next().value
+    entry.recent.delete(oldest)
+  }
+}
+
+function matchRecentCards(entry, queryText, excludeKeys = new Set()) {
+  if (!entry?.recent?.size || typeof queryText !== 'string' || !queryText.trim()) return []
+  const lower = queryText.toLowerCase()
+  const queryTokens = new Set(extractTokens(queryText))
+  const ordered = [...entry.recent.entries()].reverse()
+  const matches = []
+  for (const [key, item] of ordered) {
+    if (excludeKeys.has(key)) continue
+    if (key.length >= 4 && lower.includes(key)) {
+      matches.push(item)
+    } else {
+      const labelTokens = extractTokens(key)
+      if (labelTokens.length >= 2 && labelTokens.every(token => queryTokens.has(token))) {
+        matches.push(item)
+      }
+    }
+    if (matches.length >= 6) break
+  }
+  return matches
+}
+
 /**
  * Create the session-scoped live shape ribbon analyzer and state store.
  * @param {object} deps Collaborators: `ctx`, `config`, `onChange`, `onSettled`, `onSelect`, `diagnostics`.
@@ -113,6 +164,8 @@ export function createShapeRibbon({
       model: null,
       lastText: '',
       lastWordCount: 0,
+      history: [],
+      recent: new Map(),
       timer: null,
       inFlight: null,
     }
@@ -141,6 +194,8 @@ export function createShapeRibbon({
       topic: entry.topic,
       generation: entry.generation,
       selectedId: entry.selectedId,
+      canGoBack: entry.history.length > 0,
+      recentCount: entry.recent.size,
       latencyMs: entry.latencyMs,
       model: entry.model,
       cards: entry.cards.map(({ index, id, label, note, kind, family, jointsRecipe, spec }) => ({
@@ -200,8 +255,28 @@ export function createShapeRibbon({
           let buffer = ''
           let headerSeen = false
           let shouldShow = forceShow
+          let pendingTopic = payload.topicHint || 'Shape options'
+          let committed = false
           let generation = entry.generation
+          const previousSnapshot = entry.open && entry.cards.length > 0
+            ? { topic: entry.topic, cards: entry.cards, selectedId: entry.selectedId }
+            : null
           const collected = []
+
+          const commitFirstCard = () => {
+            if (committed) return
+            committed = true
+            if (previousSnapshot) {
+              entry.history.push(previousSnapshot)
+              while (entry.history.length > MAX_HISTORY) entry.history.shift()
+            }
+            generation = ++entry.generation
+            entry.open = true
+            entry.streaming = true
+            entry.topic = pendingTopic
+            entry.selectedId = null
+            entry.model = route.model
+          }
 
           const handleLine = line => {
             const parsed = tryParseJsonLine(line)
@@ -214,15 +289,23 @@ export function createShapeRibbon({
                 controller.abort(new Error('ribbon_not_shown'))
                 return
               }
-              generation = ++entry.generation
-              entry.open = true
-              entry.streaming = true
-              entry.topic = typeof parsed.topic === 'string' && parsed.topic.trim() ? parsed.topic.trim().slice(0, 60) : (payload.topicHint || 'Shape options')
-              entry.cards = []
-              entry.selectedId = null
-              entry.model = route.model
-              entry.latencyMs = firstLineMs
-              onChange(sessionId)
+              pendingTopic = typeof parsed.topic === 'string' && parsed.topic.trim()
+                ? parsed.topic.trim().slice(0, 60)
+                : (payload.topicHint || 'Shape options')
+              // Only open skeleton placeholders immediately when no cards are currently on screen;
+              // keep existing cards visible until at least one valid replacement card arrives.
+              if (!previousSnapshot) {
+                generation = ++entry.generation
+                committed = true
+                entry.open = true
+                entry.streaming = true
+                entry.topic = pendingTopic
+                entry.cards = []
+                entry.selectedId = null
+                entry.model = route.model
+                entry.latencyMs = firstLineMs
+                onChange(sessionId)
+              }
               return
             }
             if (!headerSeen && !forceShow) {
@@ -232,13 +315,7 @@ export function createShapeRibbon({
                 headerSeen = true
                 shouldShow = true
                 firstLineMs = Math.round(performance.now() - startedAt)
-                generation = ++entry.generation
-                entry.open = true
-                entry.streaming = true
-                entry.topic = payload.topicHint || 'Shape options'
-                entry.cards = []
-                entry.selectedId = null
-                entry.model = route.model
+                pendingTopic = payload.topicHint || 'Shape options'
               } else {
                 return
               }
@@ -250,7 +327,9 @@ export function createShapeRibbon({
             if (!ops) return
             card.ops = ops
             if (firstCardMs === null) firstCardMs = Math.round(performance.now() - startedAt)
+            commitFirstCard()
             collected.push(card)
+            rememberCard(entry, card)
             if (entry.generation === generation) {
               entry.cards = [...collected]
               entry.latencyMs = Math.round(performance.now() - startedAt)
@@ -274,7 +353,7 @@ export function createShapeRibbon({
 
           const totalMs = Math.round(performance.now() - startedAt)
           if (entry.inFlight === controller) entry.inFlight = null
-          if (shouldShow && entry.generation === generation) {
+          if (shouldShow && committed && entry.generation === generation) {
             entry.streaming = false
             entry.latencyMs = totalMs
             if (entry.cards.length === 0) entry.open = false
@@ -288,8 +367,9 @@ export function createShapeRibbon({
           return
         } catch (error) {
           if (controller.signal.aborted) {
-            if (controller.signal.reason?.message === 'ribbon_not_shown') {
-              diagnostics?.record(sessionId, 'ribbon.skipped', {
+            const reason = controller.signal.reason?.message
+            if (reason === 'ribbon_not_shown' || reason === 'ribbon_kept') {
+              diagnostics?.record(sessionId, reason === 'ribbon_kept' ? 'ribbon.kept' : 'ribbon.skipped', {
                 provider: route.provider, model: route.model, firstLineMs,
                 totalMs: Math.round(performance.now() - startedAt),
               })
@@ -321,6 +401,8 @@ export function createShapeRibbon({
     const words = wordCount(trimmed)
     const entry = stateFor(sessionId)
     if (words < 3 || trimmed === entry.lastText) return
+    // Lock live auto-regeneration while a card is explicitly selected.
+    if (entry.open && entry.selectedId !== null) return
 
     const buildPayload = () => ({
       mode: 'live',
@@ -359,18 +441,44 @@ export function createShapeRibbon({
   return {
     /** Feed streaming Live Voice speech deltas or typed composer drafts. */
     ingestText: scheduleAnalysis,
-    /** Select or toggle a card in the ribbon. */
+    /** Select or toggle a card in the ribbon; selecting locks the ribbon against live replacement. */
     select(sessionId, cardId) {
       const entry = sessions.get(sessionId)
       if (!entry || !entry.open) return null
       const card = cardId === null ? null : entry.cards.find(c => c.id === cardId)
       if (cardId !== null && !card) return null
       entry.selectedId = entry.selectedId === cardId ? null : cardId
+      if (entry.selectedId !== null) {
+        cancelWork(entry)
+        entry.streaming = false
+      }
       const snap = browserSnapshot(entry)
       onChange(sessionId)
       const picked = entry.cards.find(c => c.id === entry.selectedId) ?? null
       onSelect(sessionId, picked, snap)
       return snap
+    },
+    /** Restore the previous card set from the ribbon's short session history stack. */
+    back(sessionId) {
+      const entry = sessions.get(sessionId)
+      if (!entry || entry.history.length === 0) return null
+      cancelWork(entry)
+      const previous = entry.history.pop()
+      entry.generation++
+      entry.open = true
+      entry.streaming = false
+      entry.topic = previous.topic
+      entry.cards = previous.cards
+      entry.selectedId = null
+      onChange(sessionId)
+      return browserSnapshot(entry)
+    },
+    /** Look up one of the last 50 generated pieces for this session by name. */
+    lookupRecent(sessionId, name) {
+      const entry = sessions.get(sessionId)
+      const key = normalizeNameKey(name)
+      if (!entry || !key) return null
+      return entry.recent.get(key) ?? null
     },
     /** Stream focused parametric variations around a selected ribbon card ("More like this"). */
     vary(sessionId, cardId, context = {}) {
@@ -400,6 +508,7 @@ export function createShapeRibbon({
       entry.topic = ''
       entry.cards = []
       entry.selectedId = null
+      entry.history = []
       entry.lastText = ''
       entry.lastWordCount = 0
       if (wasOpen) onChange(sessionId)
@@ -409,23 +518,32 @@ export function createShapeRibbon({
     read(sessionId) {
       return browserSnapshot(sessions.get(sessionId))
     },
-    /** Read full agent-facing ribbon state (including canonical `ops` trees for build123d). */
-    agentSummary(sessionId) {
+    /** Read full agent-facing ribbon state (including canonical `ops` for visible and name-matched cached pieces). */
+    agentSummary(sessionId, queryText = '') {
       const entry = sessions.get(sessionId)
-      if (!entry || !entry.open || entry.cards.length === 0) return null
-      const selected = entry.cards.find(c => c.id === entry.selectedId) ?? null
+      if (!entry) return null
+      const isOpen = entry.open && entry.cards.length > 0
+      const visibleKeys = new Set(isOpen ? entry.cards.map(c => normalizeNameKey(c.label)) : [])
+      const matchedRecentCards = matchRecentCards(entry, queryText, visibleKeys)
+      if (!isOpen && matchedRecentCards.length === 0) return null
+      const selected = isOpen ? (entry.cards.find(c => c.id === entry.selectedId) ?? null) : null
+      const recentNames = [...entry.recent.values()].reverse().map(c => c.label)
       return {
-        topic: entry.topic,
-        selectedCard: selected ? {
-          index: selected.index, label: selected.label, note: selected.note ?? null,
-          kind: selected.kind, ...(selected.jointsRecipe ? { jointsRecipe: selected.jointsRecipe } : {}),
-          spec: selected.spec, ops: selected.ops,
-        } : null,
-        visibleCards: entry.cards.map(c => ({
-          index: c.index, label: c.label, ...(c.note ? { note: c.note } : {}),
-          kind: c.kind, ...(c.jointsRecipe ? { jointsRecipe: c.jointsRecipe } : {}),
-          spec: c.spec, ops: c.ops,
-        })),
+        ...(isOpen ? {
+          topic: entry.topic,
+          selectedCard: selected ? {
+            index: selected.index, label: selected.label, note: selected.note ?? null,
+            kind: selected.kind, ...(selected.jointsRecipe ? { jointsRecipe: selected.jointsRecipe } : {}),
+            spec: selected.spec, ops: selected.ops,
+          } : null,
+          visibleCards: entry.cards.map(c => ({
+            index: c.index, label: c.label, ...(c.note ? { note: c.note } : {}),
+            kind: c.kind, ...(c.jointsRecipe ? { jointsRecipe: c.jointsRecipe } : {}),
+            spec: c.spec, ops: c.ops,
+          })),
+        } : {}),
+        ...(matchedRecentCards.length ? { matchedRecentCards } : {}),
+        ...(recentNames.length ? { recentNames } : {}),
       }
     },
     /** Dispose all timers and abort every in-flight model call. */

@@ -11,7 +11,7 @@ import * as THREE from 'three'
 import { buildRibbonPieceGroup } from '../viewer/ribbon/geometry.js'
 import { createRibbonMountVisuals } from '../viewer/viewport/ribbon-mounts.js'
 import { extractMountingSurfaces } from '../viewer/viewport/mounting-surfaces.js'
-import { createShapeRibbon } from '../viewer/ribbon/analyzer.js'
+import { createShapeRibbon, shouldSuppressRibbonDraft } from '../viewer/ribbon/analyzer.js'
 import {
   buildFallbackMounts,
   compactRegionsForPrompt,
@@ -198,12 +198,72 @@ describe('shape ribbon streaming analyzer', () => {
     const ribbon = createShapeRibbon({ ctx, config: baseConfig, onChange, onSettled })
     ribbons.push(ribbon)
 
-    ribbon.ingestText('sess-2', 'paint the whole robot bright blue please')
+    ribbon.ingestText('sess-2', 'that steering feels a bit stiff today')
     await vi.runAllTimersAsync()
 
+    expect(ctx.llm.prepareCall).toHaveBeenCalledTimes(1)
     expect(ribbon.read('sess-2')).toBeNull()
     expect(onChange).not.toHaveBeenCalled()
     expect(onSettled).not.toHaveBeenCalled()
+  })
+
+  it('suppresses questions, fit/flex repairs, removals, and option picks without waking the LLM or flashing skeletons', async () => {
+    vi.useFakeTimers()
+    // Deterministic pre-filter catches non-shape drafts cleanly.
+    for (const nonShape of [
+      'why did you make the lower cradle rails disjoint?',
+      'they wouldnt snag on the front axle?',
+      'why would the axle be pulled down',
+      'okay lets rebuild it so the snap works',
+      'lets rebuild it such that it actually flexes, i printed it and it wouldnt flex',
+      'okay remove that cage',
+      'paint the whole robot bright blue please',
+      'lets go with #4',
+    ]) {
+      expect(shouldSuppressRibbonDraft(nonShape), `expected suppress for: ${nonShape}`).toBe(true)
+    }
+    // Genuine part-creation & refinement prompts must pass through.
+    for (const shapePrompt of [
+      'okay i want to add a cage around the front axle',
+      'add two arched handles sticking out of the chest',
+      'make a folding ramp at the back of the truck',
+      'replace the front nose with an exoskeleton frame',
+      'can you add a racing spoiler on the back?',
+    ]) {
+      expect(shouldSuppressRibbonDraft(shapePrompt), `expected allow for: ${shapePrompt}`).toBe(false)
+    }
+
+    const prepareCall = vi.fn(async cfg => ({
+      config: cfg,
+      stream: mockStream([
+        '{"show":true,"topic":"Front cage"}\n',
+        '{"label":"Box Cage","preset":"box_block","params":{}}\n',
+      ]),
+    }))
+    const ribbon = createShapeRibbon({ ctx: { llm: { prepareCall } }, config: baseConfig })
+    ribbons.push(ribbon)
+
+    // Non-shape drafts never call the LLM and never open the ribbon.
+    ribbon.ingestText('sess-gate', 'why did you make the lower cradle rails disjoint?')
+    await vi.runAllTimersAsync()
+    expect(prepareCall).not.toHaveBeenCalled()
+    expect(ribbon.read('sess-gate')).toBeNull()
+
+    ribbon.ingestText('sess-gate', 'lets rebuild it such that it actually flexes, i printed it and it wouldnt flex')
+    await vi.runAllTimersAsync()
+    expect(prepareCall).not.toHaveBeenCalled()
+    expect(ribbon.read('sess-gate')).toBeNull()
+
+    // A genuine shape request opens the ribbon; a subsequent non-shape question dismisses the stale unselected ribbon.
+    ribbon.ingestText('sess-gate', 'add a protective cage around the front axle')
+    await vi.runAllTimersAsync()
+    expect(prepareCall).toHaveBeenCalledTimes(1)
+    expect(ribbon.read('sess-gate')?.open).toBe(true)
+
+    ribbon.ingestText('sess-gate', 'why would the axle be pulled down?')
+    await vi.runAllTimersAsync()
+    expect(prepareCall).toHaveBeenCalledTimes(1)
+    expect(ribbon.read('sess-gate')).toBeNull()
   })
 
   it('falls back to Baseten Flash when ChatGPT Sol has no credential', async () => {

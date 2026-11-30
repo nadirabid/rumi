@@ -32,14 +32,20 @@ const FALLBACK_ERROR_CODES = new Set([
 
 const RIBBON_SYSTEM_PROMPT = [
   'You power Rumi’s live vertical 3D shape ribbon for kids designing 3D-printable models.',
-  'Read the current spoken/typed fragment and optional model context, and decide whether showing 4–5 concrete 3D piece cards right now will help the child visually pick or disambiguate the part they are describing.',
+  'Read the current spoken/typed fragment and optional model context, and decide whether showing 4–5 concrete 3D piece cards right now will help the child visually pick or disambiguate a NEW or REPLACEMENT 3D part they are describing.',
   '',
   'Output STRICT NDJSON only — one JSON object per line, no markdown fences, no commentary.',
   'Line 1 MUST be either:',
   '  {"show":false}',
   'or:',
   '  {"show":true,"topic":"2-4 word topic"}',
-  'Use {"show":false} ONLY for greetings, pure color/painting requests, undo/delete, print checks, or fragments with no shape/part intent.',
+  'STRICT OPT-IN GATE — default to {"show":false} whenever in doubt. Emit {"show":true} ONLY when the person is explicitly asking to ADD, CREATE, DESIGN, or REPLACE a concrete 3D part/feature (or visually refining currently visibleCards) where picking among 4–5 distinct 3D silhouettes genuinely helps them choose what it looks like.',
+  'You MUST emit {"show":false} for ALL of the following:',
+  '- Questions, explanations, or debugging ("why did you...", "wouldn\'t it snag...", "how does...", "what happened...")',
+  '- Fixing or rebuilding an existing part\'s fit, tolerance, clearance, flex, snap action, strength, or printability ("rebuild it so the snap works", "make it actually flex", "I printed it and it broke/stuck", "widen the gap", "make it thicker/stronger/looser")',
+  '- Removing, deleting, hiding, undoing, moving, rotating, scaling, recoloring/painting, checking print status, or continuing ("remove that", "keep going", "move it forward", "paint it blue")',
+  '- Picking an already-shown option ("let\'s go with #4", "use option 2")',
+  '- Early sentence fragments where no concrete 3D shape or part has been named yet ("okay I want to", "can we change the")',
   '',
   'When show is true, emit 4–5 lines (never more than maxCards).',
   'COUPLED (MOUNT + MESH) CARD CONTRACT: whenever `surfaces` or `regions` are present in the input, EVERY card line MUST decide its mounting location AND its mesh together in the SAME JSON object — put `"mount"` FIRST inside each card object, followed immediately by its geometry built for that exact mount:',
@@ -85,6 +91,32 @@ function isFallbackError(error) {
 function wordCount(text) {
   const trimmed = typeof text === 'string' ? text.trim() : ''
   return trimmed ? trimmed.split(/\s+/u).length : 0
+}
+
+const CREATION_INTENT_RE = /\b(?:add|put|attach|mount|build|create|design|give\s+it|replace\b.{1,40}\bwith|switch\s+to|make\s+(?:a|an|some|two|four|three|new)|want\s+(?:a|an|to\s+(?:add|put|make|build|create)))\b/iu
+const EXPLANATORY_QUESTION_RE = /^(?:(?:so|and|but|wait|hey|ok(?:ay)?|um|uh)[,\s]+)*(?:why|how\s+come|wouldn'?t|doesn'?t|didn'?t|isn'?t|aren'?t|won'?t|wasn'?t|weren'?t|did\s+you|do\s+you|does\s+(?:it|that|this)|are\s+(?:the|they|those)|is\s+(?:it|that|this)|what\s+(?:is|are|was|were|did|happened|does))\b/iu
+const NON_SHAPE_COMMAND_RE = /^(?:(?:ok(?:ay)?|alright|please|just|now|hey|so)[,\s]+)*(?:keep\s+going|go\s+ahead|continue|try\s+again|undo|redo|revert|remove|delete|hide|cancel|stop|never\s*mind|looks\s+good|sounds\s+good|thanks?|thank\s+you|paint|color|recolor|print|slice|export|check|test)\b/iu
+const PICK_EXISTING_OPTION_RE = /\b(?:go\s+with|use|pick|choose|keep)\s+(?:option\s+|card\s+|#)\s*[1-6]\b/iu
+const MECHANICAL_REPAIR_ONLY_RE = /\b(?:flex(?:es|ing|ible)?|clearance|tolerance|snag(?:s|ging)?|rub(?:s|bing)?|stuck|binding|tight(?:er)?|loos(?:e|er)|wobbl(?:y|e)|printed\s+it|won'?t\s+(?:fit|snap|turn|move|flex|spin)|doesn'?t\s+(?:fit|snap|turn|move|flex|spin)|wouldn'?t\s+(?:fit|snap|turn|move|flex|spin)|so\s+(?:the|it)\s+\w+\s+works?)\b/iu
+const VISUAL_REFINEMENT_RE = /\b(?:like\s*#?\s*[1-6]|option\s*[1-6]|wider|thicker|taller|shorter|rounder|blockier|chamfered|hollow|solid|curved|flatter|bigger|smaller)\b/iu
+
+/**
+ * Fast deterministic filter that suppresses obvious non-shape drafts (questions, mechanical/print
+ * repairs, removals, recolors, option picks) before spending an LLM call or flashing the ribbon.
+ * @param {string} trimmed Normalized non-empty draft or transcript text.
+ * @param {boolean} hasOpenCards Whether ribbon cards are already visible for live refinement.
+ * @returns {boolean} True when the text should definitely NOT trigger the shape ribbon.
+ */
+export function shouldSuppressRibbonDraft(trimmed, hasOpenCards = false) {
+  if (!trimmed) return true
+  if (EXPLANATORY_QUESTION_RE.test(trimmed)) return true
+  if (trimmed.endsWith('?') && !CREATION_INTENT_RE.test(trimmed)) return true
+  if (PICK_EXISTING_OPTION_RE.test(trimmed) && !/\blike\b/iu.test(trimmed)) return true
+  if (NON_SHAPE_COMMAND_RE.test(trimmed) && !CREATION_INTENT_RE.test(trimmed)) return true
+  if (MECHANICAL_REPAIR_ONLY_RE.test(trimmed) && !CREATION_INTENT_RE.test(trimmed)) return true
+  // When cards are already open, allow short visual refinement cues ("like #2, wider").
+  if (hasOpenCards && VISUAL_REFINEMENT_RE.test(trimmed)) return false
+  return false
 }
 
 function tryParseJsonLine(line) {
@@ -396,31 +428,23 @@ export function createShapeRibbon({
               firstLineMs = Math.round(performance.now() - startedAt)
               shouldShow = forceShow || parsed.show === true
               if (!shouldShow) {
+                if (entry.open && entry.selectedId === null) {
+                  entry.open = false
+                  entry.streaming = false
+                  entry.cards = []
+                  entry.mounts = []
+                  entry.selectedMountId = null
+                  entry.customMount = null
+                  onChange(sessionId)
+                }
                 controller.abort(new Error('ribbon_not_shown'))
                 return
               }
               pendingTopic = typeof parsed.topic === 'string' && parsed.topic.trim()
                 ? parsed.topic.trim().slice(0, 60)
                 : (payload.topicHint || 'Shape options')
-              // Only open skeleton placeholders immediately when no cards are currently on screen;
-              // keep existing cards visible until at least one valid replacement card arrives.
-              if (!previousSnapshot) {
-                generation = ++entry.generation
-                committed = true
-                entry.open = true
-                entry.streaming = true
-                entry.topic = pendingTopic
-                entry.cards = []
-                entry.selectedId = null
-                if (!preserveMounts) {
-                  entry.mounts = []
-                  entry.selectedMountId = null
-                  entry.customMount = null
-                }
-                entry.model = route.model
-                entry.latencyMs = firstLineMs
-                onChange(sessionId)
-              }
+              // Wait until at least one valid 3D card arrives before opening the ribbon so empty
+              // skeleton placeholders never flash while typing non-shape or hedged drafts.
               return
             }
             if (parsed.mount === true || ((typeof parsed.surfaceId === 'string' || typeof parsed.regionId === 'string') && typeof parsed.relation === 'string' && !parsed.preset && !parsed.op)) {
@@ -561,6 +585,21 @@ export function createShapeRibbon({
     if (words < 3 || trimmed === entry.lastText) return
     // Lock live auto-regeneration while a card is explicitly selected.
     if (entry.open && entry.selectedId !== null) return
+    if (shouldSuppressRibbonDraft(trimmed, entry.open && entry.cards.length > 0)) {
+      cancelWork(entry)
+      entry.lastText = trimmed
+      entry.lastWordCount = words
+      if (entry.open && entry.selectedId === null) {
+        entry.open = false
+        entry.streaming = false
+        entry.cards = []
+        entry.mounts = []
+        entry.selectedMountId = null
+        entry.customMount = null
+        onChange(sessionId)
+      }
+      return
+    }
 
     const compactSpatial = compactRegionsForPrompt(context.regionSummaries ?? null)
     const buildPayload = () => ({

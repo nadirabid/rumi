@@ -474,3 +474,58 @@ it('keeps reopened state separate from an evicted restore and drains route relea
     expect(f.routes.size).toBe(0)
   } finally { finish.resolve(); await releasing }
 })
+
+it('flags repeated validation_mechanics retention/interference ping-pong loops and resets on pass', async () => {
+  const f = await fixture()
+  const conns = [{ id: 'FrontClipSnap', parent: 'Frame', child: 'FrontSnapClip', kind: 'fixed', probes: [] }]
+  const failUnretained = () => ({
+    ...structuredClone(mechanics),
+    status: 'needs_repair',
+    assemblyVerified: false,
+    connections: conns,
+    checks: [{ code: 'unretained_part', connection: 'FrontClipSnap', count: 1, severity: 'error', details: {} }],
+  })
+  const failPenetration = () => ({
+    ...structuredClone(mechanics),
+    status: 'needs_repair',
+    assemblyVerified: false,
+    connections: conns,
+    checks: [{
+      code: 'excessive_penetration', connection: '', count: 1, severity: 'error',
+      details: { kind: 'rest', collision: { parts: ['Frame', 'FrontSnapClip'] } },
+    }],
+  })
+
+  f.bullet
+    .mockImplementationOnce(async () => failUnretained())
+    .mockImplementationOnce(async () => failPenetration())
+    .mockImplementationOnce(async () => failUnretained())
+    .mockImplementationOnce(async () => structuredClone(mechanics))
+    .mockImplementationOnce(async () => failUnretained())
+
+  await writeFile(join(f.root, path), '#usda 1.0\n# attempt 1\n')
+  const r1 = await f.call('mechanics')
+  expect(r1.loopDetected).toBeUndefined()
+
+  await writeFile(join(f.root, path), '#usda 1.0\n# attempt 2\n')
+  const r2 = await f.call('mechanics')
+  expect(r2.loopDetected).toBeUndefined()
+
+  await writeFile(join(f.root, path), '#usda 1.0\n# attempt 3\n')
+  const r3 = await f.call('mechanics')
+  expect(r3.loopDetected).toMatchObject({
+    target: 'Frame <-> FrontSnapClip',
+    consecutiveFailures: 3,
+    pingPong: true,
+  })
+  expect(r3.loopDetected.guidance).toContain('Stop micro-tuning')
+
+  await writeFile(join(f.root, path), '#usda 1.0\n# attempt 4 pass\n')
+  const r4 = await f.call('mechanics')
+  expect(r4.status).toBe('passed')
+  expect(r4.loopDetected).toBeUndefined()
+
+  await writeFile(join(f.root, path), '#usda 1.0\n# attempt 5 fresh failure\n')
+  const r5 = await f.call('mechanics')
+  expect(r5.loopDetected).toBeUndefined()
+})

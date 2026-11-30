@@ -22,12 +22,15 @@ sys.dont_write_bytecode = True
 _HERE = Path(__file__).resolve().parent
 _robot_usd = runpy.run_path(str(_HERE / 'robot_usd.py'))
 _control_geom = runpy.run_path(str(_HERE / 'control_geometry.py'))
+_print_profile = runpy.run_path(str(_HERE / 'print_profile.py'))
 
 read_robot = _robot_usd['read_robot']
 require_separate_moving_parts = _robot_usd['require_separate_moving_parts']
 make_valid_identifier = _robot_usd['make_valid_identifier']
 MAX_COLORS_PER_PART = _robot_usd['MAX_COLORS_PER_PART']
 triangle_intersections = _control_geom['intersections']
+resolve_profile = _print_profile['resolve_profile']
+evaluate_snap_flexure = _print_profile['evaluate_snap_flexure']
 
 MAX_BODIES = 128
 MAX_TRIANGLES = 200000
@@ -880,8 +883,14 @@ def analyze_part_print_orientation(
     overhang_degrees: float = 45.0,
     brep_shape: Any = None,
     include_layer_checks: bool = False,
+    flexure_axes: list[list[float]] | None = None,
 ) -> dict[str, Any]:
-    """Find the optimal flat print orientation for one part and report overhangs/bed contact."""
+    """Find the optimal flat print orientation for one part and report overhangs/bed contact.
+
+    When `flexure_axes` are supplied (cantilever/bending tension directions on snap prongs),
+    orientations that stand flexures vertically across Z layer lines are penalized so snap
+    arms lay flat in XY whenever a stable flat face exists.
+    """
     candidates: list[np.ndarray] = [
         np.array([0.0, 0.0, -1.0]),
         np.array([0.0, 0.0, 1.0]),
@@ -894,6 +903,14 @@ def analyze_part_print_orientation(
         for normal in _brep_planar_normals(brep_shape):
             if all(float(np.dot(normal, prev)) < 0.999 for prev in candidates):
                 candidates.append(normal)
+
+    unit_flex_axes: list[np.ndarray] = []
+    if flexure_axes:
+        for raw_ax in flexure_axes:
+            arr = np.asarray(raw_ax, dtype=np.float64)
+            nrm = float(np.linalg.norm(arr))
+            if arr.shape == (3,) and nrm > 1e-6:
+                unit_flex_axes.append(arr / nrm)
 
     best: dict[str, Any] | None = None
     best_score = math.inf
@@ -911,7 +928,11 @@ def analyze_part_print_orientation(
         # Strongly penalize orientations that tip over on the build plate or balance on a narrow sliver.
         stability_penalty = 2500.0 if stab['tipOverRisk'] else 0.0
         sliver_penalty = 600.0 if (bed_area < 200.0 and bed_area < 0.08 * stab['xyBboxAreaMm2']) else 0.0
-        score = overhang_area * 4.0 - bed_area + height * 0.25 + contact_penalty + stability_penalty + sliver_penalty
+        flex_penalty = 0.0
+        for f_ax in unit_flex_axes:
+            if abs(float((rot @ f_ax)[2])) > 0.72:
+                flex_penalty += 1200.0
+        score = overhang_area * 4.0 - bed_area + height * 0.25 + contact_penalty + stability_penalty + sliver_penalty + flex_penalty
         if score < best_score - 1e-6:
             best_score = score
             best = {
@@ -1455,6 +1476,8 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
             clearance = (threshold, measure_clearances(bodies, request['assembly'], threshold, companion_breps))
 
         assembly_out = json.loads(json.dumps(request['assembly']))
+        # Bullet protocol 2 does not consume snap flexure metadata; strip it from mechanicsOutput.
+        assembly_out.get('manufacturing', {}).pop('snapFlexures', None)
         for connection in assembly_out['connections']:
             if connection['kind'] == 'fixed':
                 if 'axis' in connection:
@@ -1670,7 +1693,17 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
         intersecting_faces = len(intersecting_face_keys)
 
         # Overhangs & per-part print orientation + generic 2D-layer printability analysis
-        mfg_mode = (request.get('assembly') or {}).get('manufacturing', {}).get('mode')
+        asm_doc = request.get('assembly') or {}
+        mfg_doc = asm_doc.get('manufacturing') or {}
+        mfg_mode = mfg_doc.get('mode')
+        raw_flexures = list(mfg_doc.get('snapFlexures') or ())
+        flexure_axes_by_part: dict[str, list[list[float]]] = {}
+        for flex in raw_flexures:
+            pid = flex.get('part')
+            c_ax = flex.get('cantileverAxis')
+            if isinstance(pid, str) and isinstance(c_ax, (list, tuple)) and len(c_ax) == 3:
+                flexure_axes_by_part.setdefault(pid, []).append(rotate_vec(c_ax))
+
         use_per_part_orient = (mfg_mode == 'separate') or (companion_breps is not None)
         overhang_count = 0
         overhang_details: dict[str, Any] | None = None
@@ -1689,6 +1722,7 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
                 orient = analyze_part_print_orientation(
                     body['points'], body['triangles'], overhang_deg,
                     brep_shape=brep_shape, include_layer_checks=True,
+                    flexure_axes=flexure_axes_by_part.get(pid),
                 )
                 layer = orient.pop('layerChecks', {})
                 print_orientations[pid] = orient
@@ -1820,6 +1854,122 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
                 },
             })
 
+    # Snap-fit mechanics & rescaling checks (evaluated at final baked scale and chosen print orientation).
+    snap_summary: list[dict[str, Any]] = []
+    if stage in ('all', 'fit'):
+        asm_fit = request.get('assembly') or {}
+        mfg_fit = asm_fit.get('manufacturing') or {}
+        conns_fit = asm_fit.get('connections') or ()
+        flexures_fit = list(mfg_fit.get('snapFlexures') or ())
+        if abs(scale - 1.0) > 1e-4 and (len(conns_fit) > 0 or (len(bodies) > 1 and mfg_fit.get('mode') == 'separate')):
+            has_snap_or_moving = (
+                bool(flexures_fit)
+                or any(c.get('kind') != 'fixed' or c.get('retainer') == 'snap' for c in conns_fit)
+                or any(
+                    act.get('kind') == 'snap'
+                    for step in (mfg_fit.get('steps') or ())
+                    for act in (step.get('actions') or ())
+                )
+            )
+            scale_severity = 'error' if (has_snap_or_moving or scale < 1.0) else 'warning'
+            checks.append({
+                'code': 'scaled_jointed_assembly',
+                'count': 1,
+                'severity': scale_severity,
+                'details': {
+                    'scale': round(scale, 4),
+                    'message': 'Uniformly scaling a jointed assembly breaks clearances and snap-fit stiffness. Regenerate the CAD script at the target dimensions instead.',
+                },
+            })
+
+        active_profile = resolve_profile(request.get('profile'))
+        covered_snap_pairs: set[frozenset[str]] = set()
+        snap_findings: dict[str, dict[str, Any]] = {}
+
+        def _record_snap_issue(code: str, severity: str, entry: dict[str, Any]) -> None:
+            bucket = snap_findings.setdefault(code, {'severity': severity, 'items': []})
+            if severity == 'error':
+                bucket['severity'] = 'error'
+            bucket['items'].append(entry)
+
+        for flex in flexures_fit:
+            pid = flex.get('part')
+            mate_id = flex.get('mate')
+            if isinstance(pid, str) and isinstance(mate_id, str):
+                covered_snap_pairs.add(frozenset((pid, mate_id)))
+            rotated_flex = dict(flex)
+            if isinstance(flex.get('cantileverAxis'), (list, tuple)) and len(flex['cantileverAxis']) == 3:
+                rotated_flex['cantileverAxis'] = rotate_vec(flex['cantileverAxis'])
+            part_rot = None
+            if print_orientations is not None and isinstance(pid, str) and pid in print_orientations:
+                euler = print_orientations[pid].get('rotationEulerDeg')
+                if isinstance(euler, list) and len(euler) == 3:
+                    part_rot = _euler_xyz_mat3({'x': euler[0], 'y': euler[1], 'z': euler[2]})
+            elif isinstance(pid, str):
+                match_body = next((b for b in bodies if b['id'] == pid), None)
+                if match_body is not None:
+                    f_axes = [rotated_flex['cantileverAxis']] if 'cantileverAxis' in rotated_flex else None
+                    orient_fit = analyze_part_print_orientation(
+                        match_body['points'], match_body['triangles'],
+                        float(settings.get('overhangDegrees', 45.0)),
+                        brep_shape=companion_breps.get(pid) if companion_breps else None,
+                        flexure_axes=f_axes,
+                    )
+                    euler = orient_fit['rotationEulerDeg']
+                    part_rot = _euler_xyz_mat3({'x': euler[0], 'y': euler[1], 'z': euler[2]})
+            flex_profile = (
+                resolve_profile(active_profile, material=flex['material'])
+                if isinstance(flex.get('material'), str)
+                else active_profile
+            )
+            evaluated = evaluate_snap_flexure(rotated_flex, profile=flex_profile, scale=scale, part_rotation_mat=part_rot)
+            summary_entry = {
+                'part': evaluated['part'],
+                'mate': evaluated['mate'],
+                'recipe': evaluated['recipe'],
+                'material': evaluated['material'],
+                'thicknessMm': evaluated['thicknessMm'],
+                'deflectionMm': evaluated['deflectionMm'],
+                'strainPct': round(evaluated['metrics']['strain'] * 100.0, 2),
+                'maxStrainPct': round(evaluated['metrics']['maxStrain'] * 100.0, 2),
+                'insertForceN': evaluated['metrics']['insertForceN'],
+                'maxSnapForceN': evaluated['metrics']['maxSnapForceN'],
+                'ok': len(evaluated['issues']) == 0,
+            }
+            snap_summary.append(summary_entry)
+            for issue in evaluated['issues']:
+                _record_snap_issue(issue['code'], issue['severity'], summary_entry)
+
+        # Flag custom hand-modeled snap disassembly steps that declare no flexure metadata.
+        unverified_snaps: list[dict[str, Any]] = []
+        for step in mfg_fit.get('steps') or ():
+            part_id = step.get('part')
+            for act in step.get('actions') or ():
+                if act.get('kind') == 'snap':
+                    mate_id = act.get('mate')
+                    pair = frozenset((part_id, mate_id)) if isinstance(part_id, str) and isinstance(mate_id, str) else None
+                    if pair is None or pair not in covered_snap_pairs:
+                        unverified_snaps.append({'part': part_id, 'mate': mate_id, 'maxInterferenceMm': act.get('maxInterferenceMm')})
+        if unverified_snaps:
+            checks.append({
+                'code': 'snap_flexure_unverified',
+                'count': len(unverified_snaps),
+                'severity': 'warning',
+                'details': {'snaps': unverified_snaps[:8]},
+            })
+
+        for code, bucket in snap_findings.items():
+            checks.append({
+                'code': code,
+                'count': len(bucket['items']),
+                'severity': bucket['severity'],
+                'details': {
+                    'printer': active_profile['printer']['id'],
+                    'material': active_profile['material']['id'],
+                    'snaps': bucket['items'][:8],
+                },
+            })
+
     checks.extend(policy_checks)
 
     if clearance is not None:
@@ -1862,6 +2012,8 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
     }
     if print_orientations is not None:
         report['printOrientations'] = print_orientations
+    if snap_summary:
+        report['snapSummary'] = snap_summary
     return report
 
 

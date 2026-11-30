@@ -27,3 +27,89 @@ export function usdRequiresSeparatePrint(bytes) {
   const moving = Object.values(specs).some(spec => ['PhysicsRevoluteJoint', 'PhysicsPrismaticJoint'].includes(spec.fields.typeName))
   return moving && specs[`${root}.rumi:manufacturingMode`]?.fields.default !== 'separate'
 }
+
+function parseUsdJsonAttr(text, attrName) {
+  const re = new RegExp(`string\\s+${attrName}\\s*=\\s*"((?:[^"\\\\]|\\\\.)*)"`)
+  const match = re.exec(text)
+  if (!match) return null
+  try {
+    return JSON.parse(JSON.parse(`"${match[1]}"`))
+  } catch {
+    return null
+  }
+}
+
+function pairKey(a, b) {
+  return a && b ? (a < b ? `${a}\0${b}` : `${b}\0${a}`) : ''
+}
+
+/**
+ * Extract a compact read-only summary of existing joints and snap flexures from a validated USDA layer.
+ * Runs without allocating render geometry so `meshState` always exposes existing joints on open.
+ * @param {string} text Validated ASCII USD text.
+ * @returns {Array<object> | null} Compact joint list, or null when the model declares no joints.
+ */
+export function summarizeUsdJoints(text) {
+  const flexures = parseUsdJsonAttr(text, 'rumi:snapFlexures')
+  const disassembly = parseUsdJsonAttr(text, 'rumi:disassembly')
+  const flexByPair = new Map()
+  if (Array.isArray(flexures)) {
+    for (const f of flexures) {
+      const key = pairKey(f?.part, f?.mate)
+      if (!key) continue
+      const list = flexByPair.get(key) ?? []
+      list.push(f)
+      flexByPair.set(key, list)
+    }
+  }
+  const snapStepPairs = new Set()
+  if (Array.isArray(disassembly)) {
+    for (const step of disassembly) {
+      for (const act of step?.actions ?? []) {
+        if (act?.kind === 'snap') {
+          const key = pairKey(step.part, act.mate)
+          if (key) snapStepPairs.add(key)
+        }
+      }
+    }
+  }
+
+  const joints = []
+  const jointRe = /def\s+Physics(Fixed|Revolute|Prismatic|Spherical)Joint\s+"([^"]+)"[^{]*\{([^}]*)\}/g
+  for (let m; (m = jointRe.exec(text));) {
+    const kind = m[1].toLowerCase()
+    const id = m[2]
+    const body = m[3]
+    const parent = /rel\s+physics:body0\s*=\s*<[^>]*\/([^/>]+)>/.exec(body)?.[1] ?? null
+    const child = /rel\s+physics:body1\s*=\s*<[^>]*\/([^/>]+)>/.exec(body)?.[1] ?? null
+    const retainer = /token\s+rumi:retainer\s*=\s*"([^"]+)"/.exec(body)?.[1] ?? null
+    const control = /string\s+rumi:control\s*=\s*"([^"]+)"/.exec(body)?.[1] ?? null
+    const key = pairKey(parent, child)
+    const matchedFlex = key ? flexByPair.get(key) : null
+    let snap = null
+    if (matchedFlex?.length) {
+      const f = matchedFlex[0]
+      snap = {
+        verified: true,
+        ...(f.recipe ? { recipe: f.recipe } : {}),
+        ...(f.material ? { material: f.material } : {}),
+        ...(typeof f.thicknessMm === 'number' ? { thicknessMm: f.thicknessMm } : {}),
+        ...(typeof f.lengthMm === 'number' ? { lengthMm: f.lengthMm } : {}),
+        ...(typeof f.deflectionMm === 'number' ? { deflectionMm: f.deflectionMm } : {}),
+        ...(matchedFlex.length > 1 ? { count: matchedFlex.length } : {}),
+      }
+    } else if (retainer === 'snap' || (key && snapStepPairs.has(key))) {
+      snap = { verified: false }
+    }
+    joints.push({
+      id,
+      kind,
+      ...(parent ? { parent } : {}),
+      ...(child ? { child } : {}),
+      ...(retainer ? { retainer } : {}),
+      ...(control ? { control } : {}),
+      ...(snap ? { snap } : {}),
+    })
+  }
+  return joints.length ? joints : null
+}

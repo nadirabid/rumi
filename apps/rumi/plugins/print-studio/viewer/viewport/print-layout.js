@@ -19,10 +19,27 @@ export function printParts(design) {
   const assembly = design.robot?.assembly
   if (assembly && manufacturingChecks(assembly).length) throw new Error('layoutSeparateRequired')
   if (!assembly && meshes.length > 1) throw new Error('Declare how the parts are manufactured before arranging them')
+  const flexuresByPart = new Map()
+  const rawFlexures = design.snapFlexures ?? assembly?.manufacturing?.snapFlexures ?? []
+  for (const item of rawFlexures) {
+    if (!item || typeof item.part !== 'string' || !Array.isArray(item.cantileverAxis) || item.cantileverAxis.length !== 3) continue
+    if (!item.cantileverAxis.every(Number.isFinite)) continue
+    const list = flexuresByPart.get(item.part) ?? []
+    list.push(item.cantileverAxis)
+    flexuresByPart.set(item.part, list)
+  }
   const groups = new Map()
   for (const node of meshes) {
     const id = assembly?.manufacturing.mode === 'print-in-place' ? 'assembly' : node.name
-    if (!groups.has(id)) groups.set(id, { id, name: id === 'assembly' ? null : node.name, meshes: [], bounds: new THREE.Box3() })
+    if (!groups.has(id)) {
+      groups.set(id, {
+        id,
+        name: id === 'assembly' ? null : node.name,
+        meshes: [],
+        bounds: new THREE.Box3(),
+        flexureAxes: flexuresByPart.get(id) ?? [],
+      })
+    }
     const group = groups.get(id), matrix = node.matrixWorld.clone()
     group.meshes.push({ node, matrix })
     const position = node.geometry.getAttribute('position'), point = new THREE.Vector3()
@@ -92,8 +109,18 @@ export function evaluatePartOrientation(part, rotation) {
   const overhangRatio = totalArea > 0 ? overhangArea / totalArea : 0
   const bedRatio = totalArea > 0 ? bedContactArea / totalArea : 0
   const heightRatio = measured.size.z / maxDim
-  const score = 4 * overhangRatio - 2 * bedRatio + 0.5 * heightRatio
-  return { ...measured, bedContactArea, overhangArea, totalArea, score }
+  let flexurePenalty = 0
+  if (Array.isArray(part.flexureAxes) && part.flexureAxes.length) {
+    const axisVec = new THREE.Vector3()
+    for (const rawAxis of part.flexureAxes) {
+      axisVec.set(rawAxis[0], rawAxis[1], rawAxis[2])
+      if (axisVec.lengthSq() <= 1e-12) continue
+      axisVec.normalize().applyMatrix4(rot)
+      if (Math.abs(axisVec.z) > 0.72) flexurePenalty += 2.5
+    }
+  }
+  const score = 4 * overhangRatio - 2 * bedRatio + 0.5 * heightRatio + flexurePenalty
+  return { ...measured, bedContactArea, overhangArea, totalArea, flexurePenalty, score }
 }
 
 /** Pack bounding rectangles onto additional plates, preserving scale and part grouping.

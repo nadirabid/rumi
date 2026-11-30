@@ -507,6 +507,18 @@ def write_robot_usd(
 
     lines.append(f'    token rumi:manufacturingMode = "{mode}"')
 
+    if manufacturing.get('snapFlexures'):
+        normalized_flexures = []
+        for flex in manufacturing['snapFlexures']:
+            entry = dict(flex)
+            if isinstance(entry.get('part'), str):
+                entry['part'] = make_valid_identifier(entry['part'])
+            if isinstance(entry.get('mate'), str):
+                entry['mate'] = make_valid_identifier(entry['mate'])
+            normalized_flexures.append(entry)
+        flex_json = json.dumps(normalized_flexures, allow_nan=False, separators=(',', ':'))
+        lines.append(f'    string rumi:snapFlexures = {_quote_usd_string(flex_json)}')
+
     if controls is not None:
         controls_json = json.dumps(controls, allow_nan=False, separators=(',', ':'))
         lines.append(f'    string rumi:motionControls = {_quote_usd_string(controls_json)}')
@@ -1411,6 +1423,9 @@ def read_robot(source: str | Path | dict[str, Any]) -> dict[str, Any]:
     steps_raw = attr_value(root, 'rumi:disassembly')
     if steps_raw is not None:
         manufacturing['steps'] = json.loads(steps_raw)
+    flexures_raw = attr_value(root, 'rumi:snapFlexures')
+    if flexures_raw is not None:
+        manufacturing['snapFlexures'] = json.loads(flexures_raw)
 
     sequences_raw = attr_value(root, 'rumi:sequences', '[]')
     sequences = json.loads(sequences_raw) if isinstance(sequences_raw, str) else sequences_raw

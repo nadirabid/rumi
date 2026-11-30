@@ -4,6 +4,7 @@ import { constants } from 'node:fs'
 import { dirname, join, resolve, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+import { resolvePrintProfile } from '../printer/profile.js'
 
 /**
  * Resolve an explicit override, the packaged CAD runtime, or a development installation.
@@ -52,10 +53,10 @@ export async function cadStatus(configured, home) {
  * @param {object} settings - Resolved Print Studio validation policy.
  * @returns {Promise<string>} Absolute path of the settings file.
  */
-async function writeCheckSettings(project, settings) {
+async function writeCheckSettings(project, settings, profile) {
   const file = join(project, '.rumi', 'print-checks.json'), temporary = `${file}.${randomUUID()}.tmp`
   await mkdir(dirname(file), { recursive: true })
-  await writeFile(temporary, JSON.stringify({ version: 1, settings }) + '\n', { mode: 0o600 })
+  await writeFile(temporary, JSON.stringify({ version: 1, settings, profile }) + '\n', { mode: 0o600 })
   await rename(temporary, file)
   return file
 }
@@ -79,7 +80,8 @@ export function applyCad(ctx, defineTool, config) {
       const status = await cadStatus(config.cadExecutable, config.cadHome)
       if (status.status !== 'ready') return JSON.stringify(status)
       const project = await ctx.workingDirectory.ensure(exec.agent, exec.signal)
-      return JSON.stringify({ ...status, checks: await writeCheckSettings(project, config.validation) })
+      const profile = resolvePrintProfile(config.printProfile)
+      return JSON.stringify({ ...status, profile, checks: await writeCheckSettings(project, config.validation, profile) })
     },
   })), 'print-studio: CAD discovery')
 }

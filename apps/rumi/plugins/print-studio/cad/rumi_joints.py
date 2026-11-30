@@ -21,7 +21,16 @@ _HERE = Path(__file__).resolve().parent
 _AXES = {'X': (1.0, 0.0, 0.0), 'Y': (0.0, 1.0, 0.0), 'Z': (0.0, 0.0, 1.0)}
 _RETAINER_MODES = ('rigid', 'bayonet', 'threaded', 'snap', 'friction')
 
+_PRINT_PROFILE_MOD = runpy.run_path(str(_HERE / 'print_profile.py'))
+resolve_profile = _PRINT_PROFILE_MOD['resolve_profile']
+load_project_profile = _PRINT_PROFILE_MOD['load_project_profile']
+min_snap_wall_mm = _PRINT_PROFILE_MOD['min_snap_wall_mm']
+cantilever_metrics = _PRINT_PROFILE_MOD['cantilever_metrics']
+curved_clip_metrics = _PRINT_PROFILE_MOD['curved_clip_metrics']
+solve_cantilever_snap = _PRINT_PROFILE_MOD['solve_cantilever_snap']
+
 _SCENE: dict[str, 'CadPart'] = {}
+_ACTIVE_PROFILE: dict = resolve_profile()
 
 
 # ---------------------------------------------------------------- vectors & frames
@@ -326,9 +335,35 @@ def register(name: str, shape: b3d.Shape, color=None) -> CadPart:
     return _register(name, shape, color=rgba)
 
 
-def start():
-    """Reset the active CAD scene. Call once at the top of a build script."""
+def set_profile(profile=None, *, printer=None, material=None, nozzle_mm=None, target_snap_force_n=None, max_snap_force_n=None) -> dict:
+    """Set the active printer/material profile used to dynamically size snap joints."""
+    global _ACTIVE_PROFILE
+    _ACTIVE_PROFILE = resolve_profile(
+        profile,
+        printer=printer,
+        material=material,
+        nozzle_mm=nozzle_mm,
+        target_snap_force_n=target_snap_force_n,
+        max_snap_force_n=max_snap_force_n,
+    )
+    return _ACTIVE_PROFILE
+
+
+def get_profile(override=None) -> dict:
+    """Return the active print profile, optionally applying a per-recipe override."""
+    if override is None:
+        return _ACTIVE_PROFILE
+    return resolve_profile(override)
+
+
+def start(profile=None, *, material=None):
+    """Reset the active CAD scene and load the project's print profile (default Bambu H2D + PLA)."""
+    global _ACTIVE_PROFILE
     _SCENE.clear()
+    if profile is not None or material is not None:
+        _ACTIVE_PROFILE = resolve_profile(profile, material=material)
+    else:
+        _ACTIVE_PROFILE = load_project_profile()
 
 
 def part(name: str) -> CadPart:
@@ -826,6 +861,37 @@ def _build_bayonet_tip_and_cap(
     return cutters, cap, z_tip, z_outer
 
 
+def _snap_flexure(
+    part_ref,
+    mate_ref,
+    recipe: str,
+    *,
+    kind: str = 'cantilever',
+    cantilever_axis,
+    deflection_axis=None,
+    material: str | None = None,
+    **fields,
+) -> dict:
+    """Build a normalized snap flexure metadata record for USD persistence and validation."""
+    c_ax = direction(cantilever_axis)
+    rec: dict = {
+        'part': _part_name(part_ref),
+        'mate': _part_name(mate_ref),
+        'recipe': str(recipe),
+        'kind': str(kind),
+        'cantileverAxis': [round(c_ax.x, 5), round(c_ax.y, 5), round(c_ax.z, 5)],
+    }
+    if deflection_axis is not None:
+        d_ax = direction(deflection_axis)
+        rec['deflectionAxis'] = [round(d_ax.x, 5), round(d_ax.y, 5), round(d_ax.z, 5)]
+    if material is not None:
+        rec['material'] = str(material).upper()
+    for key, val in fields.items():
+        if val is not None:
+            rec[key] = round(float(val), 4) if isinstance(val, float) else val
+    return rec
+
+
 def _build_keyed_snap_tip_and_cap(
     shaft_radius: float,
     z_cap: float,
@@ -833,55 +899,127 @@ def _build_keyed_snap_tip_and_cap(
     cap_radius: float,
     cap_thick: float = 3.6,
     clearance: float = 0.35,
-    barb: float = 0.85,
-    head_height: float = 2.2,
-) -> tuple[CadPart, CadPart, CadPart, float, float]:
-    """Build local-frame keyed split-barbed snap tip, compliance slot cutter, and keyed retainer cap.
+    barb: float | None = None,
+    head_height: float | None = None,
+    available_slot_depth: float | None = None,
+    outer_shaft_radius: float | None = None,
+    profile=None,
+) -> tuple[CadPart, CadPart, CadPart, float, float, dict]:
+    """Build local-frame keyed split-barbed snap tip, compliance slot cutter, keyed retainer cap, and flexure metadata.
 
-    The cap has a deep double-D bore (flats at y = +/- flat_half) that locks rotationally onto the shaft
-    tip and snaps behind bevelled +/-X barbs (`retainer='snap'`, full 6-DOF retention, never unscrews on
-    rotating or sliding shafts). The barb head is clipped to the double-D flat width so mating wheels or
-    guide bores slide cleanly over the tip during disassembly.
+    Dynamically sizes prong wall thickness, compliance slot depth/width, barb overhang, and lead-in ramp
+    for the active printer/material profile (default Bambu H2D + PLA) so hand insertion stays comfortable
+    without cracking or bottoming out.
 
-    Returns `(tip_solid, slot_cutter, cap_part, z_tip, snap_dist)` in local frame (unplaced).
+    Returns `(tip_solid, slot_cutter, cap_part, z_tip, snap_dist, flexure_local)` in local frame (unplaced).
     """
+    prof = get_profile(profile)
     r = float(shaft_radius)
     c = float(clearance)
-    b = float(barb)
-    if r < 2.1:
-        raise ValueError(f'keyed snap tip: shaft radius {r:.2f} mm is too small (need >= 2.1 mm)')
-    if not (0.65 <= b <= 1.5):
-        raise ValueError(f'keyed snap tip: barb {b:.2f} mm must be in 0.65..1.5 mm')
+    min_wall = min_snap_wall_mm(prof)
+    if r < 2.0:
+        raise ValueError(f'keyed snap tip: shaft radius {r:.2f} mm is too small (need >= 2.0 mm)')
 
     flat_half = max(1.25, r * 0.58)
+    prong_width = 2.0 * flat_half
+    lead_angle = 26.0
+    tan_lead = math.tan(math.radians(lead_angle))
+
+    # Reserve at least 1.0 mm below the cap seat for shaft root when caller does not specify deeper shaft room.
+    default_extra = max(4.5, cap_thick * 1.4)
+    avail_total = float(available_slot_depth) if available_slot_depth is not None else (float(cap_thick) + c + default_extra)
+    # Effective beam length from slot root to barb crest (~0.45 mm above z_barb_bot).
+    max_beam_len = max(3.0, avail_total)
+
+    # Solve prong thickness, cantilever length, barb, and center slot width from beam mechanics.
+    if barb is not None and not (0.45 <= float(barb) <= 1.5):
+        raise ValueError(f'keyed snap tip: barb {float(barb):.2f} mm must be in 0.45..1.5 mm')
+
+    # When the slot extends into a wider parent shaft (`outer_shaft_radius > r`), we trim outer flats at
+    # `|x| >= r` so the prongs stay straight and continuous (constant thickness `h`, no stepped shear neck).
+    # The lower span inside the wider shaft is wider in Y along the circular chord; use Castigliano's
+    # equivalent width so force sizing stays accurate for the real stepped-width beam.
+    eff_width = prong_width
+    if outer_shaft_radius is not None and float(outer_shaft_radius) > r + 0.25 and max_beam_len > float(cap_thick) + c + 1.0:
+        outer_r = float(outer_shaft_radius)
+        h_est = min(1.8, max(min_wall, r * 0.30))
+        b_lo = math.sqrt(max(0.0, outer_r ** 2 - max(0.0, r - h_est) ** 2)) + math.sqrt(max(0.0, outer_r ** 2 - r ** 2))
+        b_lo = max(prong_width, b_lo)
+        f_up = min(1.0, (float(cap_thick) + c + 0.6) / max_beam_len) ** 3
+        eff_width = 1.0 / ((1.0 - f_up) / b_lo + f_up / prong_width)
+
+    solved = solve_cantilever_snap(
+        width_mm=eff_width,
+        max_length_mm=max_beam_len,
+        min_length_mm=max(4.5, float(cap_thick) + c + 0.5),
+        max_thickness_mm=min(2.0, max(min_wall, r - 0.85)),
+        barb_mm=float(barb) if barb is not None else None,
+        min_barb_mm=0.50,
+        max_barb_mm=0.95,
+        prongs=2,
+        lead_angle_deg=lead_angle,
+        slot_outer_span_mm=2.0 * r,
+        profile=prof,
+    )
+    if not solved['feasible']:
+        raise ValueError(f'keyed snap tip: {solved["reason"]}')
+
+    b = float(solved['barbMm'])
+    h_prong = float(solved['thicknessMm'])
+    beam_len = float(solved['lengthMm'])
+    slot_w = float(solved['slotWidthMm'])
+
     bore_r = r + c
     head_r = bore_r + b
     r_outer = max(float(cap_radius), head_r + 1.4)
 
+    # Size lead-in ramp height to achieve the gentle ~26-deg insertion ramp without making the head stubby.
+    ramp_rise = max(0.4, head_r - (r - 0.15))
+    natural_lead_z = max(0.85, ramp_rise / tan_lead)
+    catch_bev = min(0.15, b * 0.22)
+    flat_land = 0.45
+    h_head = float(head_height) if head_height is not None else round(catch_bev + flat_land + natural_lead_z, 3)
+    lead_z = max(0.75, h_head - (catch_bev + flat_land))
+    actual_lead_deg = math.degrees(math.atan2(ramp_rise, lead_z))
+
     z_cap_bot = float(z_cap)
     z_cap_top = z_cap_bot + float(cap_thick)
     z_barb_bot = z_cap_top + c
-    z_tip = z_barb_bot + float(head_height)
+    z_crest = z_barb_bot + catch_bev + flat_land
+    z_tip = z_barb_bot + h_head
 
     # Keyed deep double-D shaft stem extending from z_cap_bot - 1.5 to z_barb_bot + 0.5.
     tip_solid = _double_d_prism('_snap_stub', r, flat_half, (z_barb_bot + 0.5) - (z_cap_bot - 1.5), (z_cap_bot - 1.5 + z_barb_bot + 0.5) / 2.0)
-    lead_z = max(0.7, head_height - 0.9)
     # Bevelled catch shoulder at z_barb_bot clipped to |y| <= flat_half so barbs protrude along +/-X only.
     barb_head = lathe('_snap_head', [
         (0.0, z_barb_bot),
-        (head_r - 0.25, z_barb_bot),
-        (head_r, z_barb_bot + 0.25),
-        (head_r, z_barb_bot + head_height - lead_z),
+        (head_r - catch_bev, z_barb_bot),
+        (head_r, z_barb_bot + catch_bev),
+        (head_r, z_crest),
         (r - 0.15, z_tip),
         (0.0, z_tip),
     ])
-    common(barb_head, box('_bh_clip', (head_r * 2.4, flat_half * 2.0, head_height + 2.0), (0, 0, (z_barb_bot + z_tip) / 2.0)))
+    common(barb_head, box('_bh_clip', (head_r * 2.4, flat_half * 2.0, h_head + 2.0), (0, 0, (z_barb_bot + z_tip) / 2.0)))
     join(tip_solid, barb_head)
 
-    # Compliance slot along Y (|x| <= slot_w/2) so the +/-X barbed prongs flex inward during snap engagement.
-    slot_w = max(1.2, r * 0.36)
-    slot_len = head_height + cap_thick * 0.65
-    slot_cutter = box('_snap_slot', (slot_w, head_r * 2.0 + 3.0, slot_len + 1.0), (0, 0, z_tip - (slot_len - 1.0) / 2.0))
+    # Compliance slot along Y (|x| <= slot_w/2) from z_tip down to z_root so prongs flex over full `beam_len`.
+    z_root = z_crest - beam_len
+    slot_cutter = box('_snap_slot', (slot_w, max(head_r, float(outer_shaft_radius or r)) * 2.0 + 3.0, (z_tip + 1.0) - z_root), (0, 0, (z_root + z_tip + 1.0) / 2.0))
+    # When the slot extends into a wider parent shaft (`outer_shaft_radius > r`), trim outer flats at `|x| >= r`
+    # down to `z_root` instead of widening the inner slot, keeping both prongs straight and continuous at uniform
+    # thickness `h_prong` with zero stepped shear neck while preserving `±Y` cylindrical bearing arcs.
+    if outer_shaft_radius is not None and float(outer_shaft_radius) > r + 0.25 and z_root < z_cap_bot - 0.3:
+        outer_r = float(outer_shaft_radius)
+        trim_w = (outer_r - r) + 1.5
+        trim_h = z_cap_bot - z_root
+        trim_z = (z_root + z_cap_bot) / 2.0
+        for sign in (-1.0, 1.0):
+            outer_trim = box(
+                f'_snap_outer_trim_{"p" if sign > 0 else "n"}',
+                (trim_w, outer_r * 2.0 + 3.0, trim_h),
+                (sign * (r + trim_w / 2.0), 0.0, trim_z),
+            )
+            join(slot_cutter, outer_trim)
 
     # Flat-printable keyed retainer cap with chamfered outer and inner edges.
     cap = cylinder(cap_name, r_outer, cap_thick, (0, 0, (z_cap_bot + z_cap_top) / 2.0))
@@ -895,7 +1033,18 @@ def _build_keyed_snap_tip_and_cap(
         chamfer(cap, min(0.35, cap_thick * 0.12), edges=rim_edges)
 
     snap_dist = (z_tip - z_cap_bot) + 1.0
-    return tip_solid, slot_cutter, cap, z_tip, snap_dist
+    flexure_local = {
+        'kind': 'cantilever',
+        'prongs': 2,
+        'lengthMm': round(beam_len, 3),
+        'thicknessMm': round(h_prong, 3),
+        'widthMm': round(eff_width, 3),
+        'deflectionMm': round(b, 3),
+        'slotWidthMm': round(slot_w, 3),
+        'leadAngleDeg': round(actual_lead_deg, 2),
+        'barbMm': round(b, 3),
+    }
+    return tip_solid, slot_cutter, cap, z_tip, snap_dist, flexure_local
 
 
 # ---------------------------------------------------------------- assembly & disassembly helpers
@@ -1026,19 +1175,20 @@ def step_snap(part_ref, snap_delta, max_interference_mm: float = 1.4, pull=None,
 
 
 class RecipeResult(list):
-    """Joint list returned by a separate-print recipe, carrying created parts, disassembly steps, and badge features.
+    """Joint list returned by a separate-print recipe, carrying created parts, disassembly steps, snap flexures, and badge features.
 
     Acts as a plain list of joint dicts (so `joints=[res1, res2]` flattens naturally) while exposing
-    `.parts`, `.joints`, `.steps`, `.features`, and named part shortcuts (e.g. `.cap`, `.pin`, `.stop`).
+    `.parts`, `.joints`, `.steps`, `.snap_flexures`, `.features`, and named part shortcuts (e.g. `.cap`, `.pin`, `.stop`).
     """
 
-    def __init__(self, joints=(), parts=(), steps=(), features=(), **named_parts):
+    def __init__(self, joints=(), parts=(), steps=(), features=(), snap_flexures=(), **named_parts):
         flat_joints = list(joints)
         super().__init__(flat_joints)
         self.joints: list[dict] = flat_joints
         self.parts: list[CadPart] = list(parts)
         self.steps: list[dict] = list(steps)
         self.features: list[dict] = list(features)
+        self.snap_flexures: list[dict] = list(snap_flexures)
         self._named = dict(named_parts)
         for key, val in named_parts.items():
             setattr(self, key, val)
@@ -1068,11 +1218,12 @@ def _record_badge_feature(kind: str, part_objs: Iterable[CadPart], joint_records
 
 
 def _flatten_inputs(joints_input):
-    """Collect joint dicts, recipe-created parts, recipe disassembly steps, and badge features."""
+    """Collect joint dicts, recipe-created parts, recipe disassembly steps, snap flexures, and badge features."""
     flat_joints: list[dict] = []
     extra_parts: list[CadPart] = []
     collected_steps: list[dict] = []
     collected_features: list[dict] = []
+    collected_flexures: list[dict] = []
 
     def walk(item):
         if item is None:
@@ -1082,6 +1233,7 @@ def _flatten_inputs(joints_input):
             extra_parts.extend(item.parts)
             collected_steps.extend(item.steps)
             collected_features.extend(item.features)
+            collected_flexures.extend(item.snap_flexures)
         elif isinstance(item, dict):
             flat_joints.append(item)
         elif isinstance(item, (list, tuple)):
@@ -1091,7 +1243,7 @@ def _flatten_inputs(joints_input):
             raise TypeError(f'Unsupported joint entry type: {type(item).__name__}')
 
     walk(joints_input)
-    return flat_joints, extra_parts, collected_steps, collected_features
+    return flat_joints, extra_parts, collected_steps, collected_features, collected_flexures
 
 
 def _order_disassembly_steps(steps: list[dict], root_name: str, connections: list[dict]) -> list[dict]:
@@ -1135,7 +1287,7 @@ def assembly(
     controls=None,
 ) -> tuple[list[CadPart], dict, list[dict]]:
     """Build the normalized `(parts, assembly_dict, badge_features)` bundle from kit parts and recipe returns."""
-    flat_joints, extra_parts, recipe_steps, recipe_features = _flatten_inputs(joints)
+    flat_joints, extra_parts, recipe_steps, recipe_features, recipe_flexures = _flatten_inputs(joints)
 
     resolved_parts: list[CadPart] = []
     seen_names: set[str] = set()
@@ -1216,6 +1368,8 @@ def assembly(
     if final_steps is not None:
         ordered_steps = _order_disassembly_steps([dict(s) for s in final_steps], root_name, flat_joints)
         asm['manufacturing']['steps'] = ordered_steps
+    if recipe_flexures:
+        asm['manufacturing']['snapFlexures'] = [dict(f) for f in recipe_flexures]
 
     if controls is not None:
         asm['controls'] = controls

@@ -46,17 +46,19 @@ def dovetail_slide(
     clearance=0.35,
     neck_clearance=0.8,
     stop_length=8.0,
-    barb=0.9,
+    barb=None,
     limits=None,
     control=None,
     name=None,
     stop_name=None,
+    profile=None,
 ):
     """3-part separate-print dovetail slide: open-ended dovetail rail on `parent` + carriage `child` + snap-in end-stop plug.
 
     The groove is closed at `-axis` and open at `+axis` so the carriage slides in cleanly after separate printing.
-    The separate end-stop plug snaps into the open `+axis` end and locks with a floor barb.
+    The separate end-stop plug snaps into the open `+axis` end and locks with a dynamically sized floor barb.
     """
+    prof = get_profile(profile)
     if clearance < 0.3:
         raise ValueError('dovetail_slide: clearance must be at least 0.3 mm')
     world = _slider_frame('dovetail_slide', pivot, axis, up)
@@ -69,7 +71,32 @@ def dovetail_slide(
     _check_surface('dovetail_slide', parent, world)
     (x_lo, x_hi), (y_lo, y_hi), (z_lo, _) = _local_extents(parent, world)
 
-    need_z = neck_depth + chamber + barb + 2.2
+    barb_w = max(3.6, head_width * 0.55)
+    plug_x0 = slot_half + 0.4
+    plug_x1 = x_hi - 0.8
+    plug_len = plug_x1 - plug_x0
+    avail_beam_len = max(4.0, plug_len - 1.5)
+    min_wall = min_snap_wall_mm(prof)
+    solved = solve_cantilever_snap(
+        width_mm=barb_w,
+        max_length_mm=avail_beam_len,
+        min_length_mm=min(avail_beam_len, 6.5),
+        max_thickness_mm=min(1.6, max(min_wall, head_height * 0.32)),
+        barb_mm=float(barb) if barb is not None else None,
+        min_barb_mm=0.45,
+        max_barb_mm=0.95,
+        prongs=1,
+        lead_angle_deg=26.0,
+        profile=prof,
+    )
+    if not solved['feasible']:
+        raise ValueError(f'dovetail_slide: end-stop snap infeasible ({solved["reason"]})')
+    b_val = float(solved['barbMm'])
+    h_beam = float(solved['thicknessMm'])
+    beam_len = float(solved['lengthMm'])
+    flex_gap = max(1.1, b_val + float(prof['material']['slotMarginMm']))
+
+    need_z = neck_depth + chamber + b_val + 2.2
     need_y = bottom + 1.8
     need_x_lo = slot_half + 2.0
     need_x_hi = slot_half + stop_length
@@ -96,8 +123,7 @@ def dovetail_slide(
     floor_z = -neck_depth - chamber
     pocket_x1 = x_hi - 1.6
     pocket_x0 = pocket_x1 - 2.2
-    barb_w = max(3.6, head_width * 0.55)
-    cut(parent, place(box2('_catch', (pocket_x0, -barb_w / 2.0 - clearance - 0.3, floor_z - barb - 0.7),
+    cut(parent, place(box2('_catch', (pocket_x0, -barb_w / 2.0 - clearance - 0.3, floor_z - b_val - 0.7),
                            (pocket_x1, barb_w / 2.0 + clearance + 0.3, floor_z + 0.5)), world))
     require_one_solid(parent, 'dovetail_slide', 'The groove split the parent; make it thicker or wider.')
 
@@ -116,13 +142,7 @@ def dovetail_slide(
     require_one_solid(child, 'dovetail_slide', 'Make the child cover the groove at the pivot.')
 
     # Separate snap-in end-stop plug closing the +axis mouth.
-    # The plug body terminates 0.8 mm inside x_hi so its side walls never cross Rail's +axis mouth corner;
-    # the floor barb inside [pocket_x0, pocket_x1] arrests BOTH +axis and -axis motion, and a narrow centered
-    # pull tab extends past x_hi well clear of the groove walls.
     s_label = stop_name or (child.name + 'Stop')
-    plug_x0 = slot_half + 0.4
-    plug_x1 = x_hi - 0.8
-    plug_len = plug_x1 - plug_x0
     plug_cx = (plug_x0 + plug_x1) / 2.0
     stop_local = prism(s_label, [(-half_top, key_top), (half_top, key_top), (half_bot, key_bot), (-half_bot, key_bot)],
                        plug_len, (plug_cx, 0, 0), 'X', 'Y')
@@ -131,21 +151,26 @@ def dovetail_slide(
     tab = box2('_pull_tab', (plug_x1 - 1.5, -tab_half_y, key_bot + 1.0), (x_hi + 2.6, tab_half_y, key_top - 0.2))
     chamfer(tab, 0.3)
     join(stop_local, tab)
-    # Relieve the entire plug underside from pocket_x0 - 0.6 onward.
-    cut(stop_local, box2('_under_rel', (pocket_x0 - 0.6, -(bottom + 2.0), key_bot - 0.5), (x_hi + 1.0, bottom + 2.0, key_bot + 0.8)))
-    # Cantilevered downward snap barb catching BOTH pocket_x0 and pocket_x1 walls cleanly.
+    # Relieve the plug underside under the barb head, leaving a cantilever beam of thickness `h_beam` along `-X`.
     barb_x0 = pocket_x0 + clearance
     barb_x1 = pocket_x1 - clearance
-    barb_pts = [(barb_x0, key_bot + 1.4), (barb_x1, key_bot + 1.4), (barb_x1, floor_z - barb), (barb_x0, floor_z - barb)]
+    under_top = key_bot + 0.55
+    flex_z0 = under_top + h_beam
+    flex_z1 = min(key_top - 0.9, flex_z0 + flex_gap)
+    cut(stop_local, box2('_under_rel', (pocket_x0 - 0.6, -(bottom + 2.0), key_bot - 0.5), (x_hi + 1.0, bottom + 2.0, under_top)))
+    barb_pts = [(barb_x0, under_top + 0.4), (barb_x1, under_top + 0.4), (barb_x1, floor_z - b_val), (barb_x0, floor_z - b_val)]
     barb_part = prism('_barb', barb_pts, barb_w, (0, 0, 0), '-Y', 'X')
-    chamfer(barb_part, 0.25)
+    chamfer(barb_part, min(0.2, b_val * 0.3))
     join(stop_local, barb_part)
-    # Flex slot inside plug body above barb.
-    cut(stop_local, box2('_flex', (plug_x0 - 0.5, -barb_w / 2.0 - 0.5, key_bot + 1.8), (barb_x1 + 1.0, barb_w / 2.0 + 0.5, key_bot + 2.9)))
+    # Flex slot opens cleanly through the -X nose of the plug so no sealed cavity forms inside the body.
+    flex_x0 = plug_x0 - 0.5
+    actual_beam_len = max(beam_len, barb_x1 - plug_x0)
+    cut(stop_local, box2('_flex', (flex_x0, -barb_w / 2.0 - 0.5, flex_z0), (barb_x1 + 0.8, barb_w / 2.0 + 0.5, flex_z1)))
     stop = place(stop_local, world)
     require_one_solid(stop, 'dovetail_slide', 'Check stop_length and head_height.')
 
     ax = direction(axis)
+    up_dir = direction(up)
     lim = limits if limits is not None else (-travel / 2.0, travel / 2.0)
     stop_piv = tuple(world.to_world((plug_cx, 0, (key_top + key_bot) / 2.0)))
     j_slide = joint(name or (child.name + 'Slide'), 'prismatic', parent, child, ax, pivot, lim, control)
@@ -155,12 +180,29 @@ def dovetail_slide(
     stop_clear = _clear_distance(stop, [parent, child], ax)
     stop_pull = max(0.0, stop_clear - snap_dist)
     steps = [
-        step_snap(stop, ax * snap_dist, max_interference_mm=min(2.4, barb + 0.85), pull=(ax * stop_pull) if stop_pull > 0.5 else None, mate=parent),
+        step_snap(stop, ax * snap_dist, max_interference_mm=min(2.4, b_val + 0.85), pull=(ax * stop_pull) if stop_pull > 0.5 else None, mate=parent),
         step_translate(child, ax * _clear_distance(child, [parent], ax)),
+    ]
+    flexures = [
+        _snap_flexure(
+            stop,
+            parent,
+            'dovetail_slide',
+            kind='cantilever',
+            cantilever_axis=ax,
+            deflection_axis=up_dir,
+            prongs=1,
+            lengthMm=beam_len,
+            thicknessMm=h_beam,
+            widthMm=barb_w,
+            deflectionMm=b_val,
+            slotWidthMm=max(0.5, flex_z1 - flex_z0),
+            leadAngleDeg=26.0,
+        )
     ]
     all_joints = [j_slide, j_stop]
     features = [_record_badge_feature('dovetail-slide', [parent, child, stop], all_joints)]
-    return RecipeResult(all_joints, parts=[stop], steps=steps, features=features, stop=stop)
+    return RecipeResult(all_joints, parts=[stop], steps=steps, features=features, snap_flexures=flexures, stop=stop)
 
 
 def tslot_rail(
@@ -178,13 +220,15 @@ def tslot_rail(
     clearance=0.35,
     neck_clearance=0.8,
     stop_length=8.0,
-    barb=0.9,
+    barb=None,
     limits=None,
     control=None,
     name=None,
     stop_name=None,
+    profile=None,
 ):
     """3-part separate-print T-slot rail: open-ended T-slot on `parent` + T-slider `child` + snap-in end-stop plug."""
+    prof = get_profile(profile)
     if clearance < 0.3:
         raise ValueError('tslot_rail: clearance must be at least 0.3 mm')
     world = _slider_frame('tslot_rail', pivot, axis, up)
@@ -195,7 +239,32 @@ def tslot_rail(
     _check_surface('tslot_rail', parent, world)
     (x_lo, x_hi), (y_lo, y_hi), (z_lo, _) = _local_extents(parent, world)
 
-    need_z = neck_depth + chamber + barb + 2.2
+    barb_w = max(3.6, head_width * 0.5)
+    plug_x0 = slot_half + 0.4
+    plug_x1 = x_hi - 0.8
+    plug_len = plug_x1 - plug_x0
+    avail_beam_len = max(4.0, plug_len - 1.5)
+    min_wall = min_snap_wall_mm(prof)
+    solved = solve_cantilever_snap(
+        width_mm=barb_w,
+        max_length_mm=avail_beam_len,
+        min_length_mm=min(avail_beam_len, 6.5),
+        max_thickness_mm=min(1.5, max(min_wall, head_height * 0.32)),
+        barb_mm=float(barb) if barb is not None else None,
+        min_barb_mm=0.45,
+        max_barb_mm=0.95,
+        prongs=1,
+        lead_angle_deg=26.0,
+        profile=prof,
+    )
+    if not solved['feasible']:
+        raise ValueError(f'tslot_rail: end-stop snap infeasible ({solved["reason"]})')
+    b_val = float(solved['barbMm'])
+    h_beam = float(solved['thicknessMm'])
+    beam_len = float(solved['lengthMm'])
+    flex_gap = max(1.05, b_val + float(prof['material']['slotMarginMm']))
+
+    need_z = neck_depth + chamber + b_val + 2.2
     need_y = wide + 1.8
     need_x_lo = slot_half + 2.0
     need_x_hi = slot_half + stop_length
@@ -220,8 +289,7 @@ def tslot_rail(
     floor_z = -neck_depth - chamber
     pocket_x1 = x_hi - 1.6
     pocket_x0 = pocket_x1 - 2.2
-    barb_w = max(3.6, head_width * 0.5)
-    cut(parent, place(box2('_catch', (pocket_x0, -barb_w / 2.0 - clearance - 0.3, floor_z - barb - 0.7),
+    cut(parent, place(box2('_catch', (pocket_x0, -barb_w / 2.0 - clearance - 0.3, floor_z - b_val - 0.7),
                            (pocket_x1, barb_w / 2.0 + clearance + 0.3, floor_z + 0.5)), world))
     require_one_solid(parent, 'tslot_rail', 'The T-slot split the parent; make it thicker or wider.')
 
@@ -238,13 +306,7 @@ def tslot_rail(
     require_one_solid(child, 'tslot_rail', 'Make the child cover the T-slot at the pivot.')
 
     # Separate snap-in T-shaped end-stop plug.
-    # The plug body terminates 0.8 mm inside x_hi so its side walls never cross Rail's +axis mouth corner;
-    # the floor barb inside [pocket_x0, pocket_x1] arrests BOTH +axis and -axis motion, and a narrow centered
-    # pull tab extends past x_hi well clear of the T-slot walls.
     s_label = stop_name or (child.name + 'Stop')
-    plug_x0 = slot_half + 0.4
-    plug_x1 = x_hi - 0.8
-    plug_len = plug_x1 - plug_x0
     plug_cx = (plug_x0 + plug_x1) / 2.0
     stop_local = prism(s_label, [(-head, bot_of_head), (head, bot_of_head), (head, top_of_head), (-head, top_of_head)],
                        plug_len, (plug_cx, 0, 0), 'X', 'Y')
@@ -253,18 +315,24 @@ def tslot_rail(
     tab = box2('_pull_tab', (plug_x1 - 1.5, -tab_half_y, bot_of_head + 1.0), (x_hi + 2.6, tab_half_y, top_of_head - 0.2))
     chamfer(tab, 0.3)
     join(stop_local, tab)
-    cut(stop_local, box2('_under_rel', (pocket_x0 - 0.6, -(wide + 2.0), bot_of_head - 0.5), (x_hi + 1.0, wide + 2.0, bot_of_head + 0.8)))
     barb_x0 = pocket_x0 + clearance
     barb_x1 = pocket_x1 - clearance
-    barb_pts = [(barb_x0, bot_of_head + 1.4), (barb_x1, bot_of_head + 1.4), (barb_x1, floor_z - barb), (barb_x0, floor_z - barb)]
+    under_top = bot_of_head + 0.55
+    flex_z0 = under_top + h_beam
+    flex_z1 = min(top_of_head - 0.8, flex_z0 + flex_gap)
+    cut(stop_local, box2('_under_rel', (pocket_x0 - 0.6, -(wide + 2.0), bot_of_head - 0.5), (x_hi + 1.0, wide + 2.0, under_top)))
+    barb_pts = [(barb_x0, under_top + 0.4), (barb_x1, under_top + 0.4), (barb_x1, floor_z - b_val), (barb_x0, floor_z - b_val)]
     barb_part = prism('_barb', barb_pts, barb_w, (0, 0, 0), '-Y', 'X')
-    chamfer(barb_part, 0.25)
+    chamfer(barb_part, min(0.2, b_val * 0.3))
     join(stop_local, barb_part)
-    cut(stop_local, box2('_flex', (plug_x0 - 0.5, -barb_w / 2.0 - 0.5, bot_of_head + 1.8), (barb_x1 + 1.0, barb_w / 2.0 + 0.5, bot_of_head + 2.8)))
+    flex_x0 = plug_x0 - 0.5
+    actual_beam_len = max(beam_len, barb_x1 - plug_x0)
+    cut(stop_local, box2('_flex', (flex_x0, -barb_w / 2.0 - 0.5, flex_z0), (barb_x1 + 0.8, barb_w / 2.0 + 0.5, flex_z1)))
     stop = place(stop_local, world)
     require_one_solid(stop, 'tslot_rail', 'Check stop_length and head_height.')
 
     ax = direction(axis)
+    up_dir = direction(up)
     lim = limits if limits is not None else (-travel / 2.0, travel / 2.0)
     stop_piv = tuple(world.to_world((plug_cx, 0, (top_of_head + bot_of_head) / 2.0)))
     j_slide = joint(name or (child.name + 'Slide'), 'prismatic', parent, child, ax, pivot, lim, control)
@@ -274,10 +342,27 @@ def tslot_rail(
     stop_clear = _clear_distance(stop, [parent, child], ax)
     stop_pull = max(0.0, stop_clear - snap_dist)
     steps = [
-        step_snap(stop, ax * snap_dist, max_interference_mm=min(2.4, barb + 0.85), pull=(ax * stop_pull) if stop_pull > 0.5 else None, mate=parent),
+        step_snap(stop, ax * snap_dist, max_interference_mm=min(2.4, b_val + 0.85), pull=(ax * stop_pull) if stop_pull > 0.5 else None, mate=parent),
         step_translate(child, ax * _clear_distance(child, [parent], ax)),
     ]
-    return RecipeResult([j_slide, j_stop], parts=[stop], steps=steps, stop=stop)
+    flexures = [
+        _snap_flexure(
+            stop,
+            parent,
+            'tslot_rail',
+            kind='cantilever',
+            cantilever_axis=ax,
+            deflection_axis=up_dir,
+            prongs=1,
+            lengthMm=beam_len,
+            thicknessMm=h_beam,
+            widthMm=barb_w,
+            deflectionMm=b_val,
+            slotWidthMm=max(0.5, flex_z1 - flex_z0),
+            leadAngleDeg=26.0,
+        )
+    ]
+    return RecipeResult([j_slide, j_stop], parts=[stop], steps=steps, snap_flexures=flexures, stop=stop)
 
 
 def telescoping_tube(
@@ -498,12 +583,16 @@ def pin_slot(
 
     p_label = pin_name or (child.name + 'Pin')
     c_label = cap_name or (child.name + 'PinCap')
-    snap_barb = 0.80
+    prof = get_profile(None)
+    snap_barb_est = 0.60 if prof['material']['id'] == 'PLA' else 0.75
     # Keep barb head_r = stub_r + clearance + snap_barb < bore_r so the pin slides straight down through Block and Plate.
-    stub_r = max(2.15, bore_r - clearance - snap_barb - 0.15)
-    tip_solid, slot_cutter, cap_local, _, snap_dist = _build_keyed_snap_tip_and_cap(
-        stub_r, z_cap, c_label, cap_r, cap_thick=3.4, clearance=clearance, barb=snap_barb, head_height=2.0
+    stub_r = max(2.15, bore_r - clearance - snap_barb_est - 0.15)
+    avail_slot = 3.4 + clearance + max(4.0, (child_top - z_lo) * 0.65)
+    tip_solid, slot_cutter, cap_local, _, snap_dist, flex_local = _build_keyed_snap_tip_and_cap(
+        stub_r, z_cap, c_label, cap_r, cap_thick=3.4, clearance=clearance,
+        available_slot_depth=avail_slot, outer_shaft_radius=pin_r, profile=prof,
     )
+    snap_barb = float(flex_local['barbMm'])
     pin_local = _stadium_prism(p_label, pin_r, pin_half, z_head_bot, child_top)
     join(
         pin_local,
@@ -533,4 +622,21 @@ def pin_slot(
         step_translate(pin, (-up_dir) * _clear_distance(pin, [parent, child], -up_dir)),
         step_translate(child, up_dir * _clear_distance(child, [parent], up_dir)),
     ]
-    return RecipeResult([j_slide, j_pin, j_cap], parts=[pin, cap], steps=steps, pin=pin, cap=cap)
+    flexures = [
+        _snap_flexure(
+            pin,
+            cap,
+            'pin_slot',
+            kind='cantilever',
+            cantilever_axis=up_dir,
+            deflection_axis=ax,
+            prongs=flex_local['prongs'],
+            lengthMm=flex_local['lengthMm'],
+            thicknessMm=flex_local['thicknessMm'],
+            widthMm=flex_local['widthMm'],
+            deflectionMm=flex_local['deflectionMm'],
+            slotWidthMm=flex_local['slotWidthMm'],
+            leadAngleDeg=flex_local['leadAngleDeg'],
+        )
+    ]
+    return RecipeResult([j_slide, j_pin, j_cap], parts=[pin, cap], steps=steps, snap_flexures=flexures, pin=pin, cap=cap)

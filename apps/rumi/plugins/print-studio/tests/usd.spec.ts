@@ -2,7 +2,7 @@
 import { expect, it } from 'vitest'
 import * as THREE from 'three'
 import { robotUsd } from './fixtures/robot-usd.js'
-import { validateUsd, usdRequiresSeparatePrint } from '../viewer/usd.js'
+import { validateUsd, usdRequiresSeparatePrint, summarizeUsdJoints } from '../viewer/usd.js'
 import { parseUsdModel } from '../viewer/viewport/usd.js'
 import { disposeModel } from '../viewer/viewport/model.js'
 import { analyzeMesh } from '../viewer/checks.js'
@@ -322,4 +322,37 @@ def Xform "Model" (
       expect([...faceHexes].sort((a, b) => a - b)).toEqual([0x1a59bf, 0xd72430, 0xffffff])
     } finally { preview.dispose() }
   } finally { disposeModel(model.root) }
+})
+
+it('summarizes existing USD joints and verified/unverified snap flexures without allocating render geometry', () => {
+  const unverified = validateUsd(robotUsd())
+    .replace('PhysicsRevoluteJoint "DoorHinge"', 'PhysicsFixedJoint "SteeringWheelLock"')
+    .replace('string rumi:control = "Door"', 'token rumi:retainer = "snap"')
+  expect(summarizeUsdJoints(unverified)).toEqual([{
+    id: 'SteeringWheelLock',
+    kind: 'fixed',
+    parent: 'Body',
+    child: 'Door',
+    retainer: 'snap',
+    snap: { verified: false },
+  }])
+
+  const flexJson = JSON.stringify([{
+    part: 'Body', mate: 'Door', recipe: 'bearing', kind: 'cantilever',
+    thicknessMm: 1.7, lengthMm: 11.628, deflectionMm: 0.665,
+  }])
+  const verified = unverified.replace(
+    'token rumi:manufacturingMode = "separate"',
+    `token rumi:manufacturingMode = "separate"\n    string rumi:snapFlexures = ${JSON.stringify(flexJson)}`,
+  )
+  expect(summarizeUsdJoints(verified)).toEqual([{
+    id: 'SteeringWheelLock',
+    kind: 'fixed',
+    parent: 'Body',
+    child: 'Door',
+    retainer: 'snap',
+    snap: { verified: true, recipe: 'bearing', thicknessMm: 1.7, lengthMm: 11.628, deflectionMm: 0.665 },
+  }])
+
+  expect(summarizeUsdJoints('#usda 1.0\ndef Xform "Model" {}\n')).toBeNull()
 })

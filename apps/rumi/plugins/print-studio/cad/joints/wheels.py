@@ -169,33 +169,85 @@ def snap_axle(
     axle_diameter=8,
     clearance=0.35,
     end_play=0.35,
-    barb=1.0,
-    head_height=2.6,
+    barb=None,
+    head_height=None,
     standoff=1.0,
     recess=True,
     limits=(-180, 180),
     control=None,
     name=None,
+    profile=None,
 ):
     """2-part separate-print snap axle: split barbed cantilevered stub axle on `parent` + counterbored `child` wheel.
 
-    The split prongs flex inward as the wheel snaps past the barb (`barb` <= 1.8 mm) and lock behind the bore face.
-    Returns a `RecipeResult` with declared snap disassembly and badge evidence.
+    Dynamically sizes prong wall thickness, compliance slot depth/width, barb overhang, and lead-in ramp
+    for the active printer/material profile (default Bambu H2D + PLA) so the wheel clicks on by hand
+    without cracking or bottoming out.
+    Returns a `RecipeResult` with declared snap disassembly, snap flexure metadata, and badge evidence.
     """
+    prof = get_profile(profile)
     if clearance < 0.3 or end_play < 0.3:
         raise ValueError('snap_axle: clearance and end_play must be at least 0.3 mm')
-    if not (0.7 <= barb <= 1.8):
-        raise ValueError('snap_axle: barb must be between 0.7 and 1.8 mm')
+    if barb is not None and not (0.45 <= float(barb) <= 1.8):
+        raise ValueError('snap_axle: barb must be between 0.45 and 1.8 mm')
     radius = axle_diameter / 2.0
+    min_wall = min_snap_wall_mm(prof)
+    if radius < min_wall + 0.9:
+        raise ValueError(f'snap_axle: axle_diameter {axle_diameter:.1f} mm is too small for compliant prongs (need >= {2.0 * (min_wall + 0.9):.1f} mm)')
     bore = radius + clearance
-    head_r = bore + barb
     base = standoff + end_play
     seat = base + width
-    pocket = (head_height + end_play + 0.3) if recess else 0.0
-    if recess and width - pocket < 3.0:
-        raise ValueError(f'snap_axle: width {width:.1f} is too thin for a recessed head; use recess=False or width >= {pocket + 3.0:.1f}')
+
+    # Estimate effective flat-chord prong width for a circular segment of thickness ~min_wall + 0.25.
+    h_est = min(2.0, max(min_wall, min_wall + 0.25))
+    prong_width_est = max(2.2, 2.0 * math.sqrt(max(0.5, radius * radius - (radius - h_est) ** 2)) * 0.85)
+    lead_angle = 26.0
+    tan_lead = math.tan(math.radians(lead_angle))
+    # Estimate available beam length from slot root (down to parent face z=0.0) to barb crest.
+    est_barb = float(barb) if barb is not None else (0.60 if prof['material']['id'] == 'PLA' else 0.75)
+    est_head = float(head_height) if head_height is not None else round(0.65 + max(0.85, (clearance + est_barb + 0.15) / tan_lead), 3)
+    est_pocket = (est_head + end_play + 0.3) if recess else 0.0
+    if recess and width - est_pocket < 2.8:
+        raise ValueError(f'snap_axle: width {width:.1f} is too thin for a recessed head; use recess=False or width >= {est_pocket + 2.8:.1f}')
+    est_top = (seat - est_pocket) + end_play
+    max_beam_len = max(3.5, est_top + 0.55)
+
+    solved = solve_cantilever_snap(
+        width_mm=prong_width_est,
+        max_length_mm=max_beam_len,
+        min_length_mm=max(4.5, width * 0.45),
+        max_thickness_mm=min(2.0, max(min_wall, radius - 0.9)),
+        barb_mm=float(barb) if barb is not None else None,
+        min_barb_mm=0.50,
+        max_barb_mm=1.0,
+        prongs=2,
+        lead_angle_deg=lead_angle,
+        slot_outer_span_mm=2.0 * radius,
+        profile=prof,
+    )
+    if not solved['feasible']:
+        raise ValueError(f'snap_axle: {solved["reason"]}')
+
+    b_val = float(solved['barbMm'])
+    h_prong = float(solved['thicknessMm'])
+    beam_len = float(solved['lengthMm'])
+    slot_w = float(solved['slotWidthMm'])
+    head_r = bore + b_val
+
+    catch_bev = min(0.15, b_val * 0.22)
+    flat_land = 0.45
+    ramp_rise = max(0.4, head_r - (radius - 0.15))
+    h_head = float(head_height) if head_height is not None else round(catch_bev + flat_land + max(0.85, ramp_rise / tan_lead), 3)
+    lead_z = max(0.75, h_head - (catch_bev + flat_land))
+    actual_lead_deg = math.degrees(math.atan2(ramp_rise, lead_z))
+
+    pocket = (h_head + end_play + 0.3) if recess else 0.0
+    if recess and width - pocket < 2.8:
+        raise ValueError(f'snap_axle: width {width:.1f} is too thin for a recessed head; use recess=False or width >= {pocket + 2.8:.1f}')
     stop = seat - pocket
     top = stop + end_play
+    z_crest = top + catch_bev + flat_land
+    z_tip = top + h_head
     is_wheel = bool(child.get('rumi_wheel_blank'))
     world = frame(pivot, axis)
 
@@ -207,38 +259,56 @@ def snap_axle(
     axle = cylinder('_axle', radius, top + 2.5, (0, 0, (top - 2.0) / 2.0))
     if standoff > 0:
         join(axle, cylinder('_shoulder', head_r + 2.0, standoff + 2.0, (0, 0, (standoff - 2.0) / 2.0)))
-    lead_z = max(0.7, head_height - 1.1)
     head = lathe('_head', [
         (0.0, top),
-        (head_r, top),
-        (head_r, top + head_height - lead_z),
-        (radius - 0.15, top + head_height),
-        (0.0, top + head_height),
+        (head_r - catch_bev, top),
+        (head_r, top + catch_bev),
+        (head_r, z_crest),
+        (radius - 0.15, z_tip),
+        (0.0, z_tip),
     ])
     join(axle, head)
-    slot_w = max(1.6, radius * 0.45)
-    slot_d = head_height + max(3.5, width * 0.55)
-    slot = box('_slot', (head_r * 2.0 + 3.0, slot_w, slot_d + 1.0), (0, 0, top + head_height - (slot_d - 1.0) / 2.0))
+    z_root = max(0.0, z_crest - beam_len)
+    actual_beam_len = max(2.0, z_crest - z_root)
+    slot = box('_slot', (head_r * 2.0 + 3.0, slot_w, (z_tip + 1.0) - z_root), (0, 0, (z_root + z_tip + 1.0) / 2.0))
     cut(axle, slot)
     join(parent, place(axle, world))
     require_one_solid(parent, 'snap_axle', 'Put the pivot on the parent surface so the axle root embeds into it.')
 
     ax = direction(axis)
     rev = joint(name or (child.name + 'Axle'), 'revolute', parent, child, ax, pivot, limits, control)
-    snap_dist = (top + head_height) - base + 0.8
+    snap_dist = z_tip - base + 0.8
     total_clear = _clear_distance(child, [parent], ax)
     pull_dist = max(0.0, total_clear - snap_dist)
     steps = [
         step_snap(
             child,
             ax * snap_dist,
-            max_interference_mm=min(2.4, barb + 0.5),
+            max_interference_mm=min(2.4, b_val + 0.5),
             pull=(ax * pull_dist) if pull_dist > 0.5 else None,
             mate=parent,
         )
     ]
+    prong_width_actual = max(2.0, 2.0 * math.sqrt(max(0.5, radius * radius - (radius - h_prong) ** 2)) * 0.85)
+    flexures = [
+        _snap_flexure(
+            parent,
+            child,
+            'snap_axle',
+            kind='cantilever',
+            cantilever_axis=ax,
+            deflection_axis=world.y_dir,
+            prongs=2,
+            lengthMm=actual_beam_len,
+            thicknessMm=h_prong,
+            widthMm=prong_width_actual,
+            deflectionMm=b_val,
+            slotWidthMm=slot_w,
+            leadAngleDeg=actual_lead_deg,
+        )
+    ]
     features = [_record_badge_feature('wheel-and-axle', [parent, child], [rev])] if is_wheel else []
-    return RecipeResult([rev], parts=[], steps=steps, features=features, wheel=child)
+    return RecipeResult([rev], parts=[], steps=steps, features=features, snap_flexures=flexures, wheel=child)
 
 
 def through_axle(
@@ -258,6 +328,7 @@ def through_axle(
     limits=(-180, 180),
     control=None,
     name=None,
+    profile=None,
 ):
     """3-part separate-print through-axle: keyed wheel-and-axle unit + separate keyed second wheel + keyed snap hub cap.
 
@@ -297,11 +368,17 @@ def through_axle(
 
     # Build keyed snap tip and retainer cap for the +axis end (full 6-DOF locked so it never unscrews during rotation).
     # Keep barb head_r = snap_stub_r + clearance + barb < bore so the right wheel slides straight over the tip.
-    snap_barb = 0.85
-    snap_stub_r = min(flat_half - 0.15, bore - clearance - snap_barb - 0.10)
-    tip_solid, slot_cutter, cap_pos_local, z_tip, snap_dist = _build_keyed_snap_tip_and_cap(
-        snap_stub_r, z_cap, child + 'Cap', cap_r, cap_thick=3.8, clearance=clearance, barb=snap_barb, head_height=2.2
+    # Size cap_thick so the compliance slot stays clear of the right wheel's double-D drive bore.
+    prof = get_profile(profile)
+    snap_barb_est = 0.55 if prof['material']['id'] == 'PLA' else 0.70
+    snap_stub_r = min(flat_half - 0.15, bore - clearance - snap_barb_est - 0.10)
+    cap_thick = 6.2
+    avail_slot = cap_thick + clearance + 0.9
+    tip_solid, slot_cutter, cap_pos_local, z_tip, snap_dist, flex_local = _build_keyed_snap_tip_and_cap(
+        snap_stub_r, z_cap, child + 'Cap', cap_r, cap_thick=cap_thick, clearance=clearance,
+        available_slot_depth=avail_slot, profile=prof,
     )
+    snap_barb = float(flex_local['barbMm'])
 
     # Part 1: left wheel fused integrally to the double-D axle rod + right keyed snap tip (prints flat on left wheel face).
     z_dd_end = z_wheel_out - 0.35
@@ -350,12 +427,30 @@ def through_axle(
         step_translate(axle, (-ax) * _clear_distance(axle, [parent], -ax)),
     ]
     all_joints = [j_axle, j_wr, j_cr]
+    flexures = [
+        _snap_flexure(
+            axle,
+            cap_right,
+            'through_axle',
+            kind='cantilever',
+            cantilever_axis=ax,
+            deflection_axis=world.x_dir,
+            prongs=flex_local['prongs'],
+            lengthMm=flex_local['lengthMm'],
+            thicknessMm=flex_local['thicknessMm'],
+            widthMm=flex_local['widthMm'],
+            deflectionMm=flex_local['deflectionMm'],
+            slotWidthMm=flex_local['slotWidthMm'],
+            leadAngleDeg=flex_local['leadAngleDeg'],
+        )
+    ]
     features = [_record_badge_feature('wheel-and-axle', all_parts, all_joints)]
     return RecipeResult(
         all_joints,
         parts=[axle, wheel_right, cap_right],
         steps=steps,
         features=features,
+        snap_flexures=flexures,
         axle=axle,
         wheel_right=wheel_right,
         cap=cap_right,
@@ -466,4 +561,23 @@ def tyre(
             mate=parent,
         )
     ]
-    return RecipeResult([seat], parts=[ring], steps=steps, tyre=ring)
+    flexures = [
+        _snap_flexure(
+            ring,
+            parent,
+            'tyre',
+            kind='curved',
+            cantilever_axis=world.x_dir,
+            deflection_axis=world.x_dir,
+            material='TPU',
+            prongs=2,
+            radiusMm=floor + gap,
+            wallMm=max(1.2, body_outer - (floor + gap)),
+            widthMm=wide,
+            deflectionMm=rim_depth,
+            effectiveLengthMm=math.pi * (floor + gap) * 0.5,
+            wrapDeg=180.0,
+            leadAngleDeg=35.0,
+        )
+    ]
+    return RecipeResult([seat], parts=[ring], steps=steps, snap_flexures=flexures, tyre=ring)

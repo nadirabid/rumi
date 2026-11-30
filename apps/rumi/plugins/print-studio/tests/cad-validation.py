@@ -403,4 +403,63 @@ with tempfile.TemporaryDirectory(prefix='rumi-cad-val-') as tmp:
     assert color_err['details']['parts'][0]['part'] == 'TwoColor', color_err
     assert color_err['details']['parts'][0]['colorCount'] == 3, color_err
 
-print('CAD_VALIDATION_OK: USD/STL checks, exact B-Rep curved clearances, fixed mates, transforms, print orientations, 2D-layer printability, and per-part color limits')
+    # 8. Snap-fit flexure mechanics checks (strain, force, slot clearance, wall thickness, unverified snap)
+    snap_a = bd.Box(20, 20, 20)
+    snap_a.label = 'Base'
+    snap_b = bd.Pos(30, 0, 0) * bd.Box(12, 12, 12)
+    snap_b.label = 'Clip'
+    asm_bad_snap = {
+        'version': 1, 'root': 'Base',
+        'parts': [{'id': 'Base', 'mesh': 'Base'}, {'id': 'Clip', 'mesh': 'Clip'}],
+        'connections': [{
+            'id': 'ClipSnap', 'kind': 'fixed', 'parent': 'Base', 'child': 'Clip',
+            'retainer': 'snap', 'axis': [1, 0, 0], 'pivot': [10, 0, 0],
+        }],
+        'sequences': [],
+        'manufacturing': {
+            'mode': 'separate',
+            'steps': [{'part': 'Clip', 'actions': [{'kind': 'snap', 'mate': 'Base', 'maxInterferenceMm': 1.0}]}],
+            'snapFlexures': [{
+                'part': 'Clip', 'mate': 'Base', 'recipe': 'test_stiff_snap', 'kind': 'cantilever',
+                'prongs': 2, 'lengthMm': 3.5, 'thicknessMm': 4.5, 'widthMm': 6.0,
+                'deflectionMm': 0.95, 'leadAngleDeg': 45.0, 'slotWidthMm': 1.8,
+                'cantileverAxis': [1.0, 0.0, 0.0],
+            }],
+        },
+    }
+    pub_bad_snap = CAD['publish'](work / 'bad-snap', [snap_a, snap_b], assembly=asm_bad_snap, check=False)
+    rep_bad_snap = VAL['validate']({
+        'input': pub_bad_snap['revisionUsd'], 'settings': SETTINGS,
+        'transform': IDENTITY_TRANSFORM, 'volume': None,
+    })
+    assert rep_bad_snap['status'] == 'needs_repair', rep_bad_snap
+    bad_snap_codes = {c['code'] for c in rep_bad_snap['checks'] if c['count']}
+    assert 'snap_strain_exceeded' in bad_snap_codes, bad_snap_codes
+    assert 'snap_force_too_high' in bad_snap_codes, bad_snap_codes
+    assert 'snap_slot_bottom_out' in bad_snap_codes, bad_snap_codes
+    assert len(rep_bad_snap.get('snapSummary') or []) == 1, rep_bad_snap
+    assert rep_bad_snap['snapSummary'][0]['ok'] is False, rep_bad_snap['snapSummary']
+
+    # Unverified custom snap step without snapFlexures emits warning
+    asm_unverified_snap = {
+        'version': 1, 'root': 'Base',
+        'parts': [{'id': 'Base', 'mesh': 'Base'}, {'id': 'Clip', 'mesh': 'Clip'}],
+        'connections': [{
+            'id': 'ClipSnap', 'kind': 'fixed', 'parent': 'Base', 'child': 'Clip',
+            'retainer': 'snap', 'axis': [1, 0, 0], 'pivot': [10, 0, 0],
+        }],
+        'sequences': [],
+        'manufacturing': {
+            'mode': 'separate',
+            'steps': [{'part': 'Clip', 'actions': [{'kind': 'snap', 'mate': 'Base', 'maxInterferenceMm': 0.8}]}],
+        },
+    }
+    pub_unv = CAD['publish'](work / 'unverified-snap', [snap_a, snap_b], assembly=asm_unverified_snap, check=False)
+    rep_unv = VAL['validate']({
+        'input': pub_unv['revisionUsd'], 'settings': SETTINGS,
+        'transform': IDENTITY_TRANSFORM, 'volume': None,
+    })
+    unv_chk = next(c for c in rep_unv['checks'] if c['code'] == 'snap_flexure_unverified')
+    assert unv_chk['severity'] == 'warning' and unv_chk['count'] == 1, unv_chk
+
+print('CAD_VALIDATION_OK: USD/STL checks, exact B-Rep curved clearances, fixed mates, transforms, print orientations, 2D-layer printability, per-part color limits, and snap mechanics')

@@ -370,7 +370,13 @@ Choose movement widgets through [cad-modeling](../cad-modeling/SKILL.md#movement
 
 ## Recipes are starting points
 
-Each recipe is checked alone at its default size on a sample fixture; your whole model still has to pass its own \`RUMI_CHECKS\` and \`validation_mechanics\`. Resize a recipe through its options, and keep clearances (at least 0.3 mm for moving fits) and minimum walls intact when scaling a model up or down. When no recipe fits, model the connector with the kit and declare it with \`K.joint\` + \`K.step_*\`; copy the nearest recipe's proportions.
+Each recipe is checked alone at its default size on a sample fixture; your whole model still has to pass its own \`RUMI_CHECKS\` and \`validation_mechanics\`. Every snap recipe dynamically sizes its flexure walls, compliance slot depth/width, barb overhang, and lead-in ramp from the active printer and material profile (default **Bambu Lab H2D**, \`0.4 mm\` nozzle, **PLA**, targeting \`<= 20–35 N\` hand-assembly force and \`<= 2%\` elastic strain; override with \`K.set_profile(material='PETG')\` when printing in PETG). If a part is too small or short to flex safely in the active material, the recipe raises an error — increase its length/diameter, switch to PETG, or use a zero-flex retainer (\`bayonet_axle\`, \`bayonet_lock\`, \`pin_hinge\`, \`bolt_nut\`) instead.
+
+**Never uniformly scale a jointed assembly** with viewer transforms (\`mesh_transform\` \`scale != 1\`): scaling shrinks clearances and changes snap stiffness quadratically, and \`cad/validate.py\` rejects it with \`scaled_jointed_assembly\`. When resizing a model, update the dimensions in the CAD script and re-run it so every joint recipe recalculates its clearances and snap flexures at the final print size.
+
+When no recipe fits, model the connector with the kit and declare it with \`K.joint\` + \`K.step_*\`; copy the nearest recipe's proportions. Custom \`step_snap\` actions without flexure metadata are flagged as \`snap_flexure_unverified\`.
+
+When the user reports a stiff, loose, or broken snap or joint on an existing model, inspect \`meshState.design.joints\` and the existing CAD script first to identify which existing joint is involved — never add a new separate clip or part unless the user asks for one. If \`validation_mechanics\` returns \`loopDetected\` (or a custom joint alternates between \`unretained_part\` and \`excessive_penetration\` / \`assembly_path_interference\` across 3–4 attempts), stop micro-tuning bevels and clearances: switch to an unmodified stock recipe at default proportions, use a zero-flex retainer (\`bayonet_lock\`, \`bolt_nut\`, \`pin_hinge\`), or ask the user.
 
 What the mechanics check needs, whichever way you build:
 

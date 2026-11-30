@@ -370,11 +370,16 @@ def cam_follower(
     if cap_r < hole + 1.2:
         raise ValueError('cam_follower: insufficient room for follower retainer cap')
     z_cap_local = bridge_hi + clearance
-    snap_barb = 0.80
-    stub_r = max(2.15, hole - clearance - snap_barb - 0.15)
-    tip_solid, slot_cutter, cap_local, z_tip, snap_dist = _build_keyed_snap_tip_and_cap(
-        stub_r, z_cap_local, names[1] + 'Cap', cap_r, cap_thick=3.0, clearance=clearance, barb=snap_barb, head_height=1.9
+    prof = get_profile(None)
+    snap_barb_est = 0.55 if prof['material']['id'] == 'PLA' else 0.70
+    stub_r = max(2.15, hole - clearance - snap_barb_est - 0.15)
+    cap_thick = 3.0
+    avail_slot = cap_thick + clearance + 4.8
+    tip_solid, slot_cutter, cap_local, z_tip, snap_dist, flex_local = _build_keyed_snap_tip_and_cap(
+        stub_r, z_cap_local, names[1] + 'Cap', cap_r, cap_thick=cap_thick, clearance=clearance,
+        head_height=2.0, available_slot_depth=avail_slot, profile=prof,
     )
+    snap_barb = float(flex_local['barbMm'])
     stem_frame = Frame(world.to_world((0, 0, zf)), world.y_dir, world.z_dir, world.x_dir)
     foot = box2(names[1], (foot_x, -(reach - clearance), seat), (foot_x + foot_t, reach - clearance, seat + width))
     stem_local = cylinder('_stem', stem_r, bridge_hi - foot_x, (0, 0, (foot_x + bridge_hi) / 2.0))
@@ -415,9 +420,26 @@ def cam_follower(
         *res_cam.steps,
         f_step,
     ]
+    flexures = [
+        _snap_flexure(
+            foot,
+            fcap,
+            'cam_follower',
+            kind='cantilever',
+            cantilever_axis=up_dir,
+            deflection_axis=stem_frame.x_dir,
+            prongs=flex_local['prongs'],
+            lengthMm=flex_local['lengthMm'],
+            thicknessMm=flex_local['thicknessMm'],
+            widthMm=flex_local['widthMm'],
+            deflectionMm=flex_local['deflectionMm'],
+            slotWidthMm=flex_local['slotWidthMm'],
+            leadAngleDeg=flex_local['leadAngleDeg'],
+        )
+    ]
     all_joints = [*res_cam.joints, j_follow, j_fcap]
     created = [cam, *res_cam.parts, foot, fcap]
-    return RecipeResult(all_joints, parts=created, steps=steps, cam=cam, follower=foot, cam_cap=res_cam.cap, follower_cap=fcap)
+    return RecipeResult(all_joints, parts=created, steps=steps, snap_flexures=flexures, cam=cam, follower=foot, cam_cap=res_cam.cap, follower_cap=fcap)
 
 
 # ---------------------------------------------------------------- detent slider

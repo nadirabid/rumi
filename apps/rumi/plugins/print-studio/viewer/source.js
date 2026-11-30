@@ -3,7 +3,7 @@ import { createControlReview } from './analog/review.js'
 import { readdir, readFile, realpath, stat, writeFile, rename, rm } from 'node:fs/promises'
 import { dirname, extname, relative, resolve, sep } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
-import { validateUsd, USD_MAX_BYTES } from './usd.js'
+import { validateUsd, summarizeUsdJoints, USD_MAX_BYTES } from './usd.js'
 import { readMotion } from './motion.js'
 import { normalizePlacement } from './transform.js'
 import { normalizeShape, normalizeValues } from './analog/spec.js'
@@ -151,10 +151,10 @@ export async function createSource(ctx, path, workspace) {
       const key = signature(before)
       if (!force && scannedUsd?.key === key) return scannedUsd.value
       const content = await readFile(file)
-      validateUsd(content)
+      const text = validateUsd(content)
       files.set(entryName, content)
       const digest = createHash('sha256').update(entryName).update('\0').update(content).update('\0').digest('hex')
-      const value = { files, hash: digest, parameters: {} }
+      const value = { files, hash: digest, parameters: {}, joints: summarizeUsdJoints(text) }
       // A concurrent write must be observed again before these bytes can be reused.
       scannedUsd = signature(await stat(file, { bigint: true })) === key ? { key, value } : undefined
       return value
@@ -249,6 +249,8 @@ export async function createSource(ctx, path, workspace) {
       delete state.motion
       state.contentHash = format === 'usd' ? createHash('sha256').update(next.files.get(entryName)).digest('hex') : next.hash
       state.parameters = next.parameters
+      if (next.joints) state.joints = next.joints
+      else delete state.joints
       sourceError = null
       buildError = null
       state.report = null

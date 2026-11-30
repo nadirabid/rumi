@@ -50,45 +50,79 @@ def snap_hook(
     hook_side,
     width=8,
     wall=3,
-    arm_thickness=2,
-    hook_height=1.4,
+    arm_thickness=None,
+    hook_height=None,
     standoff=9,
     clearance=0.35,
     play=0.3,
     lead_in=0.7,
     name=None,
+    profile=None,
 ):
     """Cantilever snap hook on `child` clicking through a chamfered window in `parent`'s wall.
 
+    Dynamically sizes arm thickness and hook overhang for the active printer/material profile
+    (default Bambu H2D + PLA) so the clip snaps cleanly by hand without cracking.
     Fixed joint with `retainer='snap'` and verified snap disassembly step.
     """
     _check_perp('snap_hook', axis, hook_side, 'hook_side')
-    t, h, c = float(arm_thickness), float(hook_height), float(clearance)
-    if h <= c + 0.35 or h > 2.0 or t < 1.2 or width < 4 or standoff < 6 or wall < 1.5:
-        raise ValueError('snap_hook: need clearance + 0.35 < hook_height <= 2.0, arm_thickness >= 1.2, width >= 4, standoff >= 6, wall >= 1.5')
-    back = standoff + 3.0
+    prof = get_profile(profile)
+    min_wall = min_snap_wall_mm(prof)
+    c = float(clearance)
+    if width < 4 or standoff < 6 or wall < 1.5:
+        raise ValueError('snap_hook: need width >= 4, standoff >= 6, wall >= 1.5')
+    if arm_thickness is not None and float(arm_thickness) < min_wall - 0.05:
+        raise ValueError(f'snap_hook: arm_thickness {float(arm_thickness):.2f} mm is below minimum printable wall {min_wall:.2f} mm')
+    if hook_height is not None and not (c + 0.30 < float(hook_height) <= 2.0):
+        raise ValueError('snap_hook: need clearance + 0.30 < hook_height <= 2.0')
+
     ret = wall + play
-    tip = ret + 0.5 + h / math.tan(math.radians(30))
-    root = t / 2.0 + 0.8 * t
+    beam_len = ret + standoff - 1.5
+    lead_angle = 26.0
+    if arm_thickness is None or hook_height is None:
+        solved = solve_cantilever_snap(
+            width_mm=float(width),
+            max_length_mm=beam_len,
+            min_length_mm=beam_len,
+            max_thickness_mm=float(arm_thickness) if arm_thickness is not None else 1.65,
+            barb_mm=float(hook_height) if hook_height is not None else None,
+            min_barb_mm=c + 0.85,
+            max_barb_mm=1.4,
+            prongs=1,
+            lead_angle_deg=lead_angle,
+            tapered=True,
+            profile=prof,
+        )
+        if not solved['feasible']:
+            raise ValueError(f'snap_hook: {solved["reason"]}')
+        t = float(arm_thickness) if arm_thickness is not None else float(solved['thicknessMm'])
+        h = float(hook_height) if hook_height is not None else float(solved['barbMm'])
+    else:
+        t, h = float(arm_thickness), float(hook_height)
+
+    back = standoff + 3.0
+    tip = ret + 0.5 + h / math.tan(math.radians(lead_angle))
+    root = t / 2.0 + 0.65 * t
     outline = [
         (-t / 2.0, -back), (-t / 2.0, tip), (t / 2.0, tip),
         (t / 2.0 + h, ret + 0.5), (t / 2.0 + h, ret), (t / 2.0, ret),
         (t / 2.0, -(standoff - 6.0)), (root, -(standoff + 1.0)), (root, -back),
     ]
     arm = prism('_arm', outline, width, (0, 0, 0), '-Y', 'X')
-    flex = 1.6
-    floor_top = -t / 2.0 - h
-    tongue = box2('_tongue', (floor_top - flex, -width / 2.0, -back), (floor_top, width / 2.0, wall - play))
+    flex_gap = max(1.1, h + float(prof['material']['slotMarginMm']))
+    tongue_thick = max(2.0, 5.0 - t - flex_gap)
+    floor_top = -t / 2.0 - flex_gap
+    tongue = box2('_tongue', (floor_top - tongue_thick, -width / 2.0, -back), (floor_top, width / 2.0, wall))
     near, far = width / 2.0 + c + 0.5, width / 2.0 + c + 6.2
     shoulders = [box2('_shoulder', (-6.0, lo, -back), (6.0, hi, -play)) for lo, hi in ((near, far), (-far, -near))]
-    window = box2('_window', (floor_top - flex - c, -width / 2.0 - c, -2.0), (t / 2.0 + c, width / 2.0 + c, wall + 2.0))
+    window = box2('_window', (floor_top - tongue_thick - c, -width / 2.0 - c, -2.0), (t / 2.0 + c, width / 2.0 + c, wall + 2.0))
     world = frame(pivot, axis, hook_side)
 
     cut(parent, place(window, world))
     if lead_in:
-        low_xy = (floor_top - flex - c, -width / 2.0 - c)
+        low_xy = (floor_top - tongue_thick - c, -width / 2.0 - c)
         high_xy = (t / 2.0 + c, width / 2.0 + c)
-        catch_lead = min(0.35, (h - c) * 0.35)
+        catch_lead = min(0.15, max(0.05, (h - c) * 0.18))
         cut(
             parent,
             place(_funnel_cutter(low_xy, high_xy, 0.0, 1.0, (lead_in,) * 4), world),
@@ -99,6 +133,7 @@ def snap_hook(
     require_one_solid(parent, 'snap_hook', 'The window must sit inside the wall without splitting it.')
 
     ax = direction(axis)
+    hdir = direction(hook_side)
     rec = joint(name or (child.name + 'Snap'), 'fixed', parent, child, retainer='snap')
     snap_dist = tip + 1.0
     total_clear = _clear_distance(child, [parent], -ax)
@@ -112,7 +147,25 @@ def snap_hook(
             mate=parent,
         )
     ]
-    return RecipeResult([rec], parts=[], steps=steps)
+    flexures = [
+        _snap_flexure(
+            child,
+            parent,
+            'snap_hook',
+            kind='cantilever',
+            cantilever_axis=ax,
+            deflection_axis=hdir,
+            prongs=1,
+            lengthMm=beam_len,
+            thicknessMm=t,
+            widthMm=float(width),
+            deflectionMm=h,
+            slotWidthMm=flex_gap,
+            leadAngleDeg=lead_angle,
+            tapered=True,
+        )
+    ]
+    return RecipeResult([rec], parts=[], steps=steps, snap_flexures=flexures)
 
 
 # ------------------------------------------------------------------ snap lid
@@ -144,45 +197,100 @@ def snap_lid(
     pivot,
     axis,
     radius,
-    bead=0.8,
-    bead_depth=3.8,
-    skirt_wall=2.2,
+    bead=None,
+    bead_depth=None,
+    skirt_wall=None,
     skirt_depth=None,
     clearance=0.35,
     seat=0.3,
     gap=0.35,
     keys=2,
     key_width=3.0,
+    tabs=4,
     xdir=None,
     name=None,
+    profile=None,
 ):
-    """Round snap-on lid: annular bead on container `parent` + grooved skirt on lid `child` + anti-spin keys.
+    """Round snap-on lid: annular bead on container `parent` + slotted compliant snap-tab skirt on `child` + anti-spin keys.
 
+    Dynamically sizes bead overhang, skirt wall thickness, and tab flex length for the active printer/material
+    profile (default Bambu H2D + PLA) so the lid snaps cleanly by hand without cracking.
     Fixed joint with `retainer='snap'` and verified snap disassembly step.
     """
-    if not (0.5 <= bead <= 1.2) or radius < 8.0 or skirt_wall < 1.5:
-        raise ValueError('snap_lid: bead must be 0.5..1.2 mm, radius >= 8 mm, skirt_wall >= 1.5 mm')
-    span = 2.75 * bead + 0.4
-    bottom = -bead_depth - span
-    depth = skirt_depth if skirt_depth is not None else bead_depth + span + 1.4
-    if depth < bead_depth + span + 0.8:
+    prof = get_profile(profile)
+    min_wall = min_snap_wall_mm(prof)
+    if radius < 8.0:
+        raise ValueError('snap_lid: radius must be >= 8 mm')
+    if bead is not None and not (0.4 <= float(bead) <= 1.2):
+        raise ValueError('snap_lid: bead must be 0.4..1.2 mm')
+    if skirt_wall is not None and float(skirt_wall) < min_wall - 0.05:
+        raise ValueError(f'snap_lid: skirt_wall must be >= {min_wall:.2f} mm')
+
+    tab_count = max(3, int(tabs))
+    # Cap each snap tab's arc width so total radial snap force across all tabs stays thumb-friendly.
+    circum = 2.0 * math.pi * (radius + clearance)
+    max_tab_w = max(4.0, (circum / tab_count) - 4.0)
+    tab_w = min(6.5, max_tab_w)
+    tab_angle_deg = math.degrees(tab_w / (radius + clearance))
+    avail_depth = 8.5 if bead_depth is None else max(4.5, float(bead_depth) + 0.8)
+
+    solved = solve_cantilever_snap(
+        width_mm=tab_w,
+        max_length_mm=max(avail_depth, 9.2),
+        min_length_mm=min(avail_depth, 7.2),
+        max_thickness_mm=float(skirt_wall) if skirt_wall is not None else 1.8,
+        barb_mm=float(bead) if bead is not None else None,
+        min_barb_mm=0.45,
+        max_barb_mm=0.95,
+        prongs=tab_count,
+        lead_angle_deg=28.0,
+        profile=prof,
+    )
+    if not solved['feasible']:
+        raise ValueError(f'snap_lid: {solved["reason"]}')
+
+    b_mm = float(bead) if bead is not None else float(solved['barbMm'])
+    wall_mm = float(skirt_wall) if skirt_wall is not None else float(solved['thicknessMm'])
+    beam_len = float(solved['lengthMm'])
+    b_depth = float(bead_depth) if bead_depth is not None else round(max(4.5, beam_len - 0.6), 3)
+
+    span = 2.75 * b_mm + 0.4
+    bottom = -b_depth - span
+    depth = skirt_depth if skirt_depth is not None else b_depth + span + 1.4
+    if depth < b_depth + span + 0.8:
         raise ValueError('snap_lid: skirt_depth must reach at least 0.8 mm below the bead')
     world = frame(pivot, axis, xdir)
 
     ring = lathe('_bead', [
-        (radius - 0.6, bottom), (radius, bottom), (radius + bead, bottom + bead),
-        (radius + bead, bottom + bead + 0.4), (radius, -bead_depth), (radius - 0.6, -bead_depth),
+        (radius - 0.6, bottom), (radius, bottom), (radius + b_mm, bottom + b_mm),
+        (radius + b_mm, bottom + b_mm + 0.4), (radius, -b_depth), (radius - 0.6, -b_depth),
     ])
     join(parent, place(ring, world))
 
-    low = (radius, bottom), (radius + bead, bottom + bead)
-    flat = (radius + bead, bottom + bead), (radius + bead, bottom + bead + 0.4)
-    high = (radius + bead, bottom + bead + 0.4), (radius, -bead_depth)
+    low = (radius, bottom), (radius + b_mm, bottom + b_mm)
+    flat = (radius + b_mm, bottom + b_mm), (radius + b_mm, bottom + b_mm + 0.4)
+    high = (radius + b_mm, bottom + b_mm + 0.4), (radius, -b_depth)
     lines = [_offset_line(a, b, seat) for a, b in (low, flat, high)]
     groove_shape = [_at_radius(lines[0], radius), _meet(lines[0], lines[1]), _meet(lines[1], lines[2]), _at_radius(lines[2], radius)]
 
     inner = radius + clearance
-    skirt = lathe('_skirt', [(inner, -depth), (inner + skirt_wall, -depth), (inner + skirt_wall, gap + 1.2), (inner, gap + 1.2)])
+    skirt = lathe('_skirt', [(inner, -depth), (inner + wall_mm, -depth), (inner + wall_mm, gap + 1.2), (inner, gap + 1.2)])
+    # Cut relief slits flanking each compliant snap tab (keeping anti-spin key pockets solid around the upper rim).
+    tab_offset = 180.0 / tab_count
+    slit_ang = math.degrees(1.5 / inner)
+    for index in range(tab_count):
+        mid = tab_offset + 360.0 * index / tab_count
+        # Flanking slits free each tab to flex radially as a cantilever of width `tab_w`.
+        for side in (-1.0, 1.0):
+            edge_a = mid + side * (tab_angle_deg * 0.5)
+            lo_a, hi_a = sorted((edge_a, edge_a + side * slit_ang))
+            cut(skirt, _sector_prism(inner - 1.0, inner + wall_mm + 1.5, lo_a, hi_a, -depth - 1.0, -0.3))
+        # Trim the lower skirt between tabs just above the bead so only the `tab_count` tabs snap over the bead,
+        # while keeping the upper skirt ring solid around the anti-spin keys.
+        bay_lo = mid + tab_angle_deg * 0.5 + slit_ang * 0.5
+        bay_hi = mid + (360.0 / tab_count) - tab_angle_deg * 0.5 - slit_ang * 0.5
+        if bay_hi - bay_lo > 4.0:
+            cut(skirt, _sector_prism(inner - 1.0, inner + wall_mm + 1.5, bay_lo, bay_hi, -depth - 1.0, -b_depth + 0.3))
     join(child, place(skirt, world))
     cut(child, place(lathe('_groove', groove_shape), world))
     for index in range(int(keys)):
@@ -207,12 +315,28 @@ def snap_lid(
         step_snap(
             child,
             ax * snap_dist,
-            max_interference_mm=min(2.4, bead + 0.55),
+            max_interference_mm=min(2.4, b_mm + 0.55),
             pull=(ax * pull_dist) if pull_dist > 0.5 else None,
             mate=parent,
         )
     ]
-    return RecipeResult([rec], parts=[], steps=steps)
+    flexures = [
+        _snap_flexure(
+            child,
+            parent,
+            'snap_lid',
+            kind='cantilever',
+            cantilever_axis=ax,
+            deflection_axis=world.x_dir,
+            prongs=tab_count,
+            lengthMm=b_depth + 0.5,
+            thicknessMm=wall_mm,
+            widthMm=tab_w,
+            deflectionMm=b_mm,
+            leadAngleDeg=28.0,
+        )
+    ]
+    return RecipeResult([rec], parts=[], steps=steps, snap_flexures=flexures)
 
 
 # ------------------------------------------------------------------ bayonet lock
@@ -415,44 +539,79 @@ def tab_slot(
     tab_width=10,
     tab_thickness=3,
     plate=4,
-    barb=1.0,
+    barb=None,
     clearance=0.35,
     play=0.3,
-    relief=0.0,
+    relief=None,
     gap=0.35,
     lead_in=0.6,
     name=None,
+    profile=None,
 ):
     """Split barbed tabs on `child` snapping through chamfered slots in `parent`'s plate.
 
+    Dynamically sizes prong thickness, compliance relief depth, slit width, and barb overhang for
+    the active printer/material profile (default Bambu H2D + PLA).
     Fixed joint with `retainer='snap'` and verified snap disassembly step.
     """
     _check_perp('tab_slot', axis, across, 'across')
-    slit = 2.0 * (barb + clearance) + 0.4
-    if tab_width < slit + 3.2 or tab_thickness < 1.5 or plate < 1.5 or not (0.45 <= barb <= 1.5):
-        raise ValueError(f'tab_slot: need tab_width >= {slit + 3.2:.1f}, tab_thickness >= 1.5, plate >= 1.5, barb in 0.45..1.5')
+    prof = get_profile(profile)
+    min_wall = min_snap_wall_mm(prof)
+    if tab_thickness < 1.5 or plate < 1.5:
+        raise ValueError('tab_slot: need tab_thickness >= 1.5, plate >= 1.5')
+    if barb is not None and not (0.45 <= float(barb) <= 1.5):
+        raise ValueError('tab_slot: barb must be in 0.45..1.5 mm')
+
+    world = frame(pivot, axis, across)
+    child_top = _local_extents(child, world)[2][1]
+    base_len = plate + play + gap
+    max_relief = max(0.0, child_top - gap - 2.5) if relief is None else float(relief)
+    total_prongs = 2 * len(tabs)
+    solved = solve_cantilever_snap(
+        width_mm=float(tab_thickness),
+        max_length_mm=base_len + max_relief,
+        min_length_mm=base_len,
+        max_thickness_mm=min(2.0, max(min_wall, (tab_width - 2.2) / 2.0)),
+        barb_mm=float(barb) if barb is not None else None,
+        min_barb_mm=0.45,
+        max_barb_mm=1.0,
+        prongs=total_prongs,
+        lead_angle_deg=26.0,
+        slot_outer_span_mm=float(tab_width),
+        profile=prof,
+    )
+    if not solved['feasible']:
+        raise ValueError(f'tab_slot: {solved["reason"]}')
+
+    b_mm = float(solved['barbMm'])
+    h_prong = float(solved['thicknessMm'])
+    beam_len = float(solved['lengthMm'])
+    slit = float(solved['slotWidthMm'])
+    relief_mm = float(relief) if relief is not None else max(0.0, beam_len - base_len)
+    if tab_width < slit + 2.0 * min_wall - 0.05:
+        raise ValueError(f'tab_slot: need tab_width >= {slit + 2.0 * min_wall:.1f}')
+
     half = tab_width / 2.0
     catch = -(plate + play)
-    end = catch - 2.2
-    top = gap + relief + 1.6
-    world = frame(pivot, axis, across)
+    end = catch - max(1.8, b_mm / math.tan(math.radians(26.0)) + 0.5)
+    top = gap + relief_mm + 1.6
 
     for x in tabs:
         low_xy = (x - half - clearance, -tab_thickness / 2.0 - clearance)
         high_xy = (x + half + clearance, tab_thickness / 2.0 + clearance)
-        if relief:
-            cut(child, place(box2('_relief', (*low_xy, gap - 1.0), (*high_xy, gap + relief)), world))
+        if relief_mm > 0.05:
+            cut(child, place(box2('_relief', (*low_xy, gap - 1.0), (*high_xy, gap + relief_mm)), world))
         for sign in (1.0, -1.0):
             outline = [
                 (sign * u, v) for u, v in [
                     (slit / 2.0, top), (half, top), (half, catch),
-                    (half + barb, catch), (slit / 2.0 + 0.4, end), (slit / 2.0, end),
+                    (half + b_mm, catch), (slit / 2.0 + 0.4, end), (slit / 2.0, end),
                 ]
             ]
             join(child, place(prism('_prong', outline, tab_thickness, (x, 0, 0), '-Y', 'X'), world))
         cut(parent, place(box2('_slot', (*low_xy, -plate - 2.0), (*high_xy, 1.5)), world))
         if lead_in:
-            catch_lead = min(0.35, (barb - clearance) * 0.4)
+            catch_lead = min(0.35, max(0.1, (b_mm - clearance) * 0.4))
             cut(
                 parent,
                 place(_funnel_cutter(low_xy, high_xy, 0.0, -1.0, (lead_in,) * 4), world),
@@ -470,12 +629,29 @@ def tab_slot(
         step_snap(
             child,
             ax * snap_dist,
-            max_interference_mm=min(2.4, barb + 0.55),
+            max_interference_mm=min(2.4, b_mm + 0.55),
             pull=(ax * pull_dist) if pull_dist > 0.5 else None,
             mate=parent,
         )
     ]
-    return RecipeResult([rec], parts=[], steps=steps)
+    flexures = [
+        _snap_flexure(
+            child,
+            parent,
+            'tab_slot',
+            kind='cantilever',
+            cantilever_axis=ax,
+            deflection_axis=direction(across),
+            prongs=total_prongs,
+            lengthMm=base_len + relief_mm,
+            thicknessMm=h_prong,
+            widthMm=float(tab_thickness),
+            deflectionMm=b_mm,
+            slotWidthMm=slit,
+            leadAngleDeg=26.0,
+        )
+    ]
+    return RecipeResult([rec], parts=[], steps=steps, snap_flexures=flexures)
 
 
 # ------------------------------------------------------------------ press pegs

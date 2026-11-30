@@ -87,6 +87,13 @@ export const Config = z.object({
     distortionDegrees: z.number().min(1).max(89).default(45),
     minimumClearanceMm: z.number().min(0).max(2).default(0.2),
   }).default({}),
+  printProfile: z.object({
+    printer: z.string().min(1).default('bambu-h2d'),
+    material: z.string().min(1).default('PLA'),
+    nozzleMm: z.number().min(0.2).max(1.2).default(0.4),
+    targetSnapForceN: z.number().min(5).max(80).default(20),
+    maxSnapForceN: z.number().min(10).max(120).default(35),
+  }).default({}),
   printLayout: z.object({
     gap: z.number().min(0).max(50).default(5),
     volume: z.object({ x: z.number().min(1).max(2000).default(300), y: z.number().min(1).max(2000).default(320), z: z.number().min(1).max(2000).default(320) }).default({}),

@@ -11,9 +11,72 @@ import { runBullet } from '../bullet/runner.js'
 import { validationState, preserveMovement } from './validation-state.js'
 import { summarizeValidationReport, summarizeValidationState } from './validation-summary.js'
 
-const POLICY_VERSION = 8
+const POLICY_VERSION = 9
 const blocking = report => report.checks.some(check => check.count && check.severity === 'error')
 const passedMechanics = report => report?.status === 'passed' && report.assemblyVerified === true && report.coverage?.complete === true
+const INTERFERENCE_CODES = new Set(['excessive_penetration', 'assembly_path_interference', 'intersecting_faces', 'insufficient_clearance'])
+
+function canonicalPair(a, b) {
+  if (!a || !b) return null
+  return a < b ? `${a} <-> ${b}` : `${b} <-> ${a}`
+}
+
+function recordFailureLoop(item, report, fingerprint) {
+  item.failureHistory ??= []
+  if (item.failureHistory.at(-1)?.fingerprint === fingerprint) return item.failureHistory.at(-1).loopDetected ?? null
+  const connToPair = new Map()
+  const conns = report?.connections ?? item.stages?.assembly?.intent?.assembly?.connections ?? item.preparedGeometry?.assembly?.connections ?? []
+  for (const c of conns) {
+    const pair = canonicalPair(c?.parent, c?.child)
+    if (c?.id && pair) connToPair.set(c.id, pair)
+  }
+  const targets = new Set(), codes = new Set()
+  for (const check of report?.checks ?? []) {
+    if (!check?.count || (check.severity && check.severity !== 'error')) continue
+    codes.add(check.code)
+    const d = check.details ?? {}
+    let target = null
+    if (d.collision?.parts?.length >= 2) target = canonicalPair(d.collision.parts[0], d.collision.parts[1])
+    else if (check.connection) target = connToPair.get(check.connection) ?? check.connection
+    else if (Array.isArray(d.pairs) && d.pairs[0]) {
+      const p = d.pairs[0]
+      target = Array.isArray(p) ? canonicalPair(p[0], p[1]) : canonicalPair(p.a ?? p.partA ?? p.part, p.b ?? p.partB ?? p.mate)
+    } else if (Array.isArray(d.snaps) && d.snaps[0]) {
+      target = canonicalPair(d.snaps[0].part, d.snaps[0].mate)
+    }
+    targets.add(target ?? 'model')
+  }
+  if (!targets.size) return null
+  const entry = { fingerprint, targets: [...targets], codes: [...codes], loopDetected: null }
+  item.failureHistory.push(entry)
+  if (item.failureHistory.length > 12) item.failureHistory.shift()
+
+  for (const target of entry.targets) {
+    let streak = 0
+    const streakCodes = new Set()
+    for (let i = item.failureHistory.length - 1; i >= 0; i--) {
+      if (!item.failureHistory[i].targets.includes(target)) break
+      streak++
+      for (const code of item.failureHistory[i].codes) streakCodes.add(code)
+    }
+    const hasRetention = streakCodes.has('unretained_part')
+    const hasInterference = [...streakCodes].some(code => INTERFERENCE_CODES.has(code))
+    const pingPong = hasRetention && hasInterference
+    if (streak >= 4 || (streak >= 3 && pingPong)) {
+      entry.loopDetected = {
+        target,
+        consecutiveFailures: streak,
+        codes: [...streakCodes],
+        pingPong,
+        guidance: pingPong
+          ? `${target} has alternated between retention failure (unretained_part) and interference (${[...streakCodes].filter(c => INTERFERENCE_CODES.has(c)).join(', ')}) across ${streak} consecutive checks. Stop micro-tuning bevels, guides, or clearances: either replace it with an unmodified stock recipe at default proportions, switch to a zero-flex retainer (bayonet_lock, bolt_nut, pin_hinge, or tab_slot), or pause and ask the user whether this custom joint is needed.`
+          : `${target} has failed validation_mechanics ${streak} times in a row (${[...streakCodes].join(', ')}). Stop incremental tweaking: step back, switch to an unmodified stock recipe or zero-flex retainer, or ask the user to clarify which existing joint should change.`,
+      }
+      return entry.loopDetected
+    }
+  }
+  return null
+}
 
 /**
  * Own snapshots, per-stage results, durable movement requirements and cancellation.
@@ -31,7 +94,7 @@ export function createValidation(ctx, config, { view, notify, run = runValidatio
     return sessions.get(id)
   }
   function fingerprint(hash, transform, volume) {
-    return createHash('sha256').update(JSON.stringify([POLICY_VERSION, hash, transform, volume, config.validation, config.mechanics])).digest('hex')
+    return createHash('sha256').update(JSON.stringify([POLICY_VERSION, hash, transform, volume, config.validation, config.printProfile, config.mechanics])).digest('hex')
   }
   function combined(item) {
     const checks = ['assembly', 'geometry', 'fit'].flatMap(stage => item.stages[stage]?.checks ?? [])
@@ -171,7 +234,9 @@ export function createValidation(ctx, config, { view, notify, run = runValidatio
         } finally { notify(id) }
       }
       if (blocking(item.stages[cheap])) {
+        const loopDetected = recordFailureLoop(item, item.stages[cheap], fingerprint)
         return { ...result(item, cheap, false), status: 'blocked', code: 'blocking_findings', bulletStarted: false,
+          ...(loopDetected ? { loopDetected } : {}),
           message: `${titles[cheap]} has blocking errors. Fix them, publish again and call validation_mechanics for the new revision. Bullet was not started.` }
       }
     }
@@ -183,7 +248,10 @@ export function createValidation(ctx, config, { view, notify, run = runValidatio
       if (!await current()) return stale()
       item.stages.mechanics = report
       item.report = combined(item); item.status = item.report.status; item.error = null
-      return result(item, 'mechanics', false)
+      let loopDetected = null
+      if (passedMechanics(report)) item.failureHistory = []
+      else loopDetected = recordFailureLoop(item, report, fingerprint)
+      return { ...result(item, 'mechanics', false), ...(loopDetected ? { loopDetected } : {}) }
     } catch (error) {
       item.status = 'unavailable'; item.error = String(error.message ?? error)
       throw error

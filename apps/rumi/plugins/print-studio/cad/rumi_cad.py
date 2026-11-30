@@ -668,12 +668,14 @@ def run_checks(usd: Path | str, model_directory: Path | str) -> dict[str, Any]:
         return _unavailable('Call cad_status in this project, then publish again.')
     scratch: Path | None = None
     try:
-        settings = json.loads((project / '.rumi' / 'print-checks.json').read_text(encoding='utf-8'))['settings']
+        checks_doc = json.loads((project / '.rumi' / 'print-checks.json').read_text(encoding='utf-8'))
+        settings = checks_doc['settings']
+        profile = checks_doc.get('profile')
         (project / '.rumi' / 'tmp').mkdir(parents=True, exist_ok=True)
         scratch = Path(tempfile.mkdtemp(prefix='check-', dir=project / '.rumi' / 'tmp'))
         output = scratch / 'result.json'
         request = scratch / 'request.json'
-        request.write_text(json.dumps({
+        request_payload: dict[str, Any] = {
             'input': str(usd),
             'output': str(output),
             'mechanicsOutput': str(scratch / 'mechanics.json'),
@@ -685,7 +687,10 @@ def run_checks(usd: Path | str, model_directory: Path | str) -> dict[str, Any]:
                 'rotate': {'x': 0, 'y': 0, 'z': 0},
                 'position': {'x': 0, 'y': 0, 'z': 0},
             },
-        }), encoding='utf-8')
+        }
+        if profile is not None:
+            request_payload['profile'] = profile
+        request.write_text(json.dumps(request_payload), encoding='utf-8')
         environment = {key: value for key, value in os.environ.items() if not key.startswith('PYTHON')}
         if 'PYTHONHOME' in os.environ:
             environment['PYTHONHOME'] = os.environ['PYTHONHOME']
@@ -715,6 +720,8 @@ def run_checks(usd: Path | str, model_directory: Path | str) -> dict[str, Any]:
         }
         if result.get('printOrientations'):
             summary['printOrientations'] = result['printOrientations']
+        if result.get('snapSummary'):
+            summary['snapSummary'] = result['snapSummary']
         if result.get('robotError'):
             summary['assemblyError'] = str(result['robotError'])[:400]
         return summary
@@ -793,13 +800,20 @@ def publish(
     metadata = read_robot(usd_text)
     require_separate_moving_parts(metadata['assembly'])
 
-    # Compute per-part print orientations for the revision receipt.
+    # Compute per-part print orientations for the revision receipt, keeping snap flexures flat when possible.
+    flexure_axes_by_part: dict[str, list[list[float]]] = {}
+    for flex in metadata['assembly'].get('manufacturing', {}).get('snapFlexures', ()):
+        pid = flex.get('part')
+        c_ax = flex.get('cantileverAxis')
+        if isinstance(pid, str) and isinstance(c_ax, (list, tuple)) and len(c_ax) == 3:
+            flexure_axes_by_part.setdefault(pid, []).append(list(c_ax))
     print_orientations = {
         mesh['name']: analyze_part_print_orientation(
             mesh['points_mm'],
             mesh['triangles'],
             overhang_degrees=45.0,
             brep_shape=shape,
+            flexure_axes=flexure_axes_by_part.get(mesh['name']),
         )
         for mesh, (_, _, shape) in zip(meshes, normalized)
     }

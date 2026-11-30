@@ -9,6 +9,7 @@ import { JSDOM } from 'jsdom'
 import { strFromU8, unzipSync } from 'three/addons/libs/fflate.module.js'
 import { printParts, arrangePrintParts, createPrintPreview, layoutIssues, evaluatePartOrientation } from '../viewer/viewport/print-layout.js'
 import { parsePrintLayout, printLayoutIdentity } from '../viewer/print-layout/state.js'
+import { resolvePrintProfile, DEFAULT_PRINTER_ID, DEFAULT_MATERIAL_ID } from '../printer/profile.js'
 import { readPrintLayout, savePrintLayout, registerPrintLayout } from '../viewer/print-layout/host.js'
 import { makePrint3mf } from '../viewer/print-layout/three-mf.js'
 import { PRINT_FACE_BYTES } from '../viewer/print-layout/plate-payload.js'
@@ -254,4 +255,40 @@ it('orients parts by flat bed-contact area and overhangs instead of blindly mini
   expect(flipped.score).toBeLessThan(upright.score)
   const capLayout = arrangePrintParts([capPart], { ...options, volume: { x: 100, y: 100, z: 100 } })
   expect(capLayout.parts[0]!.rotation[0]).toBe(180)
+})
+
+it('lays parts with Z-axis snap flexures flat in XY so prongs do not bend across layer lines', () => {
+  const root = new THREE.Group()
+  const clip = new THREE.Mesh(new THREE.BoxGeometry(16, 16, 14), new THREE.MeshStandardMaterial())
+  clip.name = 'clip'
+  root.add(clip)
+  const [part] = printParts({
+    root,
+    snapFlexures: [{ part: 'clip', mate: 'wall', recipe: 'snap_hook', kind: 'cantilever', cantileverAxis: [0, 0, 1] }],
+  })
+  const upright = evaluatePartOrientation(part, [0, 0, 0])
+  const flat = evaluatePartOrientation(part, [90, 0, 0])
+  expect(upright.flexurePenalty).toBeGreaterThan(0)
+  expect(flat.flexurePenalty).toBe(0)
+  expect(flat.score).toBeLessThan(upright.score)
+  const arranged = arrangePrintParts([part], { ...options, volume: { x: 100, y: 100, z: 100 } })
+  const rot = arranged.parts[0]!.rotation
+  // Standing [0,0,*] or [180,0,*] would keep cantileverAxis along Z; laying flat tilts X or Y by 90/270.
+  expect(rot[0] % 180 !== 0 || rot[1] % 180 !== 0).toBe(true)
+})
+
+it('resolves generic printer and material profiles defaulting to Bambu H2D and PLA', () => {
+  const def = resolvePrintProfile()
+  expect(def.version).toBe(1)
+  expect(def.printer.id).toBe(DEFAULT_PRINTER_ID)
+  expect(def.printer.nozzleMm).toBe(0.4)
+  expect(def.material.id).toBe(DEFAULT_MATERIAL_ID)
+  expect(def.material.maxStrain).toBe(0.02)
+  expect(def.assembly.maxSnapForceN).toBe(35)
+
+  const petg = resolvePrintProfile({ material: 'petg', nozzleMm: 0.6, maxSnapForceN: 40 })
+  expect(petg.material.id).toBe('PETG')
+  expect(petg.material.maxStrain).toBe(0.035)
+  expect(petg.printer.nozzleMm).toBe(0.6)
+  expect(petg.assembly.maxSnapForceN).toBe(40)
 })

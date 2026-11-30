@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { cadStatus } from './host.js'
+import { resolvePrintProfile } from '../printer/profile.js'
 import { validateUsd } from '../viewer/usd.js'
 import { validateRobotAssembly } from '../viewer/mechanics.js'
 import { runBullet } from '../bullet/runner.js'
@@ -42,7 +43,7 @@ export async function runValidationStage(config, input, signal, stage) {
     const request = join(directory, 'request.json')
     const mechanicsOutput = join(directory, 'mechanics.json')
     await writeFile(request, JSON.stringify({ input: path, output, transform: input.transform, volume: input.volume,
-      settings: config.validation, stage,
+      settings: config.validation, profile: resolvePrintProfile(config.printProfile), stage,
       ...(['all', 'fit'].includes(stage) ? { mechanicsOutput } : {}), ...(input.format === 'stl' ? { assembly: staticMetadata.assembly } : {}),
     }), { flag: 'wx', mode: 0o600 })
     const script = fileURLToPath(new URL('./validate.py', import.meta.url)).replace(`${sep}app.asar${sep}`, `${sep}app.asar.unpacked${sep}`)

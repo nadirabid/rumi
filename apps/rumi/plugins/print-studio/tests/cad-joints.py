@@ -303,7 +303,7 @@ def test_negative_cases(tmp: Path):
     K.start()
     base = K.box('Base', (60, 40, 24), (0, 0, 12))
     w = K.wheel('Wheel', (30, 0, 12), '+X', diameter=28, width=10)
-    res = K.snap_axle(base, w, (30, 0, 12), '+X', width=10, barb=1.0)
+    res = K.snap_axle(base, w, (30, 0, 12), '+X', width=10)
     bad_snap = [K.step_snap(w, (18, 0, 0), max_interference_mm=0.2, pull=(30, 0, 0), mate=base)]
     rec = K.publish(tmp / 'neg-bad-snap', [base, w], base, joints=[res], mode='separate', steps=bad_snap, check=False)
     mp = tmp / 'neg-bad-snap' / 'mech.json'
@@ -311,6 +311,42 @@ def test_negative_cases(tmp: Path):
     b_res = run_bullet(json.loads(mp.read_text()))
     codes = {c['code'] for c in b_res.get('checks', ())}
     assert b_res['status'] == 'needs_repair' and 'assembly_path_interference' in codes, f'tight snap limit should fail: {b_res}'
+
+    # 7b. Infeasible stiff PLA snaps (over-sized barb on short axle / tiny PLA ball socket) REJECTED loudly!
+    K.start(material='PLA')
+    base = K.box('Base', (60, 40, 24), (0, 0, 12))
+    w = K.wheel('Wheel', (30, 0, 12), '+X', diameter=28, width=10)
+    try:
+        K.snap_axle(base, w, (30, 0, 12), '+X', width=10, barb=1.0)
+    except ValueError as err:
+        assert 'PLA snap requires' in str(err)
+    else:
+        raise AssertionError('over-stiff PLA snap_axle was not rejected')
+
+    K.start(material='PLA')
+    b_sock = K.box2('Base', (-12, -12, -12), (12, 12, -1.5))
+    h_sock = K.box2('Head', (-8, -8, 10), (8, 8, 16))
+    try:
+        K.ball_socket(b_sock, h_sock, (0, 0, 0), '+Z', ball_diameter=7.0, stem_diameter=3.0, stem_length=11)
+    except ValueError as err:
+        assert 'cannot snap safely in PLA' in str(err)
+    else:
+        raise AssertionError('tiny PLA ball_socket was not rejected')
+
+    # 7c. Uniformly rescaling a jointed assembly in validation is REJECTED loudly!
+    K.start(material='PLA')
+    housing = K.box('Housing', (40, 40, 8), (0, 0, 0))
+    rotor = K.box('Rotor', (24, 24, 6), (0, 0, 12.5))
+    b_res_kit = K.bearing(housing, rotor, (0, 0, 0), '+Z', hub_diameter=12, housing_thickness=8, control='Rotor')
+    scaled_rec = K.publish(tmp / 'neg-scaled', [housing, rotor], housing, joints=[b_res_kit], mode='separate', check=False)
+    scaled_val = VALIDATE['validate']({
+        'input': scaled_rec['revisionUsd'],
+        'settings': VALIDATE_SETTINGS,
+        'stage': 'all',
+        'transform': {'scale': 0.7, 'rotate': {'x': 0, 'y': 0, 'z': 0}, 'position': {'x': 0, 'y': 0, 'z': 0}},
+    })
+    scaled_codes = {c['code'] for c in scaled_val['checks'] if c['count']}
+    assert 'scaled_jointed_assembly' in scaled_codes and scaled_val['status'] == 'needs_repair', f'scaled assembly should fail: {scaled_val}'
 
     # 8. Missing disassembly steps leave assemblySteps empty (unverified for acceptance).
     K.start()

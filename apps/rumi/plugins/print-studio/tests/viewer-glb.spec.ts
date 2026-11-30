@@ -17,6 +17,7 @@ import { runValidationStage } from '../cad/validation-runner.js'
 import { checkControlGeometry } from '../cad/control-geometry.js'
 import { normalizePlacement } from '../viewer/transform.js'
 import { normalizeShape, INITIAL_VALUES } from '../viewer/analog/spec.js'
+import { resolvePrintProfile } from '../printer/profile.js'
 
 function glb(extra = {}) {
   const positions = new Float32Array([0, 0, 0, 0.1, 0, 0, 0, 0.3, -0.2])
@@ -121,7 +122,11 @@ it('writes the project check settings only when CAD is ready', async () => {
     const ready = await status(process.execPath)
     expect(ready).toMatchObject({ status: 'ready', checks: join(root, '.rumi/print-checks.json') })
     expect(ready.execution).toContain('RUMI_CHECKS')
-    expect(JSON.parse(await readFile(ready.checks, 'utf8'))).toEqual({ version: 1, settings: validation })
+    expect(JSON.parse(await readFile(ready.checks, 'utf8'))).toEqual({
+      version: 1,
+      settings: validation,
+      profile: resolvePrintProfile(),
+    })
     expect(await readdir(join(root, '.rumi'))).toEqual(['print-checks.json'])
   } finally { await rm(root, { recursive: true, force: true }) }
 })

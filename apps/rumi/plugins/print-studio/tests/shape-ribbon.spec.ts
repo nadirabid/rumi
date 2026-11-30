@@ -227,6 +227,108 @@ describe('shape ribbon streaming analyzer', () => {
     expect(ribbon.read('sess-3')?.model).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1017-Fast')
     expect(ribbon.read('sess-3')?.cards[0]?.jointsRecipe).toBe('K.pin_hinge+K.dovetail_slide')
   })
+
+  it('locks only while selected, keeps regenerating when unselected, preserves cards on empty streams, supports back, and caches last 50 by name', async () => {
+    vi.useFakeTimers()
+    let callCount = 0
+    const streams = [
+      [
+        '{"show":true,"topic":"Axle cage"}\n',
+        '{"label":"Round Hoop","preset":"arch_handle","params":{"edgeStyle":"round"}}\n',
+        '{"label":"Double Hoop","preset":"u_handle","params":{"edgeStyle":"chamfered"}}\n',
+      ],
+      // Empty show:true stream must NOT erase or close existing cards.
+      ['{"show":true,"topic":"Broken"}\n'],
+      // Follow-up when unselected replaces cards and pushes the prior set onto history.
+      [
+        '{"show":true,"topic":"Racing wing"}\n',
+        '{"label":"Race Wing","preset":"spoiler_wing","params":{}}\n',
+      ],
+    ]
+    const ctx = {
+      llm: {
+        prepareCall: vi.fn(async cfg => ({
+          config: cfg,
+          stream: mockStream(streams[callCount++] ?? []),
+        })),
+      },
+    }
+    const ribbon = createShapeRibbon({ ctx, config: baseConfig })
+    ribbons.push(ribbon)
+
+    ribbon.ingestText('sess-lock', 'add a protective cage around the front axle')
+    await vi.runAllTimersAsync()
+    expect(callCount).toBe(1)
+    expect(ribbon.read('sess-lock')?.cards.map(c => c.label)).toEqual(['Round Hoop', 'Double Hoop'])
+
+    // Selecting card #2 locks live regeneration while continuing to type.
+    const secondId = ribbon.read('sess-lock')!.cards[1]!.id
+    ribbon.select('sess-lock', secondId)
+    ribbon.ingestText('sess-lock', 'put it around the front axle and make it thicker')
+    await vi.runAllTimersAsync()
+    expect(callCount).toBe(1)
+
+    // Deselect -> live typing resumes immediately! Empty show:true stream keeps existing cards intact.
+    ribbon.select('sess-lock', null)
+    ribbon.ingestText('sess-lock', 'make something sturdy protecting the bumper area')
+    await vi.runAllTimersAsync()
+    expect(callCount).toBe(2)
+    expect(ribbon.read('sess-lock')?.open).toBe(true)
+    expect(ribbon.read('sess-lock')?.cards.map(c => c.label)).toEqual(['Round Hoop', 'Double Hoop'])
+
+    // Next unselected refinement updates cards, enables back(), and keeps Double Hoop in the 50-piece cache.
+    ribbon.ingestText('sess-lock', 'actually switch to a tall racing spoiler instead')
+    await vi.runAllTimersAsync()
+    expect(callCount).toBe(3)
+    expect(ribbon.read('sess-lock')?.cards.map(c => c.label)).toEqual(['Race Wing'])
+    expect(ribbon.read('sess-lock')?.canGoBack).toBe(true)
+
+    // Name-matched lookup recovers Double Hoop's exact ops even after replacement.
+    expect(ribbon.lookupRecent('sess-lock', 'double hoop')?.ops?.op).toBe('sweep')
+    const matched = ribbon.agentSummary('sess-lock', 'actually build Double Hoop on the front')
+    expect(matched?.matchedRecentCards?.map(c => c.label)).toEqual(['Double Hoop'])
+    expect(matched?.matchedRecentCards?.[0]?.ops?.op).toBe('sweep')
+    expect(matched?.recentNames).toContain('Double Hoop')
+
+    // Back restores the previous card set.
+    const restored = ribbon.back('sess-lock')
+    expect(restored?.cards.map(c => c.label)).toEqual(['Round Hoop', 'Double Hoop'])
+    expect(restored?.canGoBack).toBe(false)
+
+    // Even after dismiss, querying a cached piece by name recovers its exact ops.
+    ribbon.dismiss('sess-lock')
+    expect(ribbon.agentSummary('sess-lock')).toBeNull()
+    const afterDismiss = ribbon.agentSummary('sess-lock', 'bring back Double Hoop')
+    expect(afterDismiss?.matchedRecentCards?.map(c => c.label)).toEqual(['Double Hoop'])
+  })
+
+  it('caps the per-session named card cache at 50 entries (LRU)', async () => {
+    vi.useFakeTimers()
+    let batch = 0
+    const ctx = {
+      llm: {
+        prepareCall: vi.fn(async cfg => {
+          const start = batch++ * 5
+          const lines = ['{"show":true,"topic":"Batch"}\n']
+          for (let i = 0; i < 5; i++) {
+            lines.push(`{"label":"Piece ${start + i + 1}","preset":"box_block","params":{}}\n`)
+          }
+          return { config: cfg, stream: mockStream(lines) }
+        }),
+      },
+    }
+    const ribbon = createShapeRibbon({ ctx, config: baseConfig })
+    ribbons.push(ribbon)
+
+    for (let i = 0; i < 12; i++) {
+      ribbon.ingestText('sess-lru', `generate completely new shape batch ${i + 1} please`)
+      await vi.runAllTimersAsync()
+    }
+    expect(ribbon.read('sess-lru')?.recentCount).toBe(50)
+    expect(ribbon.lookupRecent('sess-lru', 'Piece 1')).toBeNull()
+    expect(ribbon.lookupRecent('sess-lru', 'Piece 11')).not.toBeNull()
+    expect(ribbon.lookupRecent('sess-lru', 'Piece 60')).not.toBeNull()
+  })
 })
 
 describe('live-voice registry shape ribbon hooks', () => {

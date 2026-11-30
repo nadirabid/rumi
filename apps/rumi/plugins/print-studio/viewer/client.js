@@ -586,6 +586,7 @@ export function installViewer(ctx, React, primitives) {
           onSelect: cardId => { void runRibbon('select', { cardId }) },
           onVary: cardId => { void runRibbon('vary', { cardId }, true) },
           onUse: cardId => { void runRibbon('use', { cardId }, true) },
+          onBack: () => { void runRibbon('back', {}) },
           onDismiss: () => { void runRibbon('dismiss', {}) },
         })))
   }

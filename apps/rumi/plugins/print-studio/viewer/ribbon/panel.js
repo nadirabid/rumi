@@ -22,6 +22,15 @@ function prefersReducedMotion() {
 export function createShapeRibbonPanel(React, { Button, createRenderer = createRibbonRenderer }) {
   const h = React.createElement
 
+  function BackIcon() {
+    return h('svg', {
+      width: 11, height: 11, viewBox: '0 0 12 12', fill: 'none', 'aria-hidden': 'true',
+    }, h('path', {
+      d: 'M7.5 2.25L3.75 6L7.5 9.75',
+      stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round',
+    }))
+  }
+
   function CloseIcon() {
     return h('svg', {
       width: 11, height: 11, viewBox: '0 0 12 12', fill: 'none', 'aria-hidden': 'true',
@@ -31,7 +40,7 @@ export function createShapeRibbonPanel(React, { Button, createRenderer = createR
     }))
   }
 
-  return function ShapeRibbonPanel({ ribbon, working = false, busy = false, t, onSelect, onVary, onUse, onDismiss }) {
+  return function ShapeRibbonPanel({ ribbon, working = false, busy = false, t, onSelect, onVary, onUse, onBack, onDismiss }) {
     const [hoveredId, setHoveredId] = React.useState(null)
     const rendererRef = React.useRef(null)
     const canvasesRef = React.useRef(new Map())
@@ -139,12 +148,18 @@ export function createShapeRibbonPanel(React, { Button, createRenderer = createR
       onClick: () => onVary(selectedCard.id),
     }, t('ribbonMoreLike'))),
     h('div', { className: 'pv-ribbon-column' },
-      h('button', {
-        type: 'button', className: 'pv-ribbon-glass pv-ribbon-close',
-        'aria-label': t('ribbonDismiss'), title: t('ribbonDismiss'),
-        onClick: onDismiss,
-      }, h(CloseIcon)),
-      h('div', { className: 'pv-ribbon-glass pv-ribbon-tray' },
+      h('div', { className: 'pv-ribbon-top-controls' },
+        ribbon.canGoBack && onBack && h('button', {
+          type: 'button', className: 'pv-ribbon-glass pv-ribbon-icon-btn pv-ribbon-back',
+          'aria-label': t('ribbonBack'), title: t('ribbonBack'),
+          onClick: onBack,
+        }, h(BackIcon)),
+        h('button', {
+          type: 'button', className: 'pv-ribbon-glass pv-ribbon-icon-btn pv-ribbon-close',
+          'aria-label': t('ribbonDismiss'), title: t('ribbonDismiss'),
+          onClick: onDismiss,
+        }, h(CloseIcon))),
+      h('div', { className: 'pv-ribbon-tray' },
         h('div', {
           className: 'pv-ribbon-track',
           role: 'listbox',
@@ -157,7 +172,7 @@ export function createShapeRibbonPanel(React, { Button, createRenderer = createR
           return h('button', {
             key: card.id,
             type: 'button',
-            className: 'pv-ribbon-card',
+            className: 'pv-ribbon-glass pv-ribbon-card',
             role: 'option',
             'aria-selected': isSelected,
             'aria-pressed': isSelected,
@@ -177,7 +192,7 @@ export function createShapeRibbonPanel(React, { Button, createRenderer = createR
         }),
         Array.from({ length: skeletonCount }, (_, idx) => h('div', {
           key: `skeleton-${idx}`,
-          className: 'pv-ribbon-skeleton',
+          className: 'pv-ribbon-glass pv-ribbon-skeleton',
           'aria-hidden': 'true',
         }))))))
   }

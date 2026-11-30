@@ -3,10 +3,19 @@
  * options using the fastest configured model route (defaulting to gpt-6.2-sol ultrafast).
  */
 import { CATALOG_PROMPT_SUMMARY, expandPieceSpec, normalizeRibbonCard } from './catalog.js'
+import {
+  buildFallbackMounts,
+  compactRegionsForPrompt,
+  createCustomSurfaceMount,
+  formatConfirmedPlacement,
+  normalizeCardMounts,
+  normalizeMountCandidate,
+} from './placement.js'
 
 const MAX_SESSIONS = 8
 const MAX_RECENT_CARDS = 50
 const MAX_HISTORY = 5
+const MAX_MOUNTS = 4
 const FALLBACK_ERROR_CODES = new Set([
   'MISSING_CREDENTIAL',
   'INVALID_CREDENTIAL',
@@ -32,28 +41,37 @@ const RIBBON_SYSTEM_PROMPT = [
   '  {"show":true,"topic":"2-4 word topic"}',
   'Use {"show":false} ONLY for greetings, pure color/painting requests, undo/delete, print checks, or fragments with no shape/part intent.',
   '',
-  'When show is true, emit 4–5 lines (never more than maxCards), each describing one 3D piece:',
-  'Catalog pick (preferred when a piece fits — fastest & cleanest):',
-  '  {"label":"Short Name","note":"brief cue","preset":"<catalog_id>","params":{...}}',
-  'Custom CAD shape (when the child describes a form outside the catalog):',
-  '  {"label":"Short Name","note":"brief cue","op":"revolve|sweep|loft|extrude|compose",...}',
+  'When show is true, emit 4–5 lines (never more than maxCards).',
+  'COUPLED (MOUNT + MESH) CARD CONTRACT: whenever `surfaces` or `regions` are present in the input, EVERY card line MUST decide its mounting location AND its mesh together in the SAME JSON object — put `"mount"` FIRST inside each card object, followed immediately by its geometry built for that exact mount:',
+  '  {"label":"Short Name","note":"brief cue","mount":{"label":"2-4 word wall spot","surfaceId":"<exact id from surfaces>","targetRegionId":"<optional reached/protected id from regions>","relation":"project_around|flush_on|mirror_pair|wrap_over|in_front|behind|on_top|under|flush_side","anchorPattern":"4_corners|2_sides|2_vertical|center","clearanceMm":3,"alternates":[{"surfaceId":"<optional alternate rigid surface id>","label":"alt spot"}]},"space":"mount_mm","op":"compose|sweep|loft|extrude|revolve",...}',
+  'Or, ONLY when a single standard catalog part genuinely matches the request (e.g., a gear, hinge, dome, collar, wheel, or simple single-bar handle), you may emit a catalog preset with its mount:',
+  '  {"label":"Short Name","note":"brief cue","mount":{...},"preset":"<catalog_id>","params":{...}}',
+  'Never force-fit a single-bar handle or flat washer ring when the user asks for a multi-beam frame, exoskeleton, cage, truss, enclosure, canopy, rack, or custom structural form — compose the real 3D structure directly in `space:"mount_mm"`.',
   '',
-  'Visual disambiguation rule: when speech is geometrically ambiguous, make the 4–5 cards deliberately span the key interpretations:',
-  '- flat along a wall (mountPlane:"flat") vs sticking out perpendicular (mountPlane:"outward")',
-  '- solid vs hollow/open loop (fill:"solid"|"hollow")',
-  '- round vs chamfered/"Minecraft-ish" vs blocky (edgeStyle:"round"|"chamfered"|"blocky")',
-  '- orientation & opening direction (invert:true|false, hingeEdge:"top"|"side"|"bottom", flush vs external hinge)',
+  'Structural mounting rules (domain-general):',
+  '- Never attach a part onto a `moving:true` sub-part or leave it floating in air. Always choose `mount.surfaceId` from `surfaces` — a rigid planar wall or deck on the fixed body where the part’s base or legs physically attach.',
+  '- Separate attachment from reach: when a part wraps around, shields, houses, or spans over another region (especially a moving part), pick `mount.surfaceId` as a rigid wall/deck facing or bordering that region, set `mount.targetRegionId` to the reached/protected region, set `relation:"project_around"`, and pick `anchorPattern:"4_corners"` for four-point frames/enclosures, `"2_sides"` or `"2_vertical"` for two-point arches/rails, or `"center"` for single-point attachments.',
+  '- Different cards may target DIFFERENT rigid surfaces or anchor patterns when multiple valid structural interpretations exist (e.g., one option anchored at 4 corners of a vertical wall, another anchored to an adjacent deck, another as a 2-side arched frame). Include 1–2 plausible `"alternates"` surfaces on each card’s `mount` when appropriate.',
+  '- Include nearby `moving:true` regionIds in `mount.clearMoving` and keep `clearanceMm >= 3` when spanning near moving parts.',
   '',
-  'If visibleCards or selectedCard are present and the user refines them ("like #2, wider", "more blocky", or a vary request), generate 4–5 focused variations around that piece.',
+  'Mount-local millimetre coordinate frame (`"space":"mount_mm"`):',
+  '- Origin `(0, 0, 0)` is the center of `mount.surfaceId` (`size: [W, H]` mm).',
+  '- `X` runs across the surface width (`-W/2` to `+W/2` mm). Use `"mirror":"x"` on symmetric left/right beams so half the children describe the full symmetric structure cleanly.',
+  '- `+Y` projects OUTWARD from the mounting surface (`y = 0` is flush against the wall; `y > 0` extends outward in mm; `y < 0` cuts into the wall). Anchor mounting roots right at `y = 0` (e.g., at `x ≈ ±(W/2 - 3), z ≈ ±(H/2 - 3)` for `4_corners`).',
+  '- `Z` runs along the surface height (`-H/2` to `+H/2` mm, +Z is up on walls).',
+  '- Use each surface’s `inFront` list directly: every `inFront` box `{id, x:[min,max], y:[min,max], z:[min,max], moving?}` is ALREADY expressed in that exact `(X, Y, Z)` mount_mm frame. Size frames/guards to clear `moving:true` boxes by `>= clearanceMm` and use realistic 3D-printable beam/wall radii (`rStart` typically `1.8`–`3.0` mm on small/medium models; `smooth:false` for crisp straight structural beams, `smooth:true` for curved roll bars).',
   '',
-  'Custom op fields (unit preview space roughly [-1, 1], Z up):',
+  'Visual disambiguation rule: make the 4–5 cards deliberately distinct in silhouette, structural layout, edge style (`round` vs `chamfered`/`oct` vs `blocky`/`rect`), solid vs open beam/hollow, or mounting layout.',
+  'If visibleCards or selectedCard are present and the user refines them ("like #2, wider", "more blocky", or a vary request), generate 4–5 focused variations around that piece in the same mount frame.',
+  '',
+  'Custom op fields (use `space:"mount_mm"` in millimetres when `mount.surfaceId` is set; omit `space` for unit-space [-1, 1] scratch shapes when no model is loaded):',
   '- revolve: profile:[[r,z],...], arcDeg?(20..360)',
-  '- sweep: path:[[x,y,z],...], rStart, rEnd?, section?("circle"|"oval"|"rect"|"oct"|"hex"), smooth?, hollow?, mountWall?("flat"|"outward")',
+  '- sweep: path:[[x,y,z],...], rStart, rEnd?, section?("circle"|"oval"|"rect"|"oct"|"hex"), smooth?(bool), hollow?(bool)',
   '- loft: sections:[{z,shape:"circle"|"oval"|"rect"|"rounded_rect"|"chamfer_rect"|"airfoil"|"poly",rx,ry,x?,y?,rotDeg?},...]',
-  '- extrude: points:[[x,y],...], depth, bevel?, axis?("z"|"y"|"x"), mountWall?("flat"|"outward")',
-  '- compose: children:[...], pos?, rot?, repeat?:{count,axis}, mirror?("x"|"y"|"z"), role?("cutout")',
+  '- extrude: points:[[x,y],...], depth, bevel?, axis?("z"|"y"|"x")',
+  '- compose: children:[...] (up to 32), pos?, rot?, repeat?:{count,axis}, mirror?("x"|"y"|"z"), role?("cutout")',
   '',
-  'Catalog IDs (universal modifiers: edgeStyle:"round"|"chamfered"|"blocky", fill:"solid"|"hollow", mountPlane:"flat"|"outward"):',
+  'Optional catalog IDs (universal modifiers: edgeStyle:"round"|"chamfered"|"blocky", fill:"solid"|"hollow", mountPlane:"flat"|"outward"):',
   CATALOG_PROMPT_SUMMARY,
 ].join('\n')
 
@@ -140,6 +158,7 @@ export function createShapeRibbon({
   onChange = () => {},
   onSettled = () => {},
   onSelect = () => {},
+  onMount = () => {},
   diagnostics = null,
 }) {
   const resolveLlm = () => (typeof getLlm === 'function' ? getLlm() : ctx?.llm ?? null)
@@ -159,6 +178,9 @@ export function createShapeRibbon({
       topic: '',
       cards: [],
       selectedId: null,
+      mounts: [],
+      selectedMountId: null,
+      customMount: null,
       generation: 0,
       latencyMs: null,
       model: null,
@@ -178,6 +200,36 @@ export function createShapeRibbon({
     return entry
   }
 
+  function activeCardFor(entry) {
+    if (!entry?.cards?.length) return null
+    if (entry.selectedId) {
+      const picked = entry.cards.find(c => c.id === entry.selectedId)
+      if (picked) return picked
+    }
+    return entry.cards[0] ?? null
+  }
+
+  function allMountsFor(entry) {
+    if (!entry) return []
+    const card = activeCardFor(entry)
+    const base = card?.mounts?.length ? card.mounts : entry.mounts
+    const list = [...base]
+    if (entry.customMount) list.push(entry.customMount)
+    return list
+  }
+
+  function activeMountFor(entry) {
+    const list = allMountsFor(entry)
+    if (!list.length) return null
+    const selectedCard = entry.selectedId ? entry.cards.find(c => c.id === entry.selectedId) : null
+    const preferredId = entry.selectedMountId ?? selectedCard?.selectedMountId ?? selectedCard?.mount?.id ?? null
+    if (preferredId) {
+      const found = list.find(item => item.id === preferredId)
+      if (found) return found
+    }
+    return list.find(item => item.recommended) ?? list[0]
+  }
+
   function cancelWork(entry) {
     if (!entry) return
     clearTimeout(entry.timer)
@@ -186,20 +238,64 @@ export function createShapeRibbon({
     entry.inFlight = null
   }
 
+  function serializeMount(mount) {
+    return {
+      id: mount.id,
+      label: mount.label,
+      ...(mount.note ? { note: mount.note } : {}),
+      ...(mount.surfaceId ? { surfaceId: mount.surfaceId, mesh: mount.mesh, faceId: mount.faceId } : {}),
+      regionId: mount.regionId,
+      regionName: mount.regionName,
+      relation: mount.relation,
+      anchorPattern: mount.anchorPattern ?? 'center',
+      anchorPointsMm: mount.anchorPointsMm ?? [mount.anchorMm],
+      recommended: Boolean(mount.recommended),
+      isCustom: Boolean(mount.isCustom),
+      anchorMm: mount.anchorMm,
+      centerMm: mount.centerMm,
+      sizeMm: mount.sizeMm,
+      ...(mount.footprintMm ? { footprintMm: mount.footprintMm } : {}),
+      ...(Number.isFinite(mount.reachDepthMm) ? { reachDepthMm: mount.reachDepthMm } : {}),
+      targetSpanMm: mount.targetSpanMm,
+      rotationDeg: mount.rotationDeg,
+      normal: mount.normal,
+      ...(mount.uAxis ? { uAxis: mount.uAxis, vAxis: mount.vAxis } : {}),
+      clearanceMm: mount.clearanceMm,
+      mirrorX: Boolean(mount.mirrorX),
+      mirrorAxisX: mount.mirrorAxisX,
+      clearMoving: mount.clearMoving ?? [],
+    }
+  }
+
   function browserSnapshot(entry) {
     if (!entry || (!entry.open && !entry.streaming)) return null
+    const mounts = allMountsFor(entry)
+    const active = activeMountFor(entry)
     return {
       open: entry.open,
       streaming: entry.streaming,
       topic: entry.topic,
       generation: entry.generation,
       selectedId: entry.selectedId,
+      selectedMountId: active?.id ?? null,
+      mounts: mounts.map(serializeMount),
       canGoBack: entry.history.length > 0,
       recentCount: entry.recent.size,
       latencyMs: entry.latencyMs,
       model: entry.model,
-      cards: entry.cards.map(({ index, id, label, note, kind, family, jointsRecipe, spec }) => ({
-        index, id, label, ...(note ? { note } : {}), kind, family, ...(jointsRecipe ? { jointsRecipe } : {}), spec,
+      cards: entry.cards.map(({ index, id, label, note, kind, family, jointsRecipe, spec, ops, mount, mounts: cardMounts }) => ({
+        index,
+        id,
+        label,
+        ...(note ? { note } : {}),
+        kind,
+        family,
+        ...(jointsRecipe ? { jointsRecipe } : {}),
+        ...(ops?.space === 'mount_mm' ? { space: 'mount_mm' } : {}),
+        ...(mount?.id ? { mountId: mount.id } : {}),
+        ...(mount?.surfaceId ? { primarySurfaceId: mount.surfaceId } : {}),
+        ...(cardMounts?.length ? { mounts: cardMounts.map(serializeMount) } : {}),
+        spec,
       })),
     }
   }
@@ -213,7 +309,7 @@ export function createShapeRibbon({
     return routes
   }
 
-  async function runStream(sessionId, payload, { forceShow = false } = {}) {
+  async function runStream(sessionId, payload, { forceShow = false, regionSummaries = null, preserveMounts = false } = {}) {
     const llm = resolveLlm()
     if (closed || !config.enabled || !llm) return
     const entry = stateFor(sessionId)
@@ -259,9 +355,18 @@ export function createShapeRibbon({
           let committed = false
           let generation = entry.generation
           const previousSnapshot = entry.open && entry.cards.length > 0
-            ? { topic: entry.topic, cards: entry.cards, selectedId: entry.selectedId }
+            ? {
+              topic: entry.topic,
+              cards: entry.cards,
+              selectedId: entry.selectedId,
+              mounts: entry.mounts,
+              selectedMountId: entry.selectedMountId,
+              customMount: entry.customMount,
+            }
             : null
           const collected = []
+          const collectedMounts = []
+          const seenMountKeys = new Set()
 
           const commitFirstCard = () => {
             if (committed) return
@@ -275,6 +380,11 @@ export function createShapeRibbon({
             entry.streaming = true
             entry.topic = pendingTopic
             entry.selectedId = null
+            if (!preserveMounts) {
+              entry.mounts = []
+              entry.selectedMountId = null
+              entry.customMount = null
+            }
             entry.model = route.model
           }
 
@@ -302,8 +412,31 @@ export function createShapeRibbon({
                 entry.topic = pendingTopic
                 entry.cards = []
                 entry.selectedId = null
+                if (!preserveMounts) {
+                  entry.mounts = []
+                  entry.selectedMountId = null
+                  entry.customMount = null
+                }
                 entry.model = route.model
                 entry.latencyMs = firstLineMs
+                onChange(sessionId)
+              }
+              return
+            }
+            if (parsed.mount === true || ((typeof parsed.surfaceId === 'string' || typeof parsed.regionId === 'string') && typeof parsed.relation === 'string' && !parsed.preset && !parsed.op)) {
+              if (!shouldShow || preserveMounts || collectedMounts.length >= MAX_MOUNTS || !regionSummaries) return
+              const mount = normalizeMountCandidate(parsed, collectedMounts.length + 1, regionSummaries)
+              if (!mount) return
+              const dedupeKey = mount.surfaceId ? `surface:${mount.surfaceId}` : `${mount.regionId}:${mount.relation}`
+              if (seenMountKeys.has(dedupeKey)) return
+              seenMountKeys.add(dedupeKey)
+              collectedMounts.push(mount)
+              if (committed && entry.generation === generation) {
+                entry.mounts = [...collectedMounts]
+                const recommended = entry.mounts.find(item => item.recommended) ?? entry.mounts[0]
+                if (!entry.selectedMountId || !entry.mounts.some(item => item.id === entry.selectedMountId)) {
+                  entry.selectedMountId = recommended?.id ?? null
+                }
                 onChange(sessionId)
               }
               return
@@ -326,12 +459,27 @@ export function createShapeRibbon({
             const ops = expandPieceSpec(card.spec)
             if (!ops) return
             card.ops = ops
+            if (parsed.mount && typeof parsed.mount === 'object' && regionSummaries) {
+              const resolved = normalizeCardMounts(parsed.mount, card.index, regionSummaries)
+              if (resolved) {
+                card.mount = resolved.primary
+                card.mounts = resolved.mounts
+                card.selectedMountId = resolved.primary.id
+              }
+            }
             if (firstCardMs === null) firstCardMs = Math.round(performance.now() - startedAt)
             commitFirstCard()
             collected.push(card)
             rememberCard(entry, card)
             if (entry.generation === generation) {
               entry.cards = [...collected]
+              if (!preserveMounts && collectedMounts.length > 0) {
+                entry.mounts = [...collectedMounts]
+                const recommended = entry.mounts.find(item => item.recommended) ?? entry.mounts[0]
+                if (!entry.selectedMountId) entry.selectedMountId = recommended?.id ?? null
+              } else if (!preserveMounts && !entry.selectedMountId && card.mount) {
+                entry.selectedMountId = card.mount.id
+              }
               entry.latencyMs = Math.round(performance.now() - startedAt)
               onChange(sessionId)
             }
@@ -354,15 +502,25 @@ export function createShapeRibbon({
           const totalMs = Math.round(performance.now() - startedAt)
           if (entry.inFlight === controller) entry.inFlight = null
           if (shouldShow && committed && entry.generation === generation) {
+            const anyCardHasMounts = entry.cards.some(c => c.mounts?.length > 0)
+            const anyCardMissingMounts = entry.cards.some(c => !c.mounts?.length)
+            if (!preserveMounts && entry.mounts.length === 0 && (!anyCardHasMounts || anyCardMissingMounts) && regionSummaries?.regions?.length) {
+              const fallbackMounts = buildFallbackMounts(payload.utterance ?? payload.topicHint ?? '', regionSummaries)
+              if (fallbackMounts.length) {
+                entry.mounts = fallbackMounts
+                if (!entry.selectedMountId && !anyCardHasMounts) entry.selectedMountId = fallbackMounts[0].id
+              }
+            }
             entry.streaming = false
             entry.latencyMs = totalMs
             if (entry.cards.length === 0) entry.open = false
             onChange(sessionId)
             if (entry.open && entry.cards.length > 0) onSettled(sessionId, browserSnapshot(entry))
           }
+          const resolvedMountCount = allMountsFor(entry).length
           diagnostics?.record(sessionId, 'ribbon.completed', {
             provider: route.provider, model: route.model, show: shouldShow,
-            cardCount: collected.length, firstLineMs, firstCardMs, totalMs,
+            cardCount: collected.length, mountCount: resolvedMountCount, firstLineMs, firstCardMs, totalMs,
           })
           return
         } catch (error) {
@@ -404,6 +562,7 @@ export function createShapeRibbon({
     // Lock live auto-regeneration while a card is explicitly selected.
     if (entry.open && entry.selectedId !== null) return
 
+    const compactSpatial = compactRegionsForPrompt(context.regionSummaries ?? null)
     const buildPayload = () => ({
       mode: 'live',
       source,
@@ -411,7 +570,12 @@ export function createShapeRibbon({
       utterance: trimmed.slice(-800),
       ...(context.modelName ? { modelName: context.modelName } : {}),
       ...(context.dimensionsMm ? { dimensionsMm: context.dimensionsMm } : {}),
-      ...(context.regionNames?.length ? { regionNames: context.regionNames.slice(0, 16) } : {}),
+      ...(compactSpatial ? {
+        boundsMm: compactSpatial.boundsMm,
+        ...(compactSpatial.frontAxis ? { frontAxis: compactSpatial.frontAxis } : {}),
+        ...(compactSpatial.surfaces?.length ? { surfaces: compactSpatial.surfaces } : {}),
+        regions: compactSpatial.regions,
+      } : context.regionNames?.length ? { regionNames: context.regionNames } : {}),
       ...(entry.open && entry.cards.length ? {
         visibleCards: entry.cards.map(c => ({ index: c.index, label: c.label, spec: c.spec })),
         ...(entry.selectedId ? { selectedCard: entry.cards.find(c => c.id === entry.selectedId)?.spec ?? null } : {}),
@@ -425,7 +589,7 @@ export function createShapeRibbon({
     if (wordDelta >= config.wordStride && !entry.inFlight) {
       entry.lastText = trimmed
       entry.lastWordCount = words
-      void runStream(sessionId, buildPayload())
+      void runStream(sessionId, buildPayload(), { regionSummaries: context.regionSummaries ?? null })
       return
     }
     entry.timer = setTimeout(() => {
@@ -433,7 +597,7 @@ export function createShapeRibbon({
       if (closed) return
       entry.lastText = trimmed
       entry.lastWordCount = words
-      void runStream(sessionId, buildPayload())
+      void runStream(sessionId, buildPayload(), { regionSummaries: context.regionSummaries ?? null })
     }, config.debounceMs)
     entry.timer.unref?.()
   }
@@ -447,15 +611,53 @@ export function createShapeRibbon({
       if (!entry || !entry.open) return null
       const card = cardId === null ? null : entry.cards.find(c => c.id === cardId)
       if (cardId !== null && !card) return null
-      entry.selectedId = entry.selectedId === cardId ? null : cardId
+      const nextId = entry.selectedId === cardId ? null : cardId
+      const switchedCard = nextId !== entry.selectedId
+      entry.selectedId = nextId
       if (entry.selectedId !== null) {
         cancelWork(entry)
         entry.streaming = false
+        if (switchedCard) {
+          entry.customMount = null
+          if (card?.mounts?.length) {
+            entry.selectedMountId = card.selectedMountId ?? card.mount?.id ?? card.mounts[0].id
+          }
+        }
       }
       const snap = browserSnapshot(entry)
       onChange(sessionId)
       const picked = entry.cards.find(c => c.id === entry.selectedId) ?? null
-      onSelect(sessionId, picked, snap)
+      onSelect(sessionId, picked, snap, activeMountFor(entry))
+      return snap
+    },
+    /** Lock one of the suggested placement mounts or a custom clicked surface mount. */
+    selectMount(sessionId, mountId) {
+      const entry = sessions.get(sessionId)
+      if (!entry || !entry.open) return null
+      const mounts = allMountsFor(entry)
+      const picked = mounts.find(item => item.id === mountId)
+      if (!picked) return null
+      entry.selectedMountId = picked.id
+      const selectedCard = entry.selectedId ? entry.cards.find(c => c.id === entry.selectedId) : null
+      if (selectedCard) selectedCard.selectedMountId = picked.id
+      const snap = browserSnapshot(entry)
+      onChange(sessionId)
+      onMount(sessionId, picked, snap)
+      return snap
+    },
+    /** Drop and lock a custom placement mount orb directly on a clicked 3D model surface. */
+    setCustomMount(sessionId, rawCustom, context = {}) {
+      const entry = sessions.get(sessionId)
+      if (!entry || !entry.open) return null
+      const custom = createCustomSurfaceMount(rawCustom, context.regionSummaries ?? null)
+      if (!custom) return null
+      entry.customMount = custom
+      entry.selectedMountId = custom.id
+      const selectedCard = entry.selectedId ? entry.cards.find(c => c.id === entry.selectedId) : null
+      if (selectedCard) selectedCard.selectedMountId = custom.id
+      const snap = browserSnapshot(entry)
+      onChange(sessionId)
+      onMount(sessionId, custom, snap)
       return snap
     },
     /** Restore the previous card set from the ribbon's short session history stack. */
@@ -469,6 +671,9 @@ export function createShapeRibbon({
       entry.streaming = false
       entry.topic = previous.topic
       entry.cards = previous.cards
+      entry.mounts = previous.mounts ?? []
+      entry.selectedMountId = previous.selectedMountId ?? null
+      entry.customMount = previous.customMount ?? null
       entry.selectedId = null
       onChange(sessionId)
       return browserSnapshot(entry)
@@ -486,15 +691,33 @@ export function createShapeRibbon({
       const entry = sessions.get(sessionId)
       const card = entry?.cards.find(c => c.id === cardId)
       if (!card) return false
+      const currentMount = activeMountFor(entry)
+      const hasExistingMounts = entry.mounts.length > 0 || Boolean(entry.customMount) || Boolean(card.mounts?.length)
+      const compactSpatial = compactRegionsForPrompt(context.regionSummaries ?? null)
       const payload = {
         mode: 'vary',
         maxCards: config.maxCards,
         topicHint: `Like ${card.label}`,
         instruction: `Generate ${config.maxCards} distinct geometric variations around this chosen piece (varying proportions, edgeStyle, fill, curvature, orientation, or details).`,
-        selectedCard: { label: card.label, kind: card.kind, spec: card.spec },
+        selectedCard: {
+          label: card.label,
+          kind: card.kind,
+          ...(currentMount ? { mount: formatConfirmedPlacement(currentMount) } : {}),
+          spec: card.spec,
+        },
         ...(context.modelName ? { modelName: context.modelName } : {}),
+        ...(compactSpatial ? {
+          boundsMm: compactSpatial.boundsMm,
+          ...(compactSpatial.frontAxis ? { frontAxis: compactSpatial.frontAxis } : {}),
+          ...(compactSpatial.surfaces?.length ? { surfaces: compactSpatial.surfaces } : {}),
+          regions: compactSpatial.regions,
+        } : {}),
       }
-      void runStream(sessionId, payload, { forceShow: true })
+      void runStream(sessionId, payload, {
+        forceShow: true,
+        regionSummaries: context.regionSummaries ?? null,
+        preserveMounts: hasExistingMounts,
+      })
       return true
     },
     /** Close and clear the active ribbon for a session. */
@@ -508,6 +731,9 @@ export function createShapeRibbon({
       entry.topic = ''
       entry.cards = []
       entry.selectedId = null
+      entry.mounts = []
+      entry.selectedMountId = null
+      entry.customMount = null
       entry.history = []
       entry.lastText = ''
       entry.lastWordCount = 0
@@ -518,7 +744,7 @@ export function createShapeRibbon({
     read(sessionId) {
       return browserSnapshot(sessions.get(sessionId))
     },
-    /** Read full agent-facing ribbon state (including canonical `ops` for visible and name-matched cached pieces). */
+    /** Read full agent-facing ribbon state (including canonical `ops`, locked placement, and cached pieces). */
     agentSummary(sessionId, queryText = '') {
       const entry = sessions.get(sessionId)
       if (!entry) return null
@@ -527,6 +753,8 @@ export function createShapeRibbon({
       const matchedRecentCards = matchRecentCards(entry, queryText, visibleKeys)
       if (!isOpen && matchedRecentCards.length === 0) return null
       const selected = isOpen ? (entry.cards.find(c => c.id === entry.selectedId) ?? null) : null
+      const activeMount = isOpen ? activeMountFor(entry) : null
+      const candidateMounts = isOpen ? allMountsFor(entry).map(formatConfirmedPlacement).filter(Boolean) : []
       const recentNames = [...entry.recent.values()].reverse().map(c => c.label)
       return {
         ...(isOpen ? {
@@ -534,11 +762,15 @@ export function createShapeRibbon({
           selectedCard: selected ? {
             index: selected.index, label: selected.label, note: selected.note ?? null,
             kind: selected.kind, ...(selected.jointsRecipe ? { jointsRecipe: selected.jointsRecipe } : {}),
+            ...(selected.mount ? { placement: formatConfirmedPlacement(selected.mount) } : {}),
             spec: selected.spec, ops: selected.ops,
           } : null,
+          ...(activeMount ? { selectedPlacement: formatConfirmedPlacement(activeMount) } : {}),
+          ...(candidateMounts.length ? { candidateMounts } : {}),
           visibleCards: entry.cards.map(c => ({
             index: c.index, label: c.label, ...(c.note ? { note: c.note } : {}),
             kind: c.kind, ...(c.jointsRecipe ? { jointsRecipe: c.jointsRecipe } : {}),
+            ...(c.mount ? { placement: formatConfirmedPlacement(c.mount) } : {}),
             spec: c.spec, ops: c.ops,
           })),
         } : {}),

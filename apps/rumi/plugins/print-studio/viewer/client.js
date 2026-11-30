@@ -9,6 +9,7 @@ import { printLayoutIdentity } from './print-layout/state.js'
 import { createPrintLayoutPanel } from './print-layout/panel.js'
 import { createModelSelector } from './model-selector.js'
 import { createShapeRibbonPanel } from './ribbon/panel.js'
+import { createRibbonMountLabel } from './ribbon/mounts.js'
 import { createAnalogPanel } from './analog/controls.js'
 import { createMovementControls } from './movement-controls.js'
 import { parseStl } from './stl.js'
@@ -61,6 +62,7 @@ export function installViewer(ctx, React, primitives) {
   const ModelSelector = createModelSelector(React, Button)
   const PrintLayoutPanel = createPrintLayoutPanel(React, primitives)
   const ShapeRibbonPanel = createShapeRibbonPanel(React, primitives)
+  const RibbonMountLabel = createRibbonMountLabel(React)
   const t = ctx.locale.bind(NS)
 
   ctx.effect(() => ctx.locale.register(NS, { en, zh }), 'print viewer: copy')
@@ -116,11 +118,12 @@ export function installViewer(ctx, React, primitives) {
   }, 'print viewer: composer draft shape ribbon')
 
   /** The canvas and its three.js adapter; mounted only while the scene has objects. */
-  function Stage({ view, activity = 'idle', ribbon = null, onPrintActive = () => {}, t }) {
+  function Stage({ view, activity = 'idle', ribbon = null, hoveredRibbonCardId = null, onPrintActive = () => {}, onSelectMount = () => {}, onCustomMount = () => {}, t }) {
     const holder = React.useRef(null)
     const regionMarker = React.useRef(null)
     const projectedRegion = React.useRef(null)
     const [label, setLabel] = React.useState(null)
+    const [hoveredMountId, setHoveredMountId] = React.useState(null)
     const viewport = React.useRef(null)
     const designReady = React.useRef(Promise.resolve(null))
     const viewportError = React.useRef(null)
@@ -233,12 +236,58 @@ export function installViewer(ctx, React, primitives) {
       return () => onPrintActive(false)
     }, [printState?.active, onPrintActive])
 
-    const selectedRibbonCard = ribbon?.open && !working && !printState?.active && !view?.design?.analog
+    const ribbonInteractive = Boolean(ribbon?.open && !working && !printState?.active && !view?.design?.analog)
+    const selectedRibbonCard = ribbonInteractive
       ? (ribbon.cards?.find(card => card.id === ribbon.selectedId) ?? null)
       : null
+    const hoveredRibbonCard = ribbonInteractive && hoveredRibbonCardId
+      ? (ribbon.cards?.find(card => card.id === hoveredRibbonCardId) ?? null)
+      : null
+    const activeRibbonCard = hoveredRibbonCard ?? selectedRibbonCard
+    const hoveringDifferentCard = Boolean(hoveredRibbonCard && hoveredRibbonCard.id !== selectedRibbonCard?.id)
+    const ribbonMounts = activeRibbonCard
+      ? (hoveringDifferentCard
+        ? (hoveredRibbonCard.mounts?.length ? hoveredRibbonCard.mounts : (ribbon?.mounts ?? []))
+        : (ribbon?.mounts ?? []))
+      : []
+    const selectedMountId = activeRibbonCard
+      ? (hoveringDifferentCard
+        ? (hoveredRibbonCard.mountId ?? ribbonMounts.find(mount => mount.recommended)?.id ?? ribbonMounts[0]?.id ?? null)
+        : (ribbon?.selectedMountId ?? null))
+      : null
+    const previewMount = activeRibbonCard
+      ? ((!hoveringDifferentCard && hoveredMountId ? ribbonMounts.find(mount => mount.id === hoveredMountId) : null)
+        ?? ribbonMounts.find(mount => mount.id === selectedMountId)
+        ?? ribbonMounts[0]
+        ?? null)
+      : null
+
     React.useEffect(() => {
-      viewport.current?.setRibbonGhost?.(selectedRibbonCard?.spec ?? null)
-    }, [selectedRibbonCard?.id, ribbon?.generation, view?.design?.url, working, printState?.active, Boolean(view?.design?.analog)])
+      if (!selectedRibbonCard) setHoveredMountId(null)
+    }, [selectedRibbonCard?.id, ribbon?.generation])
+
+    React.useEffect(() => {
+      viewport.current?.setRibbonGhost?.(activeRibbonCard?.spec ?? null, previewMount)
+    }, [
+      activeRibbonCard?.id, previewMount?.id, JSON.stringify(previewMount?.anchorMm ?? null),
+      ribbon?.generation, view?.design?.url, working, printState?.active, Boolean(view?.design?.analog),
+    ])
+
+    React.useEffect(() => {
+      viewport.current?.setRibbonMounts?.(ribbonMounts, selectedMountId)
+    }, [
+      activeRibbonCard?.id, selectedMountId, JSON.stringify(ribbonMounts.map(m => [m.id, m.anchorMm])),
+      ribbon?.generation, view?.design?.url, working, printState?.active, Boolean(view?.design?.analog),
+    ])
+
+    React.useEffect(() => {
+      viewport.current?.setRibbonMountHandlers?.(selectedRibbonCard ? {
+        onHover: setHoveredMountId,
+        onSelect: onSelectMount,
+        onCustom: onCustomMount,
+      } : null)
+      return () => { viewport.current?.setRibbonMountHandlers?.(null) }
+    }, [Boolean(selectedRibbonCard), onSelectMount, onCustomMount])
 
     React.useEffect(() => {
       viewport.current?.setActivity(activity)
@@ -352,8 +401,10 @@ export function installViewer(ctx, React, primitives) {
       })()
       const sendReport = async (report) => {
         const highlightId = viewport.current?.renderedHighlight?.() ?? null
+        const regionSummaries = viewport.current?.regionSummaries?.() ?? null
         await feedback({
           report, parameters: viewport.current.modelParameters(), motion: viewport.current.motionControls?.() ?? null,
+          ...(regionSummaries ? { regionSummaries } : {}),
           loadStatus: document.hidden ? 'viewer_hidden' : 'ready',
           highlightId, requestedHighlightId: view.design.highlight?.id ?? null,
           highlightStatus: document.hidden ? 'viewer_hidden' : highlightId ? 'rendered' : viewport.current?.highlightBlockedBy?.() ?? 'not_ready',
@@ -477,8 +528,13 @@ export function installViewer(ctx, React, primitives) {
       view?.design && h(PrintLayoutPanel, { state: printState, available: !view.design.analog && !failed,
         busy: printBusy, working, message: printMessage, saveStatus, t, action: printAction }),
       motion && h(MovementControls, { key: motion.id, spec: { ...motion, label: t('motionControls') }, t, viewport, stage: holder,
-        hidden: printState?.active, disabled: failed || working || Boolean(view?.design?.analog) || view?.design?.url !== motion.id,
+        hidden: printState?.active || Boolean(activeRibbonCard),
+        disabled: failed || working || Boolean(view?.design?.analog) || view?.design?.url !== motion.id || Boolean(activeRibbonCard),
         onError: () => setBuildError('buildFailed') }),
+      h(RibbonMountLabel, {
+        viewport,
+        hidden: !selectedRibbonCard || failed,
+      }),
       h('div', { className: 'pv-bottom-controls', hidden: printState?.active },
         h('div', { className: 'pv-cursor-controls', role: 'group', 'aria-label': t('cursorHighlighting') },
           ['patch', 'surface', 'part', 'edge', 'named'].map(mode => h(Button, {
@@ -526,7 +582,7 @@ export function installViewer(ctx, React, primitives) {
     const [busy, setBusy] = React.useState(false)
     const [failed, setFailed] = React.useState(false)
     const [printActive, setPrintActive] = React.useState(false)
-    const [ribbonBusy, setRibbonBusy] = React.useState(false)
+    const [hoveredRibbonCardId, setHoveredRibbonCardId] = React.useState(null)
     const request = React.useRef(null)
     React.useEffect(() => () => request.current?.abort(), [])
 
@@ -563,13 +619,17 @@ export function installViewer(ctx, React, primitives) {
       catch (_selectionError) { if (!controller.signal.aborted) setFailed(true) }
       finally { if (!controller.signal.aborted) setBusy(false) }
     }
-    const runRibbon = async (action, payload, trackBusy = false) => {
+    const runRibbon = async (action, payload) => {
       if (!ribbonAction) return
-      if (trackBusy) setRibbonBusy(true)
       try { await ribbonAction(action, payload) }
       catch (ribbonError) { console.warn('Shape ribbon action failed', ribbonError) }
-      finally { if (trackBusy) setRibbonBusy(false) }
     }
+    const selectMount = React.useCallback(mountId => {
+      void runRibbon('mount', { mountId })
+    }, [ribbonAction])
+    const placeCustomMount = React.useCallback(custom => {
+      void runRibbon('mount', { custom })
+    }, [ribbonAction])
     const working = activityFor(scene) !== 'idle'
     const hideRibbon = printActive || Boolean(scene?.design?.analog)
     return h('section', { className: 'rumi-print-viewer', 'aria-label': t('title') },
@@ -577,21 +637,25 @@ export function installViewer(ctx, React, primitives) {
       failed || scene?.catalogFailed ? h('p', { className: 'pv-catalog-error', role: 'alert' }, t(failed ? 'selectionFailed' : 'catalogFailed')) : null,
       status && !working && h('span', { role: 'img', className: 'pv-validation-dot', 'data-tone': validationDotTone(status), 'aria-label': t(status), title: t(status) }),
       h('div', { className: 'pv-content' },
-        h(MeshContent, { state, t, onPrintActive: setPrintActive }),
+        h(MeshContent, {
+          state,
+          t,
+          hoveredRibbonCardId: hideRibbon ? null : hoveredRibbonCardId,
+          onPrintActive: setPrintActive,
+          onSelectMount: selectMount,
+          onCustomMount: placeCustomMount,
+        }),
         !hideRibbon && h(ShapeRibbonPanel, {
           ribbon: scene?.shapeRibbon ?? null,
-          working,
-          busy: ribbonBusy,
           t,
           onSelect: cardId => { void runRibbon('select', { cardId }) },
-          onVary: cardId => { void runRibbon('vary', { cardId }, true) },
-          onUse: cardId => { void runRibbon('use', { cardId }, true) },
+          onHover: setHoveredRibbonCardId,
           onBack: () => { void runRibbon('back', {}) },
           onDismiss: () => { void runRibbon('dismiss', {}) },
         })))
   }
 
-  function MeshContent({ state, t, onPrintActive }) {
+  function MeshContent({ state, t, hoveredRibbonCardId = null, onPrintActive, onSelectMount, onCustomMount }) {
     const scene = state.scene
     if (scene === null || (scene.objects.length === 0 && !scene.design)) {
       return h('section', { className: 'rumi-print-viewer', 'aria-label': t('title') },
@@ -604,7 +668,17 @@ export function installViewer(ctx, React, primitives) {
         h('p', { role: scene.failed ? 'alert' : 'status', className: scene.failed ? 'pv-message' : 'pv-loading' }, scene.failed ? t('previewFailed') : t('loading')))
     }
     return h('section', { className: 'rumi-print-viewer', 'aria-label': t('title') },
-      h(Stage, { key: state.view.sessionId, view: state.view, activity: activityFor(scene), ribbon: scene.shapeRibbon ?? null, onPrintActive, t }),
+      h(Stage, {
+        key: state.view.sessionId,
+        view: state.view,
+        activity: activityFor(scene),
+        ribbon: scene.shapeRibbon ?? null,
+        hoveredRibbonCardId,
+        onPrintActive,
+        onSelectMount,
+        onCustomMount,
+        t,
+      }),
       scene.design?.error?.kind === 'source' ? h('p', { role: 'alert', className: 'pv-error' }, t('sourceFailed')) : null,
       scene.failed ? h('p', { role: 'alert', className: 'pv-error' }, t('previewFailed')) : null)
   }

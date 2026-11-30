@@ -6,6 +6,7 @@
 export const EDGE_STYLES = Object.freeze(['round', 'chamfered', 'blocky'])
 export const FILL_MODES = Object.freeze(['solid', 'hollow'])
 export const MOUNT_PLANES = Object.freeze(['none', 'flat', 'outward'])
+export const SHAPE_SPACES = Object.freeze(['unit', 'mount_mm'])
 export const RAW_OPS = Object.freeze(['revolve', 'sweep', 'loft', 'extrude', 'compose'])
 
 const clamp = (value, min, max, fallback) => {
@@ -1161,13 +1162,17 @@ function cleanVec(value, len, min = -10, max = 10) {
   return out
 }
 
-function cleanCustomOp(raw, depth = 0) {
+function cleanCustomOp(raw, depth = 0, isMm = false) {
   if (!raw || typeof raw !== 'object' || depth > 3) return null
   const op = raw.op
   if (!RAW_OPS.includes(op)) return null
+  const space = depth === 0 && raw.space === 'mount_mm' ? 'mount_mm' : null
+  const mm = isMm || space === 'mount_mm'
+  const coordLimit = mm ? 400 : 5
   const base = {
     op,
-    ...(cleanVec(raw.pos, 3, -5, 5) ? { pos: cleanVec(raw.pos, 3, -5, 5) } : {}),
+    ...(space ? { space } : {}),
+    ...(cleanVec(raw.pos, 3, -coordLimit, coordLimit) ? { pos: cleanVec(raw.pos, 3, -coordLimit, coordLimit) } : {}),
     ...(cleanVec(raw.rot, 3, -360, 360) ? { rot: cleanVec(raw.rot, 3, -360, 360) } : {}),
     ...(raw.role === 'cutout' ? { role: 'cutout' } : {}),
     ...(MOUNT_PLANES.includes(raw.mountWall) && raw.mountWall !== 'none' ? { mountWall: raw.mountWall } : {}),
@@ -1181,19 +1186,23 @@ function cleanCustomOp(raw, depth = 0) {
 
   if (op === 'revolve') {
     if (!Array.isArray(raw.profile) || raw.profile.length < 2 || raw.profile.length > 48) return null
-    const profile = raw.profile.map(pt => cleanVec(pt, 2, -5, 5)).filter(Boolean).map(([r, z]) => [Math.max(0.01, Math.abs(r)), z])
+    const profile = raw.profile.map(pt => cleanVec(pt, 2, -coordLimit, coordLimit)).filter(Boolean).map(([r, z]) => [Math.max(0.01, Math.abs(r)), z])
     if (profile.length < 2) return null
     return { ...base, profile, arcDeg: clamp(raw.arcDeg, 20, 360, 360) }
   }
   if (op === 'sweep') {
     if (!Array.isArray(raw.path) || raw.path.length < 2 || raw.path.length > 48) return null
-    const path = raw.path.map(pt => cleanVec(pt, 3, -5, 5)).filter(Boolean)
+    const path = raw.path.map(pt => cleanVec(pt, 3, -coordLimit, coordLimit)).filter(Boolean)
     if (path.length < 2) return null
+    const rMin = mm ? 0.4 : 0.02
+    const rMax = mm ? 60 : 1.5
+    const rFallback = mm ? 2.2 : 0.16
+    const rStart = clamp(raw.rStart, rMin, rMax, rFallback)
     return {
       ...base,
       path,
-      rStart: clamp(raw.rStart, 0.02, 1.5, 0.16),
-      rEnd: clamp(raw.rEnd, 0.02, 1.5, clamp(raw.rStart, 0.02, 1.5, 0.16)),
+      rStart,
+      rEnd: clamp(raw.rEnd, rMin, rMax, rStart),
       section: pickEnum(raw.section, ['circle', 'oval', 'rect', 'oct', 'hex'], 'circle'),
       smooth: bool(raw.smooth, true),
       hollow: bool(raw.hollow, false),
@@ -1201,17 +1210,21 @@ function cleanCustomOp(raw, depth = 0) {
   }
   if (op === 'loft') {
     if (!Array.isArray(raw.sections) || raw.sections.length < 2 || raw.sections.length > 10) return null
+    const rMin = mm ? 0.4 : 0.02
+    const rMax = mm ? 300 : 2.5
+    const rDefault = mm ? 10 : 0.5
     const sections = raw.sections.map(sec => {
       if (!sec || typeof sec !== 'object') return null
-      const z = clamp(sec.z, -5, 5, NaN)
+      const z = clamp(sec.z, -coordLimit, coordLimit, NaN)
       if (!Number.isFinite(z)) return null
+      const rx = clamp(sec.rx, rMin, rMax, rDefault)
       return {
         z,
         shape: pickEnum(sec.shape, ['circle', 'oval', 'rect', 'rounded_rect', 'chamfer_rect', 'airfoil', 'poly'], 'circle'),
-        rx: clamp(sec.rx, 0.02, 2.5, 0.5),
-        ry: clamp(sec.ry, 0.02, 2.5, clamp(sec.rx, 0.02, 2.5, 0.5)),
-        x: clamp(sec.x, -4, 4, 0),
-        y: clamp(sec.y, -4, 4, 0),
+        rx,
+        ry: clamp(sec.ry, rMin, rMax, rx),
+        x: clamp(sec.x, -coordLimit, coordLimit, 0),
+        y: clamp(sec.y, -coordLimit, coordLimit, 0),
         rotDeg: clamp(sec.rotDeg, -360, 360, 0),
         sides: Math.round(clamp(sec.sides, 3, 12, 6)),
       }
@@ -1221,19 +1234,19 @@ function cleanCustomOp(raw, depth = 0) {
   }
   if (op === 'extrude') {
     if (!Array.isArray(raw.points) || raw.points.length < 3 || raw.points.length > 64) return null
-    const points = raw.points.map(pt => cleanVec(pt, 2, -5, 5)).filter(Boolean)
+    const points = raw.points.map(pt => cleanVec(pt, 2, -coordLimit, coordLimit)).filter(Boolean)
     if (points.length < 3) return null
     return {
       ...base,
       points,
-      depth: clamp(raw.depth, 0.04, 3.0, 0.35),
-      bevel: clamp(raw.bevel, 0, 0.25, 0.02),
+      depth: clamp(raw.depth, mm ? 0.5 : 0.04, mm ? 400 : 3.0, mm ? 6 : 0.35),
+      bevel: clamp(raw.bevel, 0, mm ? 15 : 0.25, mm ? 0.4 : 0.02),
       axis: pickEnum(raw.axis, ['x', 'y', 'z'], 'z'),
     }
   }
   // compose
-  if (!Array.isArray(raw.children) || raw.children.length < 1 || raw.children.length > 12) return null
-  const children = raw.children.map(child => cleanCustomOp(child, depth + 1)).filter(Boolean)
+  if (!Array.isArray(raw.children) || raw.children.length < 1 || raw.children.length > 32) return null
+  const children = raw.children.map(child => cleanCustomOp(child, depth + 1, mm)).filter(Boolean)
   if (!children.length) return null
   return { ...base, children }
 }

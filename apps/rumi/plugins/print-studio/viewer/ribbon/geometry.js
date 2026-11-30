@@ -317,25 +317,36 @@ export function buildRibbonPieceGroup(spec, options = {}) {
 
   const root = new THREE.Group()
   root.add(body)
+  root.updateMatrixWorld(true)
+  const bounds = new THREE.Box3().setFromObject(body)
+  const space = expanded.space === 'mount_mm' ? 'mount_mm' : 'unit'
 
   // Add a faint reference surface behind wall-mounted pieces so flat vs. sticking-out orientation reads instantly.
   const rawMountWall = findMountWall(expanded)
   const mountWall = options.showMountWall === false ? null : rawMountWall
-  if (mountWall && !options.ghost) {
-    const wallGeom = new THREE.PlaneGeometry(1.85, 1.85)
+  if (!options.ghost && (mountWall || space === 'mount_mm')) {
+    const size = bounds.getSize(new THREE.Vector3())
+    const center = bounds.getCenter(new THREE.Vector3())
+    const wallSpan = space === 'mount_mm'
+      ? Math.max(size.x, size.z, 12) * 1.18
+      : 1.85
+    const wallGeom = new THREE.PlaneGeometry(wallSpan, wallSpan)
     geometries.push(wallGeom)
     const wall = new THREE.Mesh(wallGeom, wallMat)
     wall.rotation.x = Math.PI / 2
-    wall.position.y = mountWall === 'flat' ? 0.14 : 0.04
+    if (space === 'mount_mm') {
+      wall.position.set(center.x, -0.2, center.z)
+    } else {
+      wall.position.y = mountWall === 'flat' ? 0.14 : 0.04
+    }
     root.add(wall)
   }
 
-  root.updateMatrixWorld(true)
-  const bounds = new THREE.Box3().setFromObject(body)
   return {
     group: root,
     bounds,
     mountWall: rawMountWall,
+    space,
     dispose() {
       for (const g of geometries) g.dispose()
       solid.dispose()

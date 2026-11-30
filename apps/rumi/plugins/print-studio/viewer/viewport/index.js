@@ -31,6 +31,8 @@ import { captureCoverThumbnail } from './cover.js'
 import { createPrintController } from './print-controller.js'
 import { createShapeController } from './shape-controller.js'
 import { buildRibbonPieceGroup } from '../ribbon/geometry.js'
+import { createRibbonMountVisuals } from './ribbon-mounts.js'
+import { extractMountingSurfaces } from './mounting-surfaces.js'
 
 /** Fallbacks for a stage mounted outside a themed tree, such as a test fixture. */
 const FALLBACK_INK = '#8a8a8a'
@@ -78,7 +80,9 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
   const poses = new Map()
   let highlightOverlay = null, highlightId = null, highlightVisible = true
   let surfaceOverlay = null, surfaceMaterial = null
-  let ribbonGhost = null
+  let ribbonGhost = null, ribbonGhostMirror = null, ribbonMount = null
+  let ribbonMountsList = [], ribbonSelectedMountId = null
+  let ribbonMountLabelOverlay = null, ribbonMountHandlers = null, pendingRibbonClick = false
   let design = null, designUrl = null, requestedUrl = null, generation = 0, cameraCommand = null
   let sceneRevision = 0, sceneGeneration = 0
   let designSpec = null, designVolume = null, designPending = null, requestedRenderRequest = null
@@ -260,12 +264,22 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     }
   }
 
+  let ribbonMountVisuals = null
+
+  function drawRibbonMountLabel() {
+    if (!ribbonMountLabelOverlay) return
+    const ready = !printController.active && !shapeController.active && highlightVisible && Boolean(ribbonGhost)
+    ribbonMountLabelOverlay.draw(ready ? (ribbonMountVisuals?.projectedHoverLabel() ?? null) : null)
+  }
+
   const render = () => {
     if (closed) return
     if (motionFrame !== null) { cancelAnimationFrame(motionFrame); motionFrame = null }
     updateNamedVisuals()
+    ribbonMountVisuals?.update()
     renderer.render(scene, camera)
     drawMotionOverlay()
+    drawRibbonMountLabel()
     const highlight = marker && surfaceOverlay.visible ? marker.hit ?? (regionFocused ? marker.anchor : null) : null
     const named = namedAgent?.entry.region
     const namedFocus = namedAgent?.root.visible && regionFocused ? {
@@ -314,6 +328,24 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
   scene.add(camera)
 
   const editPicker = createEditPicker(renderer, scene, camera)
+  ribbonMountVisuals = createRibbonMountVisuals({
+    scene,
+    camera,
+    designRoot,
+    getDesign: () => design,
+    getNamedIndex: () => namedIndex,
+    getMotionPreview: () => motionPreview,
+    getPreviewBounds: previewBounds,
+    getMarkerRadius: () => markerRadius,
+  })
+  const activeOrHoveredMount = () => {
+    const hoveredId = ribbonMountVisuals?.hoveredId()
+    if (hoveredId) {
+      const hitMount = ribbonMountsList.find(m => m.id === hoveredId)
+      if (hitMount) return hitMount
+    }
+    return ribbonMountsList.find(m => m.id === ribbonSelectedMountId) ?? ribbonMountsList[0] ?? ribbonMount
+  }
   const hover = createHover(
     renderer.domElement,
     camera,
@@ -322,12 +354,65 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     onCursorMode,
     (pointer, ray) => shapeController.active ? editPicker.pick(pointer, ray, surfaceOverlay ? [...volumeNodes, surfaceOverlay] : volumeNodes) : undefined,
     (hit, ray, _pinned, allPins) => {
+      if (ribbonGhost && ribbonMountHandlers) {
+        const pickedMount = ray ? ribbonMountVisuals.pick(ray, hit) : null
+        if (pendingRibbonClick) {
+          pendingRibbonClick = false
+          if (pickedMount) {
+            hover.clear()
+            ribbonMountHandlers.onSelect?.(pickedMount.id)
+            return
+          }
+          if (hit?.point) {
+            const useDesignFrame = Boolean(design)
+            if (useDesignFrame) designRoot.updateWorldMatrix(true, false)
+            const pointLocal = useDesignFrame
+              ? designRoot.worldToLocal(hit.point.clone())
+              : hit.point.clone()
+            const normal = new THREE.Vector3(0, 0, 1)
+            if (hit.object && Number.isInteger(hit.faceIndex)) {
+              const savedHit = motionPreview?.savedHit(hit.object, hit.point)
+              const localN = useDesignFrame
+                ? triangleModelLocalNormal(savedHit?.node ?? hit.object, designRoot, hit.faceIndex)
+                : null
+              if (localN) normal.fromArray(localN).normalize()
+            } else if (hit.subRegion?.normal) {
+              normal.fromArray(hit.subRegion.normal).normalize()
+            }
+            const payload = {
+              pointMm: [pointLocal.x, pointLocal.y, pointLocal.z],
+              normal: [normal.x, normal.y, normal.z],
+              ...(hit.named?.region?.id ? { regionId: hit.named.region.id } : {}),
+              ...(hit.subRegion?.label || hit.named?.region?.name
+                ? { regionName: hit.subRegion?.label ?? hit.named?.region?.name }
+                : {}),
+            }
+            hover.clear()
+            ribbonMountHandlers.onCustom?.(payload)
+            return
+          }
+          return
+        }
+        // While placing a shape, pause the blue region hover so on-mesh teal mounts stay crisp.
+        if (namedCursor || mappedHit) updateNamedHit(null)
+        const nextHoverId = pickedMount?.id ?? null
+        if (renderer.domElement.style) renderer.domElement.style.cursor = nextHoverId ? 'pointer' : ''
+        if (ribbonMountVisuals.setHovered(nextHoverId)) {
+          ribbonMount = activeOrHoveredMount()
+          updateRibbonGhostPlacement()
+          ribbonMountHandlers.onHover?.(nextHoverId)
+        }
+        return
+      }
+      pendingRibbonClick = false
+      if (renderer.domElement.style?.cursor === 'pointer') renderer.domElement.style.cursor = ''
       updateNamedHit(hit, allPins)
       if (ribbonGhost) updateRibbonGhostPlacement()
       if (!marker) return
       marker.hit = marker.pick(hit, ray)
     },
     () => {
+      pendingRibbonClick = Boolean(ribbonGhost && ribbonMountHandlers)
       if (motionOverlay?.id === designUrl) motionOverlay.onCanvasClick?.()
     },
     (hit, ray, pixelScale) => {
@@ -401,10 +486,171 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     surfaceOverlay = null
   }
   function clearRibbonGhost() {
+    if (ribbonGhostMirror) {
+      ribbonGhostMirror.removeFromParent()
+      ribbonGhostMirror = null
+    }
     if (!ribbonGhost) return
     ribbonGhost.group.removeFromParent()
     ribbonGhost.dispose()
     ribbonGhost = null
+  }
+  function orientGhostQuaternion(localOut, normalVec, keepUpright = false) {
+    const q = new THREE.Quaternion().setFromUnitVectors(localOut, normalVec)
+    if (!keepUpright || Math.abs(normalVec.z) > 0.92) return q
+    // Keep vertical handles/brackets upright (local +Z aligned toward world +Z).
+    const zAfter = new THREE.Vector3(0, 0, 1).applyQuaternion(q)
+    const projTarget = new THREE.Vector3(0, 0, 1).addScaledVector(normalVec, -normalVec.z)
+    const projCurrent = zAfter.clone().addScaledVector(normalVec, -zAfter.dot(normalVec))
+    if (projTarget.lengthSq() > 1e-6 && projCurrent.lengthSq() > 1e-6) {
+      projTarget.normalize()
+      projCurrent.normalize()
+      const cross = new THREE.Vector3().crossVectors(projCurrent, projTarget)
+      const angle = Math.atan2(cross.dot(normalVec), THREE.MathUtils.clamp(projCurrent.dot(projTarget), -1, 1))
+      const spin = new THREE.Quaternion().setFromAxisAngle(normalVec, angle)
+      q.premultiply(spin)
+    }
+    return q
+  }
+  function placeGhostAtMount(root, mount, scale, gCenter, bounds, mirrorSign = 1) {
+    const useDesignFrame = Boolean(design)
+    if (useDesignFrame) designRoot.updateWorldMatrix(true, false)
+    const anchorLocal = new THREE.Vector3(...mount.anchorMm)
+    const centerLocal = new THREE.Vector3(...mount.centerMm)
+    const normalLocal = new THREE.Vector3(...(mount.normal ?? [0, 0, 1]))
+    if (normalLocal.lengthSq() < 1e-6) normalLocal.set(0, 0, 1)
+    else normalLocal.normalize()
+    const yawRad = THREE.MathUtils.degToRad((mount.rotationDeg?.[2] ?? 0) * mirrorSign)
+
+    if (mirrorSign < 0 && Number.isFinite(mount.mirrorAxisX)) {
+      anchorLocal.x = 2 * mount.mirrorAxisX - anchorLocal.x
+      centerLocal.x = 2 * mount.mirrorAxisX - centerLocal.x
+      normalLocal.x = -normalLocal.x
+    }
+
+    const qLocal = new THREE.Quaternion()
+    const posLocal = new THREE.Vector3()
+    const scaleLocal = new THREE.Vector3(scale, scale, scale)
+    const relation = mount.relation
+
+    const isMountMm = ribbonGhost?.space === 'mount_mm'
+
+    if (isMountMm && Array.isArray(mount.uAxis) && Array.isArray(mount.vAxis)) {
+      // Exact right-handed mount-local millimetre frame matching placement.js & cad/rumi_shapes.py:
+      // local X = -uAxis (across wall width), local +Y = +normal (outward from y=0), local Z = +vAxis (height / up).
+      const uVec = new THREE.Vector3(...mount.uAxis).normalize()
+      const vVec = new THREE.Vector3(...mount.vAxis).normalize()
+      const nVec = normalLocal.clone()
+      if (mirrorSign < 0) {
+        uVec.x = -uVec.x
+        vVec.x = -vVec.x
+      }
+      const basisX = uVec.clone().negate()
+      const basisY = nVec.clone()
+      const basisZ = new THREE.Vector3().crossVectors(basisX, basisY).normalize()
+      if (basisZ.dot(vVec) < 0) {
+        basisX.negate()
+        basisZ.negate()
+      }
+      qLocal.setFromRotationMatrix(new THREE.Matrix4().makeBasis(basisX, basisY, basisZ))
+      scaleLocal.set(1, 1, 1)
+      if (!mount.recommended && Array.isArray(mount.footprintMm)) {
+        const gSize = bounds.getSize(new THREE.Vector3())
+        const [wallW, wallH] = mount.footprintMm
+        if (gSize.x > wallW * 1.28 || gSize.z > wallH * 1.6) {
+          const fit = THREE.MathUtils.clamp(Math.min(wallW / Math.max(gSize.x, 1), wallH / Math.max(gSize.z, 1)), 0.45, 1)
+          scaleLocal.setScalar(fit)
+        }
+      }
+      posLocal.copy(anchorLocal)
+      // If a mount_mm mesh left an unintended floating gap off y=0, pull it flush onto the wall.
+      if (bounds.min.y > 4) {
+        posLocal.addScaledVector(basisY, -bounds.min.y * scaleLocal.y)
+      }
+    } else if (isMountMm) {
+      // Custom surface click or region fallback for a mount_mm mesh: keep 1:1 mm scale with +Y along normal.
+      const upRef = Math.abs(normalLocal.z) < 0.85 ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(1, 0, 0)
+      const basisY = normalLocal.clone()
+      const basisX = new THREE.Vector3().crossVectors(basisY, upRef).normalize()
+      const basisZ = new THREE.Vector3().crossVectors(basisX, basisY).normalize()
+      qLocal.setFromRotationMatrix(new THREE.Matrix4().makeBasis(basisX, basisY, basisZ))
+      scaleLocal.set(1, 1, 1)
+      posLocal.copy(anchorLocal)
+      if (bounds.min.y > 4) posLocal.addScaledVector(basisY, -bounds.min.y)
+    } else if (Array.isArray(mount.uAxis) && Array.isArray(mount.vAxis) && Array.isArray(mount.footprintMm)) {
+      // Exact wall-anchored orthonormal frame for unit-space catalog shapes (uniform aspect-preserving scale).
+      const uVec = new THREE.Vector3(...mount.uAxis).normalize()
+      const vVec = new THREE.Vector3(...mount.vAxis).normalize()
+      const nVec = normalLocal.clone()
+      if (mirrorSign < 0) {
+        uVec.x = -uVec.x
+        vVec.x = -vVec.x
+      }
+      // Pieces with mountWall:'outward' project along local -Y with base at max.y; flip local X & Y so -Y aligns to +normal.
+      const basisX = ribbonGhost.mountWall ? uVec.clone().negate() : uVec
+      const basisY = ribbonGhost.mountWall ? nVec.clone().negate() : nVec
+      const basisZ = new THREE.Vector3().crossVectors(basisX, basisY).normalize()
+      if (basisZ.dot(vVec) < 0) {
+        basisX.negate()
+        basisZ.negate()
+      }
+      const rotMat = new THREE.Matrix4().makeBasis(basisX, basisY, basisZ)
+      qLocal.setFromRotationMatrix(rotMat)
+
+      const gSize = bounds.getSize(new THREE.Vector3())
+      const gx = Math.max(gSize.x, 0.2)
+      const gy = Math.max(gSize.y, 0.2)
+      const gz = Math.max(gSize.z, 0.2)
+      const [wallW, wallH] = mount.footprintMm
+      const reach = Number.isFinite(mount.reachDepthMm) ? mount.reachDepthMm : Math.min(wallW, wallH) * 0.7
+      const uniform = relation === 'project_around' || relation === 'wrap_over' || relation === 'enclose'
+        ? Math.min(Math.max(wallW, wallH) / Math.max(gx, gz), reach / gy)
+        : Math.min(wallW / gx, wallH / gz, reach / gy)
+      scaleLocal.setScalar(THREE.MathUtils.clamp(uniform, 6, 80))
+      // Anchor back mounting face flush onto the wall center (`anchorLocal`).
+      const backY = ribbonGhost.mountWall ? bounds.max.y : bounds.min.y
+      const backOffset = new THREE.Vector3(gCenter.x * scaleLocal.x, backY * scaleLocal.y, gCenter.z * scaleLocal.z)
+        .applyQuaternion(qLocal)
+      posLocal.copy(anchorLocal).sub(backOffset)
+    } else if (relation === 'wrap_over' || relation === 'enclose') {
+      qLocal.setFromAxisAngle(new THREE.Vector3(0, 0, 1), yawRad)
+      const offset = gCenter.clone().multiplyScalar(scale).applyQuaternion(qLocal)
+      posLocal.copy(centerLocal).sub(offset)
+    } else if (relation === 'on_top') {
+      qLocal.setFromAxisAngle(new THREE.Vector3(0, 0, 1), yawRad)
+      const bottomLocal = new THREE.Vector3(gCenter.x, gCenter.y, bounds.min.z).multiplyScalar(scale).applyQuaternion(qLocal)
+      posLocal.copy(anchorLocal).sub(bottomLocal)
+    } else if (relation === 'under') {
+      const flip = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI)
+      qLocal.setFromAxisAngle(new THREE.Vector3(0, 0, 1), yawRad).multiply(flip)
+      const topLocal = new THREE.Vector3(gCenter.x, gCenter.y, bounds.min.z).multiplyScalar(scale).applyQuaternion(qLocal)
+      posLocal.copy(anchorLocal).sub(topLocal)
+    } else {
+      const localOut = ribbonGhost.mountWall ? new THREE.Vector3(0, -1, 0) : new THREE.Vector3(0, 0, 1)
+      qLocal.copy(orientGhostQuaternion(localOut, normalLocal, Boolean(ribbonGhost.mountWall)))
+      const faceLocal = ribbonGhost.mountWall
+        ? new THREE.Vector3(gCenter.x, bounds.max.y, gCenter.z)
+        : new THREE.Vector3(gCenter.x, gCenter.y, bounds.min.z)
+      const offset = faceLocal.multiplyScalar(scale).applyQuaternion(qLocal)
+      posLocal.copy(anchorLocal).addScaledVector(normalLocal, mount.clearanceMm ?? 0).sub(offset)
+    }
+
+    const localMatrix = new THREE.Matrix4().compose(
+      posLocal,
+      qLocal,
+      scaleLocal,
+    )
+    const worldMatrix = useDesignFrame
+      ? new THREE.Matrix4().multiplyMatrices(designRoot.matrixWorld, localMatrix)
+      : localMatrix
+    const worldPos = new THREE.Vector3()
+    const worldQuat = new THREE.Quaternion()
+    const worldScale = new THREE.Vector3()
+    worldMatrix.decompose(worldPos, worldQuat, worldScale)
+    root.position.copy(worldPos)
+    root.quaternion.copy(worldQuat)
+    root.scale.copy(worldScale)
+    root.updateMatrixWorld(true)
   }
   function updateRibbonGhostPlacement() {
     if (!ribbonGhost) return
@@ -412,6 +658,7 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     const modelBounds = previewBounds()
     if (!ready || modelBounds.isEmpty()) {
       ribbonGhost.group.visible = false
+      if (ribbonGhostMirror) ribbonGhostMirror.visible = false
       return
     }
     ribbonGhost.group.visible = true
@@ -420,9 +667,30 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     const gSize = ribbonGhost.bounds.getSize(new THREE.Vector3())
     const gCenter = ribbonGhost.bounds.getCenter(new THREE.Vector3())
     const longest = Math.max(gSize.x, gSize.y, gSize.z, 0.2)
-    const scale = targetSize / longest
-    const pin = hover.pins().at(-1) ?? null
     const root = ribbonGhost.group
+
+    if (ribbonMount && Array.isArray(ribbonMount.anchorMm) && Array.isArray(ribbonMount.centerMm)) {
+      const mountSpan = Number.isFinite(ribbonMount.targetSpanMm) ? ribbonMount.targetSpanMm : targetSize
+      const scale = mountSpan / longest
+      placeGhostAtMount(root, ribbonMount, scale, gCenter, ribbonGhost.bounds, 1)
+      if (ribbonMount.mirrorX) {
+        if (!ribbonGhostMirror) {
+          ribbonGhostMirror = root.clone(true)
+          ribbonGhostMirror.name = 'Rumi shape ribbon ghost mirror'
+          ribbonGhostMirror.renderOrder = 2
+          scene.add(ribbonGhostMirror)
+        }
+        ribbonGhostMirror.visible = true
+        placeGhostAtMount(ribbonGhostMirror, ribbonMount, scale, gCenter, ribbonGhost.bounds, -1)
+      } else if (ribbonGhostMirror) {
+        ribbonGhostMirror.visible = false
+      }
+      return
+    }
+
+    if (ribbonGhostMirror) ribbonGhostMirror.visible = false
+    const scale = ribbonGhost.space === 'mount_mm' ? 1 : targetSize / longest
+    const pin = hover.pins().at(-1) ?? null
     root.scale.setScalar(scale)
     if (pin?.point) {
       const normal = new THREE.Vector3(0, 0, 1)
@@ -459,9 +727,13 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     highlightOverlay?.setVisible(visible)
     if (surfaceOverlay) surfaceOverlay.visible = visible && !printController.active
     if (namedAgent) namedAgent.root.visible = visible && !printController.active && !shapeController.active
+    ribbonMountVisuals?.setVisible(visible && !printController.active && !shapeController.active && Boolean(ribbonGhost))
     if (ribbonGhost) {
       if (visible) updateRibbonGhostPlacement()
-      else ribbonGhost.group.visible = false
+      else {
+        ribbonGhost.group.visible = false
+        if (ribbonGhostMirror) ribbonGhostMirror.visible = false
+      }
     }
   }
 
@@ -811,8 +1083,11 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
       const resolution = Math.min(1600, longest * 2)
       let image
       const ghostVisible = ribbonGhost?.group.visible ?? false
+      const mirrorVisible = ribbonGhostMirror?.visible ?? false
       try {
         if (ribbonGhost) ribbonGhost.group.visible = false
+        if (ribbonGhostMirror) ribbonGhostMirror.visible = false
+        ribbonMountVisuals?.setVisible(false)
         updateNamedVisuals()
         renderer.setPixelRatio(1)
         for (const limit of new Set([resolution, Math.min(resolution, 960), Math.min(resolution, 640)])) {
@@ -824,6 +1099,8 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
         }
       } finally {
         if (ribbonGhost) ribbonGhost.group.visible = ghostVisible
+        if (ribbonGhostMirror) ribbonGhostMirror.visible = mirrorVisible
+        ribbonMountVisuals?.setVisible(highlightVisible && !printController.active && !shapeController.active && Boolean(ribbonGhost))
         renderer.setPixelRatio(ratio)
         renderer.setSize(size.x, size.y, false)
         render()
@@ -847,12 +1124,91 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
         unresolvedIds: namedMap?.regions.filter(region => region.location.kind === 'surface' && !namedIndex?.get(region.id)).map(region => region.id) ?? [],
       }
     },
+    /** Compute model-local millimetre bounding boxes and moving flags for all named regions (or fallback sides). */
+    regionSummaries() {
+      if (closed) return null
+      const moving = new Set()
+      const connections = design?.robot?.assembly?.connections ?? []
+      const childrenByParent = new Map()
+      for (const conn of connections) {
+        if (!childrenByParent.has(conn.parent)) childrenByParent.set(conn.parent, [])
+        childrenByParent.get(conn.parent).push(conn.child)
+      }
+      const markMoving = name => {
+        if (!name || moving.has(name)) return
+        moving.add(name)
+        for (const child of childrenByParent.get(name) ?? []) markMoving(child)
+      }
+      for (const conn of connections) {
+        if (conn.kind !== 'fixed') markMoving(conn.child)
+      }
+      if (namedIndex) {
+        const summarized = namedIndex.summarize(moving)
+        if (summarized) {
+          const { frontAxis, surfaces } = extractMountingSurfaces({
+            root: design.root,
+            placement: designRoot,
+            movingMeshNames: moving,
+            modelBounds: summarized.boundsMm,
+            regions: summarized.regions,
+            namedEntries: namedIndex.entries(),
+          })
+          return { ...summarized, ...(frontAxis ? { frontAxis } : {}), surfaces }
+        }
+      }
+      if (!design) return null
+      designRoot.updateWorldMatrix(true, true)
+      const inv = designRoot.matrixWorld.clone().invert()
+      const box = new THREE.Box3()
+      const mat = new THREE.Matrix4()
+      const pt = new THREE.Vector3()
+      design.root.traverse(node => {
+        if (!node.isMesh) return
+        const pos = node.geometry?.getAttribute('position')
+        if (!pos) return
+        mat.multiplyMatrices(inv, node.matrixWorld)
+        for (let i = 0; i < pos.count; i++) {
+          pt.fromBufferAttribute(pos, i).applyMatrix4(mat)
+          box.expandByPoint(pt)
+        }
+      })
+      if (box.isEmpty()) return null
+      const r1 = v => Math.round(v * 10) / 10
+      const min = [r1(box.min.x), r1(box.min.y), r1(box.min.z)]
+      const max = [r1(box.max.x), r1(box.max.y), r1(box.max.z)]
+      const cx = r1((min[0] + max[0]) * 0.5)
+      const cy = r1((min[1] + max[1]) * 0.5)
+      const cz = r1((min[2] + max[2]) * 0.5)
+      const sx = r1(max[0] - min[0]), sy = r1(max[1] - min[1]), sz = r1(max[2] - min[2])
+      const fallbackRegions = [
+        { id: '__top__', name: 'Top', centerMm: [cx, cy, max[2]], sizeMm: [sx, sy, Math.max(4, r1(sz * 0.2))], minMm: [min[0], min[1], r1(max[2] - sz * 0.2)], maxMm: [max[0], max[1], max[2]], normal: [0, 0, 1] },
+        { id: '__front__', name: 'Front', centerMm: [cx, min[1], cz], sizeMm: [sx, Math.max(4, r1(sy * 0.2)), sz], minMm: [min[0], min[1], min[2]], maxMm: [max[0], r1(min[1] + sy * 0.2), max[2]], normal: [0, -1, 0] },
+        { id: '__back__', name: 'Back', centerMm: [cx, max[1], cz], sizeMm: [sx, Math.max(4, r1(sy * 0.2)), sz], minMm: [min[0], r1(max[1] - sy * 0.2), min[2]], maxMm: [max[0], max[1], max[2]], normal: [0, 1, 0] },
+        { id: '__left__', name: 'Left side', centerMm: [min[0], cy, cz], sizeMm: [Math.max(4, r1(sx * 0.2)), sy, sz], minMm: [min[0], min[1], min[2]], maxMm: [r1(min[0] + sx * 0.2), max[1], max[2]], normal: [-1, 0, 0] },
+        { id: '__right__', name: 'Right side', centerMm: [max[0], cy, cz], sizeMm: [Math.max(4, r1(sx * 0.2)), sy, sz], minMm: [r1(max[0] - sx * 0.2), min[1], min[2]], maxMm: [max[0], max[1], max[2]], normal: [1, 0, 0] },
+      ]
+      const { frontAxis, surfaces } = extractMountingSurfaces({
+        root: design.root,
+        placement: designRoot,
+        movingMeshNames: moving,
+        modelBounds: { min, max },
+        regions: fallbackRegions,
+      })
+      return {
+        boundsMm: { min, max },
+        ...(frontAxis ? { frontAxis } : {}),
+        regions: fallbackRegions,
+        surfaces,
+      }
+    },
     /** Reveal a named region for keyboard focus and retain its existing mouse or touch state. */
     setRegionFocused(focused) { regionFocused = focused; render() },
-    /** Show or clear a translucent 3D shape-ribbon ghost anchored to the pinned surface or above the model. */
-    setRibbonGhost(spec) {
+    /** Show or clear a translucent 3D shape-ribbon ghost anchored to a placement mount, pin, or above the model. */
+    setRibbonGhost(spec, mount = null) {
+      ribbonMount = mount
       clearRibbonGhost()
       if (spec && !closed) {
+        if (namedCursor || mappedHit) updateNamedHit(null)
         ribbonGhost = buildRibbonPieceGroup(spec, { ghost: true, showMountWall: false })
         if (ribbonGhost) {
           ribbonGhost.group.name = 'Rumi shape ribbon ghost'
@@ -860,8 +1216,41 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
           scene.add(ribbonGhost.group)
           updateRibbonGhostPlacement()
         }
+      } else {
+        if (renderer.domElement.style?.cursor === 'pointer') renderer.domElement.style.cursor = ''
+      }
+      ribbonMountVisuals?.setVisible(highlightVisible && !printController.active && !shapeController.active && Boolean(ribbonGhost))
+      render()
+    },
+    /** Render 3D flush on-mesh mounting pads for candidate shape ribbon placements. */
+    setRibbonMounts(mounts, selectedMountId = null) {
+      ribbonMountsList = Array.isArray(mounts) ? mounts : []
+      ribbonSelectedMountId = selectedMountId ?? null
+      ribbonMountVisuals?.setMounts(ribbonMountsList, ribbonSelectedMountId)
+      ribbonMountVisuals?.setVisible(highlightVisible && !printController.active && !shapeController.active && Boolean(ribbonGhost) && ribbonMountsList.length > 0)
+      if (ribbonGhost) {
+        ribbonMount = activeOrHoveredMount()
+        updateRibbonGhostPlacement()
       }
       render()
+    },
+    /** Subscribe to the projected viewport coordinates of whichever 3D mount pad is hovered. */
+    observeRibbonMountLabel(draw) {
+      const subscription = { draw }
+      ribbonMountLabelOverlay = subscription
+      drawRibbonMountLabel()
+      return () => {
+        if (ribbonMountLabelOverlay === subscription) ribbonMountLabelOverlay = null
+      }
+    },
+    /** Register or clear callbacks for hovering/clicking 3D on-mesh mounting pads or custom model surfaces. */
+    setRibbonMountHandlers(handlers) {
+      ribbonMountHandlers = handlers && typeof handlers === 'object' ? handlers : null
+      if (!ribbonMountHandlers) {
+        pendingRibbonClick = false
+        ribbonMountVisuals?.setHovered(null)
+        if (renderer.domElement.style?.cursor === 'pointer') renderer.domElement.style.cursor = ''
+      }
     },
     /** Set local presentation visibility without confirming the proposed region. */
     setHighlightVisible(visible) {
@@ -1006,6 +1395,13 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
       if (motionFrame !== null) cancelAnimationFrame(motionFrame)
       motionOverlay = null
       motionProjection.owner = null
+      ribbonMountLabelOverlay = null
+      ribbonMountHandlers = null
+      ribbonMountsList = []
+      ribbonSelectedMountId = null
+      ribbonMount = null
+      ribbonMountVisuals?.dispose()
+      ribbonMountVisuals = null
       activity.dispose()
       printController.dispose(); shapeController.clear(); clearMotion(); poses.clear()
       generation++

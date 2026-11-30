@@ -19,7 +19,7 @@ function prefersReducedMotion() {
  * @param {object} primitives Shared UI primitives (`Button`) and optional `createRenderer` override.
  * @returns {Function} Localized vertical right-aligned shape ribbon component.
  */
-export function createShapeRibbonPanel(React, { Button, createRenderer = createRibbonRenderer }) {
+export function createShapeRibbonPanel(React, { createRenderer = createRibbonRenderer }) {
   const h = React.createElement
 
   function BackIcon() {
@@ -40,7 +40,7 @@ export function createShapeRibbonPanel(React, { Button, createRenderer = createR
     }))
   }
 
-  return function ShapeRibbonPanel({ ribbon, working = false, busy = false, t, onSelect, onVary, onUse, onBack, onDismiss }) {
+  return function ShapeRibbonPanel({ ribbon, t, onSelect, onHover, onBack, onDismiss }) {
     const [hoveredId, setHoveredId] = React.useState(null)
     const rendererRef = React.useRef(null)
     const canvasesRef = React.useRef(new Map())
@@ -60,6 +60,12 @@ export function createShapeRibbonPanel(React, { Button, createRenderer = createR
     React.useEffect(() => {
       if (!open) setHoveredId(null)
     }, [open, ribbon?.generation])
+
+    React.useEffect(() => {
+      onHover?.(open ? hoveredId : null)
+    }, [open, hoveredId, onHover])
+
+    React.useEffect(() => () => { onHover?.(null) }, [onHover])
 
     const drawCard = React.useCallback((card, yaw) => {
       const canvas = canvasesRef.current.get(card.id)
@@ -132,21 +138,6 @@ export function createShapeRibbonPanel(React, { Button, createRenderer = createR
       'data-streaming': ribbon.streaming ? 'true' : 'false',
       onKeyDown,
     },
-    selectedCard && h('div', {
-      className: 'pv-ribbon-glass pv-ribbon-actions',
-      role: 'group',
-      'aria-label': t('ribbonSelected', { index: selectedCard.index, label: selectedCard.label }),
-    },
-    h(Button, {
-      variant: 'primary', size: 'sm', className: 'pv-ribbon-btn pv-ribbon-btn-primary',
-      disabled: working || busy,
-      onClick: () => onUse(selectedCard.id),
-    }, t('ribbonUse', { index: selectedCard.index })),
-    h(Button, {
-      variant: 'ghost', size: 'sm', className: 'pv-ribbon-btn',
-      disabled: busy || ribbon.streaming,
-      onClick: () => onVary(selectedCard.id),
-    }, t('ribbonMoreLike'))),
     h('div', { className: 'pv-ribbon-column' },
       h('div', { className: 'pv-ribbon-top-controls' },
         ribbon.canGoBack && onBack && h('button', {

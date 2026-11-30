@@ -139,7 +139,52 @@ def _build_sweep(bd: Any, node: dict[str, Any], scale: float) -> Any:
         tang = path_edge.tangent_at(t)
         return bd.Plane(origin=pt, z_dir=tang)
 
+    def _sweep_segment(v0: Any, v1: Any, r0: float, r1: float) -> Any:
+        edge = bd.Edge.make_line(v0, v1)
+        ry_factor = 0.68 if sec_shape == 'oval' else 1.0
+        tang = (v1 - v0).normalized()
+        pl0 = bd.Plane(origin=v0, z_dir=tang)
+        if abs(r0 - r1) < 1e-3:
+            face0 = _section_face(bd, sec_shape, r0, r0 * ry_factor).moved(pl0.location)
+            return bd.sweep(face0, path=edge)
+        pl1 = bd.Plane(origin=v1, z_dir=tang)
+        f0 = _section_face(bd, sec_shape, r0, r0 * ry_factor).moved(pl0.location)
+        f1 = _section_face(bd, sec_shape, r1, r1 * ry_factor).moved(pl1.location)
+        return bd.loft([f0, f1])
+
+    def _sweep_polyline(rad_start: float, rad_end: float) -> Any:
+        # Build each straight beam cleanly with slight overlap into interior vertices and
+        # manifold corner joints so sharp multi-segment bends never produce zero-volume shells.
+        seg_lengths = [(vecs[i + 1] - vecs[i]).length for i in range(len(vecs) - 1)]
+        total_len = sum(seg_lengths) or 1.0
+        parts = []
+        acc = 0.0
+        for i in range(len(vecs) - 1):
+            a, b = vecs[i], vecs[i + 1]
+            seg_len = seg_lengths[i]
+            if seg_len < 1e-4:
+                continue
+            u0 = acc / total_len
+            acc += seg_len
+            u1 = acc / total_len
+            r0 = rad_start + (rad_end - rad_start) * u0
+            r1 = rad_start + (rad_end - rad_start) * u1
+            d = (b - a).normalized()
+            ext0 = min(r0 * 0.45, seg_len * 0.25) if i > 0 else 0.0
+            ext1 = min(r1 * 0.45, seg_len * 0.25) if i + 1 < len(vecs) - 1 else 0.0
+            parts.append(_sweep_segment(a - d * ext0, b + d * ext1, r0, r1))
+            if i > 0:
+                parts.append(bd.Solid.make_sphere(max(r0 * 0.98, 0.2)).move(bd.Location(a)))
+        if not parts:
+            raise ValueError('Sweep polyline has zero length')
+        combined = parts[0]
+        for extra in parts[1:]:
+            combined = combined + extra
+        return combined
+
     def _sweep_solid(rad_start: float, rad_end: float) -> Any:
+        if not smooth and len(vecs) >= 3:
+            return _sweep_polyline(rad_start, rad_end)
         ry_factor = 0.68 if sec_shape == 'oval' else 1.0
         if abs(rad_start - rad_end) < 1e-3:
             p0 = _plane_at(0.0)
@@ -243,21 +288,74 @@ def _build_node(bd: Any, node: dict[str, Any], scale: float) -> Any:
     return _expand_symmetry(bd, shape, node)
 
 
-def build(ops: dict[str, Any], size_mm: float = 40.0, label: str | None = None) -> Any:
+def _mount_plane(bd: Any, mount: dict[str, Any]) -> Any | None:
+    """Build the right-handed surface Plane matching viewer/ribbon/placement.js (X=-u, Y=+normal, Z=+v)."""
+    if not isinstance(mount, dict):
+        return None
+    surf = mount.get('mountSurface') if isinstance(mount.get('mountSurface'), dict) else mount
+    origin = mount.get('anchorMm') or surf.get('centerMm')
+    normal = mount.get('normal') or surf.get('normal')
+    u_axis = mount.get('uAxis') or surf.get('uAxis')
+    v_axis = mount.get('vAxis') or surf.get('vAxis')
+    if not (isinstance(origin, list) and len(origin) == 3 and isinstance(normal, list) and len(normal) == 3):
+        return None
+    n = bd.Vector(float(normal[0]), float(normal[1]), float(normal[2])).normalized()
+    if isinstance(u_axis, list) and len(u_axis) == 3 and isinstance(v_axis, list) and len(v_axis) == 3:
+        u = bd.Vector(float(u_axis[0]), float(u_axis[1]), float(u_axis[2])).normalized()
+        v = bd.Vector(float(v_axis[0]), float(v_axis[1]), float(v_axis[2])).normalized()
+        bx = -u
+        bz = bx.cross(n).normalized()
+        if bz.dot(v) < 0:
+            bx = -bx
+            bz = -bz
+    else:
+        up = bd.Vector(0.0, 0.0, 1.0) if abs(n.Z) < 0.85 else bd.Vector(1.0, 0.0, 0.0)
+        bx = n.cross(up).normalized()
+        bz = bx.cross(n).normalized()
+    return bd.Plane(origin=bd.Vector(float(origin[0]), float(origin[1]), float(origin[2])), x_dir=bx, z_dir=bz)
+
+
+def place_on_mount(shape: Any, mount: dict[str, Any]) -> Any:
+    """Transform a mount-local ``mount_mm`` solid onto the model's rigid mounting surface."""
+    import build123d as bd
+
+    plane = _mount_plane(bd, mount)
+    if plane is None:
+        return shape
+    return shape.moved(plane.location)
+
+
+def build(
+    ops: dict[str, Any],
+    size_mm: float = 40.0,
+    label: str | None = None,
+    mount: dict[str, Any] | None = None,
+) -> Any:
     """Build an exact build123d Solid from a canonical shape-ribbon op tree.
 
     Args:
         ops: Expanded op tree from ``meshState.shapeRibbon`` (``card.ops``).
-        size_mm: Target longest bounding-box dimension in millimetres (default 40 mm).
+        size_mm: Target longest bounding-box dimension in millimetres for unit-space ops (default 40 mm).
+            Ignored when ``ops['space'] == 'mount_mm'``, which already carries exact millimetres.
         label: Optional part label assigned to the returned shape.
+        mount: Optional ``confirmedPlacement`` / ``selectedPlacement`` dictionary. When supplied for a
+            ``mount_mm`` op tree, places the solid directly onto that mounting surface in model coordinates.
 
     Returns:
-        A build123d Shape/Solid scaled to ``size_mm`` in millimetres, Z up.
+        A build123d Shape/Solid in millimetres, Z up.
     """
     import build123d as bd
 
     if not isinstance(ops, dict) or 'op' not in ops:
         raise ValueError('Pass a canonical op tree dictionary with an "op" field')
+    if ops.get('space') == 'mount_mm':
+        built = _build_node(bd, ops, 1.0)
+        if mount is not None:
+            built = place_on_mount(built, mount)
+        if label:
+            built.label = label
+        return built
+
     unit_scale = 20.0
     raw = _build_node(bd, ops, unit_scale)
     bbox = raw.bounding_box()

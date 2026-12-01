@@ -52,7 +52,7 @@ const COPY: Record<string, string> = {
   open: 'Open', delete: 'Delete', deleteTitle: 'Delete "{name}"?',
   deleteMessage: "You can't get it back after this.", cancel: 'Cancel',
   updateDownloading: 'Downloading update', updateVerifying: 'Verifying',
-  updateRestart: 'Restart', updateRestartLabel: 'Restart to update',
+  updateRestarting: 'Restarting…', updateRestart: 'Restart', updateRestartLabel: 'Restart to update',
 }
 
 const project = (overrides: Record<string, unknown> = {}) => ({
@@ -437,7 +437,18 @@ it('shows background update progress and restarts directly only after verificati
   expect(restart).toHaveBeenCalledOnce()
 
   act(() => { publish({ phase: 'installing' }) })
+  expect(screen.getByRole('status', { name: 'Restarting…' }).textContent).toBe('Restarting…')
   expect(screen.queryByRole('button', { name: 'Restart to update' })).toBeNull()
+
+  act(() => { publish({ phase: 'error', version: '1.0.2', failure: 'install' }) })
+  const retryButton = screen.getByRole('button', { name: 'Restart to update' })
+  expect(retryButton.textContent).toBe('Restart')
+  fireEvent.click(retryButton)
+  expect(restart).toHaveBeenCalledTimes(2)
+
+  act(() => { publish({ phase: 'error', version: '1.0.2', failure: 'download' }) })
+  expect(screen.queryByRole('button', { name: 'Restart to update' })).toBeNull()
+
   toolbar.unmount()
   expect(dispose).toHaveBeenCalledOnce()
 })

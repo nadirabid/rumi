@@ -18,24 +18,29 @@ export function createBadgeEvents() {
      * @returns {Response} A stream that closes on request cancellation, disposal, or queue overflow.
      */
     response(signal) {
-      let unsubscribe = () => {}
+      let detach = () => {}
       const body = new ReadableStream({
         start(controller) {
           if (closed || signal.aborted) {
             controller.close()
             return
           }
+          let finished = false
           const subscriber = {
             send(frame) {
+              if (finished) return
               if (controller.desiredSize < frame.byteLength) subscriber.close()
               else controller.enqueue(frame)
             },
             close() {
-              unsubscribe()
-              controller.close()
+              if (finished) return
+              detach()
+              try { controller.close() }
+              catch (_alreadyClosed) { /* The stream may already be closed or cancelled by the transport. */ }
             },
           }
-          unsubscribe = () => {
+          detach = () => {
+            finished = true
             subscribers.delete(subscriber)
             signal.removeEventListener('abort', subscriber.close)
           }
@@ -43,7 +48,7 @@ export function createBadgeEvents() {
           signal.addEventListener('abort', subscriber.close, { once: true })
           controller.enqueue(connected)
         },
-        cancel() { unsubscribe() },
+        cancel() { detach() },
       }, new ByteLengthQueuingStrategy({ highWaterMark: maxQueueBytes }))
       return new Response(body, { headers: {
         'content-type': 'text/event-stream; charset=utf-8',

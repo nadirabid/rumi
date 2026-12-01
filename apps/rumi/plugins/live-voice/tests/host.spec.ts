@@ -125,8 +125,8 @@ async function fixture(acknowledge = true, config = {}, initiallyRunning = false
   }
   // The JavaScript plugin consumes only these service methods; Cordis owns the effects.
   apply(ctx as Context, { ...config, diagnosticsDirectory, endpoint: `http://127.0.0.1:${address.port}/v1/live/sessions` })
-  const request = (path: string, body?: object) => routes.get(`/api/live-voice${path}`)!(new Request(`http://rumi${path}`, {
-    method: body ? 'POST' : 'GET', body: body ? JSON.stringify(path === '/session' ? { sdp: 'v=0 test offer', ...body } : body) : undefined,
+  const request = (path: string, body?: object, signal?: AbortSignal) => routes.get(`/api/live-voice${path}`)!(new Request(`http://rumi${path}`, {
+    method: body ? 'POST' : 'GET', body: body ? JSON.stringify(path === '/session' ? { sdp: 'v=0 test offer', ...body } : body) : undefined, signal,
   }))
   return { injected, steered, registry: owner.get('liveVoice'), diagnosticsDirectory, owner, session, other, projectPath, otherProjectPath, frames, offers, authorizations, request, started, offered, respond, holdProviderClose, entered, idle, flushed: () => flushed, key: () => key }
 }
@@ -504,6 +504,21 @@ it('keeps a delegated task open and gives its result time to play after the dead
   const closed = once(socket, 'close')
   await vi.advanceTimersByTimeAsync(1)
   await closed
+})
+
+it('resolves a waiting /poll request immediately when its signal aborts without dropping later events', async () => {
+  const f = await fixture()
+  const { liveId } = await (await f.request('/session', { sessionId: 's' })).json()
+  const socket = await f.started.promise
+  const abort = new AbortController()
+  const waiting = f.request('/poll', { liveId }, abort.signal)
+  await Promise.resolve()
+  abort.abort()
+  expect(await (await waiting).json()).toEqual({ events: [], closed: false })
+
+  const next = f.request('/poll', { liveId })
+  socket.send(JSON.stringify({ type: 'session.output_audio.delta', delta: 'ABA=' }))
+  expect((await (await next).json()).events).toEqual([{ type: 'speaking' }])
 })
 
 

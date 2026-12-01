@@ -84,34 +84,232 @@ export async function forwardWebRequest(
   return new Response(response.body, { status: response.status, headers: outgoing })
 }
 
+/** Read-only POST endpoints whose handlers long-poll and must yield before update admission. */
+const GATED_POST_READ_PATHS = new Set(['/api/live-voice/poll'])
+
+/** Safe summary of one Host request currently tracked by {@link DesktopUpdateReadGate}. */
+export interface DesktopUpdateInFlightRequest {
+  readonly method: string
+  readonly pathname: string
+  readonly ageMs: number
+  readonly gated: boolean
+}
+
+interface TrackedInFlight {
+  readonly method: string
+  readonly pathname: string
+  readonly startedAt: number
+  readonly gated: boolean
+}
+
+interface ActiveGatedRead {
+  abort(reason: unknown): void
+}
+
+function updatePauseAbortError(): Error {
+  return new DOMException('Aborted for desktop update', 'AbortError')
+}
+
+function observeBodyLifetime(
+  body: ReadableStream<Uint8Array>,
+  onDone: () => void,
+): ReadableStream<Uint8Array> {
+  const upstream = body.getReader()
+  let settled = false
+  const finish = (): void => {
+    if (settled) return
+    settled = true
+    onDone()
+  }
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const chunk = await upstream.read()
+        if (settled) return
+        if (chunk.done) {
+          finish()
+          try { controller.close() }
+          catch (_alreadyClosed) { /* Downstream may have cancelled concurrently. */ }
+          return
+        }
+        controller.enqueue(chunk.value)
+      } catch (error) {
+        if (settled) return
+        finish()
+        try { controller.error(error) }
+        catch (_alreadyErrored) { /* Downstream may have cancelled concurrently. */ }
+      }
+    },
+    cancel(reason) {
+      finish()
+      return upstream.cancel(reason).catch((_cancelError: unknown) => {
+        // Upstream reader may already be closed or errored on disconnect.
+      })
+    },
+  })
+}
+
 /** Cancels renderer reads before update admission drains the Host, while preserving admitted writes. */
 export class DesktopUpdateReadGate {
-  private reads = new AbortController()
+  private paused = false
+  private readonly activeReads = new Set<ActiveGatedRead>()
+  private readonly inFlight = new Set<TrackedInFlight>()
 
   /** Stop long polls and streamed reads; subsequent reads receive a retryable response. */
-  pause(): void { this.reads.abort() }
+  pause(): void {
+    this.paused = true
+    const reason = updatePauseAbortError()
+    for (const active of [...this.activeReads]) active.abort(reason)
+  }
 
   /** Admit fresh reads after a cancelled or failed installation. */
-  resume(): void { if (this.reads.signal.aborted) this.reads = new AbortController() }
+  resume(): void { this.paused = false }
+
+  /**
+   * Snapshot currently active forwarded requests (without query parameters or credentials) for diagnostics.
+   * @returns Active requests ordered oldest-first.
+   */
+  snapshotInFlight(): DesktopUpdateInFlightRequest[] {
+    const now = Date.now()
+    return [...this.inFlight]
+      .map(entry => ({
+        method: entry.method,
+        pathname: entry.pathname,
+        ageMs: Math.max(0, now - entry.startedAt),
+        gated: entry.gated,
+      }))
+      .sort((a, b) => b.ageMs - a.ageMs)
+  }
 
   /**
    * Forward a renderer request with update cancellation applied only to reads.
-   * @param request Renderer request; writes retain their original cancellation and must drain in the Host.
-   * @param host Authenticated Host origin.
-   * @param cookie Shell-owned Host cookie.
+   * @param request - Renderer request; writes retain their original cancellation and must drain in the Host.
+   * @param host - Authenticated Host origin.
+   * @param cookie - Shell-owned Host cookie.
    * @returns Streamed response, or 503 when installation interrupts a read. Other failures propagate.
    */
   async forward(request: Request, host: string, cookie: string): Promise<Response> {
-    if (request.method !== 'GET' && request.method !== 'HEAD') return forwardWebRequest(request, host, cookie)
-    const signal = this.reads.signal
-    if (signal.aborted) return new Response(null, { status: 503 })
+    const pathname = new URL(request.url).pathname
+    const gated = request.method === 'GET' || request.method === 'HEAD'
+      || (request.method === 'POST' && GATED_POST_READ_PATHS.has(pathname))
+    if (!gated) {
+      const flight: TrackedInFlight = { method: request.method, pathname, startedAt: Date.now(), gated: false }
+      this.inFlight.add(flight)
+      let response: Response
+      try {
+        response = await forwardWebRequest(request, host, cookie)
+      } catch (error) {
+        this.inFlight.delete(flight)
+        throw error
+      }
+      if (response.body === null) {
+        this.inFlight.delete(flight)
+        return response
+      }
+      return new Response(
+        observeBodyLifetime(response.body, () => { this.inFlight.delete(flight) }),
+        { status: response.status, headers: response.headers },
+      )
+    }
+
+    if (this.paused) return new Response(null, { status: 503 })
+
+    // Retain a per-request AbortController strongly while the request or its response stream lives
+    // so GC cannot detach update cancellation from long-lived SSE or long-poll streams.
+    const controller = new AbortController()
+    const flight: TrackedInFlight = { method: request.method, pathname, startedAt: Date.now(), gated: true }
+    let cancelStream: ((reason: unknown) => void) | undefined
+    let cleaned = false
+    const cleanup = (): void => {
+      if (cleaned) return
+      cleaned = true
+      this.activeReads.delete(active)
+      this.inFlight.delete(flight)
+      request.signal.removeEventListener('abort', onRequestAbort)
+    }
+    const active: ActiveGatedRead = {
+      abort: (reason: unknown) => {
+        if (!controller.signal.aborted) controller.abort(reason)
+        cleanup()
+        cancelStream?.(reason)
+      },
+    }
+    const onRequestAbort = (): void => { active.abort(request.signal.reason) }
+    if (request.signal.aborted) controller.abort(request.signal.reason)
+    else request.signal.addEventListener('abort', onRequestAbort, { once: true })
+
+    this.activeReads.add(active)
+    this.inFlight.add(flight)
+
+    let response: Response
     try {
-      // Pass the combined signal directly to fetch; wrapping in new Request(request, { signal })
-      // creates an unretained internal AbortController in undici that GC can detach from open streams.
-      return await forwardWebRequest(request, host, cookie, AbortSignal.any([request.signal, signal]))
+      response = await forwardWebRequest(request, host, cookie, controller.signal)
     } catch (error) {
-      if (signal.aborted) return new Response(null, { status: 503 })
+      cleanup()
+      if (this.paused) return new Response(null, { status: 503 })
       throw error
     }
+
+    if (this.paused) {
+      cleanup()
+      void response.body?.cancel(updatePauseAbortError()).catch((_cancelError: unknown) => {
+        // Response body may already be closed when cancellation races with headers.
+      })
+      return new Response(null, { status: 503 })
+    }
+
+    if (response.body === null) {
+      cleanup()
+      return response
+    }
+
+    const upstream = response.body.getReader()
+    let downstreamController: ReadableStreamDefaultController<Uint8Array> | undefined
+    let settled = false
+    const abortStream = (reason: unknown): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      void upstream.cancel(reason).catch((_cancelError: unknown) => {
+        // Upstream reader may already be closed or errored on disconnect.
+      })
+      if (downstreamController !== undefined) {
+        try { downstreamController.error(reason) }
+        catch (_streamClosed) { /* Downstream controller may already be closed or errored. */ }
+      }
+    }
+    cancelStream = abortStream
+
+    const body = new ReadableStream<Uint8Array>({
+      start(streamController) {
+        downstreamController = streamController
+      },
+      async pull(streamController) {
+        try {
+          const chunk = await upstream.read()
+          if (settled) return
+          if (chunk.done) {
+            settled = true
+            cleanup()
+            try { streamController.close() }
+            catch (_alreadyClosed) { /* Downstream may have closed concurrently. */ }
+            return
+          }
+          streamController.enqueue(chunk.value)
+        } catch (error) {
+          if (settled) return
+          settled = true
+          cleanup()
+          try { streamController.error(error) }
+          catch (_alreadyErrored) { /* Downstream may have errored concurrently. */ }
+        }
+      },
+      cancel(reason) {
+        if (!controller.signal.aborted) controller.abort(reason)
+        abortStream(reason)
+      },
+    })
+
+    return new Response(body, { status: response.status, headers: response.headers })
   }
 }

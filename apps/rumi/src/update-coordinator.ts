@@ -8,6 +8,8 @@ import { gt, valid } from 'semver'
 import type { DesktopUpdateState } from './ipc.ts'
 import { DesktopUpdateHttpExecutor } from './update-http-executor.ts'
 import { DesktopUpdatePreparationError } from './update-error.ts'
+import { attachMacOSNativeUpdaterLogging, prepareMacOSSquirrelUpdate } from './macos-squirrel-handoff.ts'
+import type { DesktopUpdateLog } from './update-log.ts'
 
 const { autoUpdater } = electronUpdater
 
@@ -22,10 +24,12 @@ export class DesktopUpdateCoordinator {
   private current: DesktopUpdateState = { phase: 'idle' }
   private candidate: string | undefined
   private downloaded = false
+  private handedOffToInstaller = false
   private disposed = false
   private checkOperation: Promise<DesktopUpdateState> | undefined
   private downloadOperation: Promise<DesktopUpdateState> | undefined
   private installOperation: Promise<DesktopUpdateState> | undefined
+  private readonly detachNativeLogging: () => void
 
   private readonly onProgress = (progress: ProgressInfo): void => {
     if (this.downloadOperation === undefined || this.downloaded) return
@@ -36,11 +40,18 @@ export class DesktopUpdateCoordinator {
   private readonly onDownloaded = (info: UpdateInfo): void => {
     if (this.downloadOperation === undefined || info.version !== this.candidate) return
     this.downloaded = true
+    this.log?.info('coordinator', 'update archive downloaded and verified', { version: info.version })
   }
 
   private readonly onError = (error: Error): void => {
-    // Check/download promises own their failures. Installation can fail after quitAndInstall returns.
-    if (this.current.phase === 'installing') {
+    this.log?.error('coordinator', 'updater emitted error event', {
+      phase: this.current.phase,
+      handedOffToInstaller: this.handedOffToInstaller,
+      error: error.message,
+    })
+    // Check, download, and beforeRestart promises own their failures; only post-handoff installer errors surface asynchronously.
+    if (this.current.phase === 'installing' && this.handedOffToInstaller) {
+      this.handedOffToInstaller = false
       this.setState(this.failure(error, 'install'))
     }
   }
@@ -51,8 +62,9 @@ export class DesktopUpdateCoordinator {
    * @param updater - Process-owned Electron updater, replaceable at the network/platform test boundary.
    * @param enabled - Whether this process has a packaged update source.
    * @param currentVersion - Actual installed application version.
-   * @param channel - Installed package channel; omitted test/local callers retain nightly.
    * @param downloadResult - Once per completed download attempt, including platform preparation failures.
+   * @param channel - Installed package channel; omitted test/local callers retain nightly.
+   * @param log - Optional persistent updater diagnostic log.
    */
   constructor(
     private readonly publish: (state: DesktopUpdateState) => DesktopUpdateState,
@@ -62,6 +74,7 @@ export class DesktopUpdateCoordinator {
     private readonly currentVersion: () => string = () => app.getVersion(),
     private readonly downloadResult?: (success: boolean, reason?: string) => void,
     private readonly channel: 'nightly' | 'latest' = 'nightly',
+    private readonly log?: DesktopUpdateLog,
   ) {
     if (updater === autoUpdater) {
       // electron-updater omits this internal transport property from its public declarations.
@@ -71,7 +84,9 @@ export class DesktopUpdateCoordinator {
         Number(process.env.DSH_DESKTOP_UPDATE_HTTP_IDLE_TIMEOUT_MS ?? 60_000),
         (authInfo, callback) => { updater.emit('login', authInfo, callback) },
       )
+      if (log !== undefined) updater.logger = log.updaterLogger
     }
+    this.detachNativeLogging = log === undefined ? () => {} : attachMacOSNativeUpdaterLogging(this.updater, log)
     this.updater.autoDownload = false
     this.updater.autoInstallOnAppQuit = false
     this.updater.channel = channel
@@ -129,6 +144,16 @@ export class DesktopUpdateCoordinator {
   }
 
   /**
+   * Complete platform-specific staging before stopping the Host (for example, macOS Squirrel.Mac).
+   * Safe to call on non-macOS platforms or mocked updaters, where it resolves as a no-op.
+   * @returns Resolves once the platform installer is ready to receive `quitAndInstall()`.
+   */
+  async preparePlatformInstall(): Promise<void> {
+    this.assertLive()
+    await prepareMacOSSquirrelUpdate(this.updater, this.log)
+  }
+
+  /**
    * Install a prepared target.
    * @param version - Exact prepared version owned by the main process, never a renderer-selected URL.
    * @param options - Controls whether restart preparation skips its interactive confirmation dialog.
@@ -138,13 +163,17 @@ export class DesktopUpdateCoordinator {
     this.assertLive()
     if (!this.downloaded || this.downloadOperation !== undefined || version !== this.candidate) throw new Error('desktop update: confirmed target is not ready')
     this.installOperation ??= Promise.resolve().then(async () => {
+      this.handedOffToInstaller = false
       this.setState({ phase: 'installing', version })
       try {
         if (!await this.beforeRestart(options)) return this.setState({ phase: 'ready', version })
         this.assertLive()
+        this.handedOffToInstaller = true
+        this.log?.info('coordinator', 'invoking updater.quitAndInstall', { version })
         this.updater.quitAndInstall(true, true)
         return this.current
       } catch (error) {
+        this.handedOffToInstaller = false
         if (this.current.phase === 'error' && this.current.failedOperation === 'install') return this.current
         return this.setState(this.failure(error, 'install'))
       }
@@ -155,6 +184,7 @@ export class DesktopUpdateCoordinator {
   /** Remove owned listeners and prevent pending library operations from publishing into closed UI. */
   dispose(): void {
     this.disposed = true
+    this.detachNativeLogging()
     this.updater.off('download-progress', this.onProgress)
     this.updater.off('update-downloaded', this.onDownloaded)
     // Pending updater promises can still emit EventEmitter errors during shutdown.
@@ -168,7 +198,20 @@ export class DesktopUpdateCoordinator {
 
   private setState(state: DesktopUpdateState): DesktopUpdateState {
     if (!this.disposed) {
+      const previousPhase = this.current.phase
       this.current = state
+      if (state.phase !== previousPhase || state.phase === 'error') {
+        const logMethod = state.phase === 'error' ? 'error' : 'info'
+        this.log?.[logMethod]('coordinator', `state ${previousPhase} -> ${state.phase}`, {
+          version: state.version ?? null,
+          ...(state.phase === 'error' ? {
+            failedOperation: state.failedOperation ?? null,
+            preparationFailure: state.preparationFailure ?? null,
+            message: state.message ?? null,
+            technicalDetails: state.technicalDetails ?? null,
+          } : {}),
+        })
+      }
       this.publish(state)
     }
     return state

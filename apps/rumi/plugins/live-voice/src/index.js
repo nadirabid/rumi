@@ -188,7 +188,7 @@ export function apply(ctx, config) {
     const current = reservation;
     const entry = current && current.liveId === body?.liveId ? current.entry : undefined;
     if (!entry) return json({ error: 'live voice: unknown session', closed: true }, 404);
-    return json(await entry.poll(5_000));
+    return json(await entry.poll(5_000, request.signal));
   });
 
   register('/close', ['POST'], async (request) => {

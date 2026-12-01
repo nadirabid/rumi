@@ -223,6 +223,15 @@ export function createValidation(ctx, config, { view, notify, run = runValidatio
       return { status: 'accepted', path: item.path, fingerprint: item.fingerprint, report: summarizeValidationReport(item.report), printReady: false }
     }
     const stale = () => failure('stale_revision', 'The model changed during validation; discard these findings and call validation_mechanics again.')
+    if (!item.stages.assembly && !item.stages.geometry && !item.stages.fit) {
+      item.status = 'checking'; notify(id)
+      try {
+        if (!await runPrepare(id, item, current, signal)) return stale()
+      } catch (error) {
+        item.status = 'unavailable'; item.error = String(error.message ?? error)
+        throw error
+      } finally { notify(id) }
+    }
     for (const cheap of ['assembly', 'geometry', 'fit']) {
       if (!item.stages[cheap]) {
         item.status = 'checking'; notify(id)
@@ -257,20 +266,49 @@ export function createValidation(ctx, config, { view, notify, run = runValidatio
       throw error
     } finally { notify(id) }
   }
+  async function applyAssemblyStage(item, report) {
+    const saved = item.storage ? await item.storage.read() : { required: item.required }
+    const preserved = preserveMovement(saved.required, report.intent)
+    report.checks.push(...preserved.checks)
+    if (blocking(report)) report.status = 'needs_repair'
+    if (item.storage) await item.storage.write(preserved.required, null)
+    item.required = preserved.required
+  }
+  /** Run assembly, geometry, and fit in one subprocess pass; falls back if the runner returns a single-stage report. */
+  async function runPrepare(id, item, current, signal) {
+    const bytes = await bytesFor(id, item, signal)
+    const format = new TextDecoder().decode(bytes.subarray(0, 10)).startsWith('#usda 1.0') ? 'usd' : 'stl'
+    const report = await run(config, { ...item.input, format, bytes }, signal, 'prepare')
+    if (!await current()) return false
+    const preparedGeometry = report.preparedGeometry
+    delete report.preparedGeometry
+    const stages = report.stageReports
+    if (!stages?.assembly) {
+      // Fallback for runners/mocks that return a single report without per-stage splits.
+      await applyAssemblyStage(item, report)
+      item.stages.assembly = report
+      item.report = combined(item); item.status = item.report.status; item.error = null
+      return true
+    }
+    await applyAssemblyStage(item, stages.assembly)
+    item.stages.assembly = stages.assembly
+    if (!blocking(stages.assembly) && stages.geometry) {
+      item.stages.geometry = stages.geometry
+      if (!blocking(stages.geometry) && stages.fit) {
+        item.stages.fit = stages.fit
+        item.preparedGeometry = preparedGeometry ?? item.preparedGeometry
+      }
+    }
+    item.report = combined(item); item.status = item.report.status; item.error = null
+    return true
+  }
   /** Run one CAD validation stage for the current revision; false when the revision changed meanwhile. */
   async function runCheap(id, item, stage, current, signal) {
     const bytes = await bytesFor(id, item, signal)
     const format = new TextDecoder().decode(bytes.subarray(0, 10)).startsWith('#usda 1.0') ? 'usd' : 'stl'
     const report = await run(config, { ...item.input, format, bytes, volume: stage === 'geometry' ? null : item.input.volume }, signal, stage)
     if (!await current()) return false
-    if (stage === 'assembly') {
-      const saved = item.storage ? await item.storage.read() : { required: item.required }
-      const preserved = preserveMovement(saved.required, report.intent)
-      report.checks.push(...preserved.checks)
-      if (blocking(report)) report.status = 'needs_repair'
-      if (item.storage) await item.storage.write(preserved.required, null)
-      item.required = preserved.required
-    }
+    if (stage === 'assembly') await applyAssemblyStage(item, report)
     item.preparedGeometry = report.preparedGeometry ?? item.preparedGeometry
     delete report.preparedGeometry
     item.stages[stage] = report

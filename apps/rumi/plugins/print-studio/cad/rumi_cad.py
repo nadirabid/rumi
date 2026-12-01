@@ -678,7 +678,7 @@ def run_checks(usd: Path | str, model_directory: Path | str) -> dict[str, Any]:
         request_payload: dict[str, Any] = {
             'input': str(usd),
             'output': str(output),
-            'mechanicsOutput': str(scratch / 'mechanics.json'),
+            'checkClearance': True,
             'stage': 'all',
             'volume': None,
             'settings': settings,

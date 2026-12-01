@@ -22,11 +22,11 @@ export async function runValidation(config, input, signal) {
   return runValidationStage(config, input, signal, 'all')
 }
 
-/** Run one explicit check; fit retains prepared bodies for a later Bullet call.
+/** Run one explicit check; fit and prepare retain prepared bodies for a later Bullet call.
  * @param {object} config Resolved validation policy.
  * @param {object} input Immutable model snapshot.
  * @param {AbortSignal} signal Tool cancellation.
- * @param {string} stage assembly, geometry, fit, or all for integration tests.
+ * @param {string} stage assembly, geometry, fit, prepare, or all for integration tests.
  * @returns {Promise<object>} Findings and optional prepared physical geometry; subprocess failures reject.
  */
 export async function runValidationStage(config, input, signal, stage) {
@@ -44,22 +44,55 @@ export async function runValidationStage(config, input, signal, stage) {
     const mechanicsOutput = join(directory, 'mechanics.json')
     await writeFile(request, JSON.stringify({ input: path, output, transform: input.transform, volume: input.volume,
       settings: config.validation, profile: resolvePrintProfile(config.printProfile), stage,
-      ...(['all', 'fit'].includes(stage) ? { mechanicsOutput } : {}), ...(input.format === 'stl' ? { assembly: staticMetadata.assembly } : {}),
+      ...(['all', 'fit', 'prepare'].includes(stage) ? { mechanicsOutput } : {}), ...(input.format === 'stl' ? { assembly: staticMetadata.assembly } : {}),
     }), { flag: 'wx', mode: 0o600 })
     const script = fileURLToPath(new URL('./validate.py', import.meta.url)).replace(`${sep}app.asar${sep}`, `${sep}app.asar.unpacked${sep}`)
     signal.throwIfAborted()
     await runCadCheck(cad.executable, script, request, config.validationTimeoutMs, signal)
     const report = JSON.parse(await readFile(output, 'utf8'))
-    if (report?.version !== 1 || !['passed', 'review', 'needs_repair'].includes(report.status)
-      || report.printReady !== false || !Array.isArray(report.checks) || report.checks.length > 32
-      || !report.checks.every(c => typeof c.code === 'string' && Number.isSafeInteger(c.count) && c.count >= 0 && ['warning', 'error'].includes(c.severity))
-      || !['x', 'y', 'z'].every(a => Number.isFinite(report.dimensions?.[a]) && report.dimensions[a] >= 0)) throw new Error('Invalid CAD validation report')
+    const validateStageShape = candidate => {
+      if (candidate?.version !== 1 || !['passed', 'review', 'needs_repair'].includes(candidate.status)
+        || candidate.printReady !== false || !Array.isArray(candidate.checks) || candidate.checks.length > 32
+        || !candidate.checks.every(c => typeof c.code === 'string' && Number.isSafeInteger(c.count) && c.count >= 0 && ['warning', 'error'].includes(c.severity))
+        || !['x', 'y', 'z'].every(a => Number.isFinite(candidate.dimensions?.[a]) && candidate.dimensions[a] >= 0)) throw new Error('Invalid CAD validation report')
+    }
+    validateStageShape(report)
     metadata = report.robotError
       ? { declared: true, assembly: null, motionKeys: [], motionRanges: [], checks: [{ code: 'assembly_description_invalid', severity: 'error', count: 1, message: report.robotError }] }
       : report.robot ? validateRobotAssembly(report.robot) : staticMetadata
     delete report.robot
     delete report.robotError
     report.intent = { assembly: metadata.assembly, motionKeys: metadata.motionKeys, motionRanges: metadata.motionRanges }
+    if (stage === 'prepare' && report.stageReports?.assembly) {
+      const stages = {}
+      const asmReport = report.stageReports.assembly
+      validateStageShape(asmReport)
+      delete asmReport.robot; delete asmReport.robotError
+      asmReport.intent = report.intent
+      asmReport.checks.push(...metadata.checks)
+      asmReport.status = asmReport.checks.some(check => check.count && check.severity === 'error') ? 'needs_repair' : 'passed'
+      stages.assembly = asmReport
+      if (asmReport.status !== 'needs_repair' && report.stageReports.geometry) {
+        const geomReport = report.stageReports.geometry
+        validateStageShape(geomReport)
+        delete geomReport.robot; delete geomReport.robotError
+        geomReport.intent = report.intent
+        stages.geometry = geomReport
+        if (!geomReport.checks.some(check => check.count && check.severity === 'error') && report.stageReports.fit) {
+          const fitReport = report.stageReports.fit
+          validateStageShape(fitReport)
+          delete fitReport.robot; delete fitReport.robotError
+          fitReport.intent = report.intent
+          fitReport.printerVolumeChecked = input.volume !== null
+          stages.fit = fitReport
+          if (!fitReport.checks.some(check => check.severity === 'error' && check.count) && metadata.assembly) {
+            report.preparedGeometry = JSON.parse(await readFile(mechanicsOutput, 'utf8'))
+          }
+        }
+      }
+      report.stageReports = stages
+      return report
+    }
     if (stage !== 'all') {
       if (stage === 'assembly') {
         report.checks.push(...metadata.checks)

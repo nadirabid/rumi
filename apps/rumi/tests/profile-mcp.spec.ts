@@ -58,7 +58,8 @@ it('registers the configured compaction threshold on every active Rumi preset', 
   const registered: string[] = []
   const ctx = { agentPresets: { register(preset: { id: string; plugins: { id: string; config: { name: string; config: object }[] }[] }) {
     const group = preset.plugins.find(row => row.id === 'compaction')!
-    expect(group.config.find(row => row.name === '@deepseek-ai/dsh-compaction-basic')?.config).toEqual({ thresholdRatio: 0.3 })
+    expect(group.config.find(row => row.name === '@deepseek-ai/dsh-compaction-basic')?.config)
+      .toEqual({ thresholdRatio: 0.3, retainRatio: 0.06 })
     registered.push(preset.id)
   } } }
   for await (const _ of apply(ctx, Config.parse({ compactionThresholdRatio: 0.3 }))) { /* Registration runs while the plugin mounts. */ }

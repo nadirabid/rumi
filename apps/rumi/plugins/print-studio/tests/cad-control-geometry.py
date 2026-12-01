@@ -72,4 +72,21 @@ with tempfile.TemporaryDirectory(prefix='rumi-ctrl-geom-') as folder_str:
         cli_out = json.loads(out_path.read_text())
         assert cli_out['version'] == 1 and cli_out['cases'][0]['newIntersectionPairs'] == 1, cli_out
 
+    # Bipartite cross_intersections matches full intersection test for cross-body pairs
+    pts_a = [(-2, -2, 0), (2, -2, 0), (0, 2, 0)]
+    tris_a = [(0, 1, 2)]
+    pts_b_hit = [(0, -1, -1), (0, -1, 1), (0, 1, 0)]
+    tris_b = [(0, 1, 2)]
+    assert checker['cross_intersections'](pts_a, tris_a, pts_b_hit, tris_b) == {(0, 0)}
+    assert checker['cross_intersections'](pts_a, tris_a, pts_b_hit, tris_b, strict_interior=True) == {(0, 0)}
+    # Coplanar overlap
+    assert checker['cross_intersections'](cop_pts[:3], [(0, 1, 2)], cop_pts[3:], [(0, 1, 2)]) == {(0, 0)}
+    # Boundary-only touch (shared vertex at (0, 0, 0) from above): hit when strict_interior=False, ignored when True
+    pts_b_touch = [(0, 0, 0), (0, 0, 2), (1, 0, 2)]
+    assert checker['cross_intersections'](pts_a, tris_a, pts_b_touch, tris_b, strict_interior=False) == {(0, 0)}
+    assert checker['cross_intersections'](pts_a, tris_a, pts_b_touch, tris_b, strict_interior=True) == set()
+    # Disjoint bodies
+    pts_b_far = [(10, 0, 0), (12, 0, 0), (10, 2, 0)]
+    assert checker['cross_intersections'](pts_a, tris_a, pts_b_far, tris_b) == set()
+
 print('CAD_CONTROL_GEOMETRY_OK')

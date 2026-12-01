@@ -8,8 +8,9 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <iostream>
-#include <future>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -17,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 using Json = nlohmann::json;
@@ -106,11 +108,236 @@ struct Body {
     std::shared_ptr<btTriangleMesh> mesh;
     std::shared_ptr<btCollisionShape> shape;
 };
-// GImpact updates shape caches during collision detection; clone per worker for thread safety.
 // All meshes use btGImpactMeshShape so every pair uses GImpact's exact SAT triangle-triangle collider
 // (btGImpactCollisionAlgorithm::gimpact_vs_concave falls back to zero-margin GJK/EPA which drops contacts).
+// With BT_THREADSAFE=1, btGImpactMeshShapePart locks its mesh interface once at construction and narrowphase
+// queries only read the immutable quantized BVH and mesh buffers, so built shapes are safely shared across workers.
+static_assert(BT_THREADSAFE == 1, "Sharing btGImpactMeshShape across workers requires BT_THREADSAFE=1");
+// Pre-decoded single-precision conservative BVH bounds derived once from Bullet's quantized BVH.
+// Fast 2-way larger-box traversal feeds the exact set of overlapping triangle pairs into Bullet's
+// double-precision SAT collider without modifying Bullet's upstream source or contact math.
+struct FastBvhNode {
+    float cx, cy, cz;
+    float ex, ey, ez;
+    int left;   // -1 for leaf nodes
+    int right;  // triangle index for leaf nodes
+};
+struct FastBvh {
+    std::vector<FastBvhNode> nodes;
+    static std::shared_ptr<FastBvh> fromGImpact(const btGImpactQuantizedBvh* bvh) {
+        auto out = std::make_shared<FastBvh>();
+        const int n = bvh->getNodeCount();
+        out->nodes.resize(std::size_t(n));
+        for (int i = 0; i < n; ++i) {
+            btAABB box;
+            bvh->getNodeBound(i, box);
+            btVector3 c, e;
+            box.get_center_extend(c, e);
+            const double pad = 1e-6 * (1.0 + std::max({std::abs(c.x()), std::abs(c.y()), std::abs(c.z()), e.x(), e.y(), e.z()}));
+            FastBvhNode& dst = out->nodes[std::size_t(i)];
+            dst.cx = float(c.x()); dst.cy = float(c.y()); dst.cz = float(c.z());
+            dst.ex = float(e.x() + pad); dst.ey = float(e.y() + pad); dst.ez = float(e.z() + pad);
+            if (bvh->isLeafNode(i)) {
+                dst.left = -1;
+                dst.right = bvh->getNodeData(i);
+            } else {
+                dst.left = bvh->getLeftNode(i);
+                dst.right = bvh->getRightNode(i);
+            }
+        }
+        return out;
+    }
+};
+constexpr int kFastGImpactTag = 0x52464256;
+struct FastGImpactMeshShape : public btGImpactMeshShape {
+    std::shared_ptr<FastBvh> fastBvh;
+    explicit FastGImpactMeshShape(btStridingMeshInterface* meshInterface)
+        : btGImpactMeshShape(meshInterface) {
+        setUserIndex(kFastGImpactTag);
+    }
+};
+struct FloatTransformCache {
+    float r00, r01, r02, r10, r11, r12, r20, r21, r22;
+    float a00, a01, a02, a10, a11, a12, a20, a21, a22;
+    float tx, ty, tz, tPad;
+};
+static inline bool overlapClass2(
+    const FastBvhNode& a, const FastBvhNode& b,
+    const FloatTransformCache& m10, float dx, float dy, float dz) noexcept {
+    const float t0 = m10.r00 * dx + m10.r10 * dy + m10.r20 * dz;
+    const float s0 = m10.a00 * a.ex + m10.a10 * a.ey + m10.a20 * a.ez + b.ex + m10.tPad;
+    if (std::fabs(t0) > s0) return false;
+    const float t1 = m10.r01 * dx + m10.r11 * dy + m10.r21 * dz;
+    const float s1 = m10.a01 * a.ex + m10.a11 * a.ey + m10.a21 * a.ez + b.ey + m10.tPad;
+    if (std::fabs(t1) > s1) return false;
+    const float t2 = m10.r02 * dx + m10.r12 * dy + m10.r22 * dz;
+    const float s2 = m10.a02 * a.ex + m10.a12 * a.ey + m10.a22 * a.ez + b.ez + m10.tPad;
+    return std::fabs(t2) <= s2;
+}
+static void fastFindPairs(
+    const FastBvh& b0, const btGImpactQuantizedBvh* q0, const btTransform& t0,
+    const FastBvh& b1, const btGImpactQuantizedBvh* q1, const btTransform& t1,
+    btPairSet& pairs) {
+    if (b0.nodes.empty() || b1.nodes.empty()) return;
+    BT_BOX_BOX_TRANSFORM_CACHE tc;
+    tc.calc_from_homogenic(t0, t1);
+    const btMatrix3x3& R = tc.m_R1to0;
+    const btVector3& T = tc.m_T1to0;
+    const float eps = 1e-6f;
+    const float tPad = 1e-6f * (1.0f + float(std::abs(T[0]) + std::abs(T[1]) + std::abs(T[2])));
+    FloatTransformCache m10{
+        float(R[0][0]), float(R[0][1]), float(R[0][2]),
+        float(R[1][0]), float(R[1][1]), float(R[1][2]),
+        float(R[2][0]), float(R[2][1]), float(R[2][2]),
+        float(std::abs(R[0][0])) + eps, float(std::abs(R[0][1])) + eps, float(std::abs(R[0][2])) + eps,
+        float(std::abs(R[1][0])) + eps, float(std::abs(R[1][1])) + eps, float(std::abs(R[1][2])) + eps,
+        float(std::abs(R[2][0])) + eps, float(std::abs(R[2][1])) + eps, float(std::abs(R[2][2])) + eps,
+        float(T[0]), float(T[1]), float(T[2]), tPad,
+    };
+    const btVector3 T01 = -(R.transpose() * T);
+    FloatTransformCache m01{
+        m10.r00, m10.r10, m10.r20,
+        m10.r01, m10.r11, m10.r21,
+        m10.r02, m10.r12, m10.r22,
+        m10.a00, m10.a10, m10.a20,
+        m10.a01, m10.a11, m10.a21,
+        m10.a02, m10.a12, m10.a22,
+        float(T01[0]), float(T01[1]), float(T01[2]), tPad,
+    };
+
+    const FastBvhNode* n0Arr = b0.nodes.data();
+    const FastBvhNode* n1Arr = b1.nodes.data();
+    {
+        btAABB root0, root1;
+        q0->getNodeBound(0, root0);
+        q1->getNodeBound(0, root1);
+        if (!root0.overlapping_trans_cache(root1, tc, true)) return;
+    }
+
+    thread_local std::vector<std::pair<int, int>> stack;
+    stack.clear();
+    stack.emplace_back(0, 0);
+    while (!stack.empty()) {
+        const auto [i0, i1] = stack.back();
+        stack.pop_back();
+        const FastBvhNode& a = n0Arr[i0];
+        const FastBvhNode& b = n1Arr[i1];
+        const bool leaf0 = a.left < 0;
+        const bool leaf1 = b.left < 0;
+        if (leaf0 && leaf1) {
+            btAABB box0, box1;
+            q0->getNodeBound(i0, box0);
+            q1->getNodeBound(i1, box1);
+            if (box0.overlapping_trans_cache(box1, tc, false)) {
+                pairs.push_pair(a.right, b.right);
+            }
+            continue;
+        }
+        const bool split0 = leaf0 ? false : (leaf1 ? true : (a.ex + a.ey + a.ez) >= (b.ex + b.ey + b.ez));
+        if (split0) {
+            const float bx0 = m10.r00 * b.cx + m10.r01 * b.cy + m10.r02 * b.cz + m10.tx;
+            const float by0 = m10.r10 * b.cx + m10.r11 * b.cy + m10.r12 * b.cz + m10.ty;
+            const float bz0 = m10.r20 * b.cx + m10.r21 * b.cy + m10.r22 * b.cz + m10.tz;
+            const float bex = m10.a00 * b.ex + m10.a01 * b.ey + m10.a02 * b.ez + tPad;
+            const float bey = m10.a10 * b.ex + m10.a11 * b.ey + m10.a12 * b.ez + tPad;
+            const float bez = m10.a20 * b.ex + m10.a21 * b.ey + m10.a22 * b.ez + tPad;
+            const int children[2] = {a.right, a.left};
+            for (int cIdx : children) {
+                const FastBvhNode& c = n0Arr[cIdx];
+                const float dx = bx0 - c.cx;
+                if (std::fabs(dx) > c.ex + bex) continue;
+                const float dy = by0 - c.cy;
+                if (std::fabs(dy) > c.ey + bey) continue;
+                const float dz = bz0 - c.cz;
+                if (std::fabs(dz) > c.ez + bez) continue;
+                if (overlapClass2(c, b, m10, dx, dy, dz)) {
+                    stack.emplace_back(cIdx, i1);
+                }
+            }
+        } else {
+            const float ax1 = m01.r00 * a.cx + m01.r01 * a.cy + m01.r02 * a.cz + m01.tx;
+            const float ay1 = m01.r10 * a.cx + m01.r11 * a.cy + m01.r12 * a.cz + m01.ty;
+            const float az1 = m01.r20 * a.cx + m01.r21 * a.cy + m01.r22 * a.cz + m01.tz;
+            const float aex = m01.a00 * a.ex + m01.a01 * a.ey + m01.a02 * a.ez + tPad;
+            const float aey = m01.a10 * a.ex + m01.a11 * a.ey + m01.a12 * a.ez + tPad;
+            const float aez = m01.a20 * a.ex + m01.a21 * a.ey + m01.a22 * a.ez + tPad;
+            const int children[2] = {b.right, b.left};
+            for (int cIdx : children) {
+                const FastBvhNode& c = n1Arr[cIdx];
+                const float dx = ax1 - c.cx;
+                if (std::fabs(dx) > c.ex + aex) continue;
+                const float dy = ay1 - c.cy;
+                if (std::fabs(dy) > c.ey + aey) continue;
+                const float dz = az1 - c.cz;
+                if (std::fabs(dz) > c.ez + aez) continue;
+                if (overlapClass2(c, a, m01, dx, dy, dz)) {
+                    stack.emplace_back(i0, cIdx);
+                }
+            }
+        }
+    }
+}
+class FastGImpactCollisionAlgorithm : public btGImpactCollisionAlgorithm {
+public:
+    using btGImpactCollisionAlgorithm::btGImpactCollisionAlgorithm;
+
+    void processCollision(
+        const btCollisionObjectWrapper* body0Wrap,
+        const btCollisionObjectWrapper* body1Wrap,
+        const btDispatcherInfo& dispatchInfo,
+        btManifoldResult* resultOut) override {
+        const auto* shape0 = body0Wrap->getCollisionShape();
+        const auto* shape1 = body1Wrap->getCollisionShape();
+        if (shape0->getShapeType() == GIMPACT_SHAPE_PROXYTYPE && shape1->getShapeType() == GIMPACT_SHAPE_PROXYTYPE
+            && shape0->getUserIndex() == kFastGImpactTag && shape1->getUserIndex() == kFastGImpactTag) {
+            const auto* m0 = static_cast<const FastGImpactMeshShape*>(shape0);
+            const auto* m1 = static_cast<const FastGImpactMeshShape*>(shape1);
+            if (m0->fastBvh && m1->fastBvh && m0->getMeshPartCount() == 1 && m1->getMeshPartCount() == 1) {
+                clearCache();
+                m_resultOut = resultOut;
+                m_dispatchInfo = &dispatchInfo;
+                m_part0 = 0;
+                m_part1 = 0;
+                thread_local btPairSet pairs;
+                pairs.resize(0);
+                const auto* part0 = m0->getMeshPart(0);
+                const auto* part1 = m1->getMeshPart(0);
+                fastFindPairs(*m0->fastBvh, part0->getBoxSet(), body0Wrap->getWorldTransform(),
+                              *m1->fastBvh, part1->getBoxSet(), body1Wrap->getWorldTransform(), pairs);
+                if (pairs.size() > 0) {
+                    collide_sat_triangles(body0Wrap, body1Wrap, part0, part1, &pairs[0].m_index1, pairs.size());
+                }
+                if (getLastManifold()) m_resultOut->refreshContactPoints();
+                return;
+            }
+        }
+        btGImpactCollisionAlgorithm::processCollision(body0Wrap, body1Wrap, dispatchInfo, resultOut);
+    }
+
+    struct FastCreateFunc : public btCollisionAlgorithmCreateFunc {
+        btCollisionAlgorithm* CreateCollisionAlgorithm(
+            btCollisionAlgorithmConstructionInfo& ci,
+            const btCollisionObjectWrapper* body0Wrap,
+            const btCollisionObjectWrapper* body1Wrap) override {
+            void* mem = ci.m_dispatcher1->allocateCollisionAlgorithm(sizeof(FastGImpactCollisionAlgorithm));
+            return new (mem) FastGImpactCollisionAlgorithm(ci, body0Wrap, body1Wrap);
+        }
+    };
+
+    static void registerFast(btCollisionDispatcher* dispatcher) {
+        static FastCreateFunc s_fast_cf;
+        for (int i = 0; i < MAX_BROADPHASE_COLLISION_TYPES; ++i) {
+            dispatcher->registerCollisionCreateFunc(GIMPACT_SHAPE_PROXYTYPE, i, &s_fast_cf);
+            dispatcher->registerCollisionCreateFunc(i, GIMPACT_SHAPE_PROXYTYPE, &s_fast_cf);
+        }
+    }
+};
+static_assert(sizeof(FastGImpactCollisionAlgorithm) == sizeof(btGImpactCollisionAlgorithm),
+              "FastGImpactCollisionAlgorithm must fit in Bullet collision algorithm pool");
 void buildShape(Body& b) {
     b.mesh=std::make_shared<btTriangleMesh>(true,false);
+    b.mesh->preallocateVertices(int(b.triangles.size()*3));
+    b.mesh->preallocateIndices(int(b.triangles.size()*3));
     btVector3 lo(1e30,1e30,1e30), hi(-1e30,-1e30,-1e30);
     for(auto triangle:b.triangles) {
         btVector3 points[3];
@@ -121,23 +348,23 @@ void buildShape(Body& b) {
         b.mesh->addTriangle(points[0],points[1],points[2],false);
     }
     b.localMin=lo; b.localMax=hi;
-    auto gimpact=std::make_shared<btGImpactMeshShape>(b.mesh.get());
+    auto gimpact=std::make_shared<FastGImpactMeshShape>(b.mesh.get());
     gimpact->setMargin(0); gimpact->updateBound();
+    if(gimpact->getMeshPartCount()==1) gimpact->fastBvh=FastBvh::fromGImpact(gimpact->getMeshPart(0)->getBoxSet());
     b.shape=std::move(gimpact);
 }
-std::vector<Body> cloneBodies(const std::vector<Body>& source) {
-    std::vector<Body> result;
-    result.reserve(source.size());
-    for (const auto& b : source) {
-        Body copy;
-        copy.id=b.id; copy.isStatic=b.isStatic; copy.vertices=b.vertices; copy.triangles=b.triangles;
-        copy.com=b.com; copy.moments=b.moments; copy.localMin=b.localMin; copy.localMax=b.localMax;
-        copy.basis=b.basis; copy.inertia=b.inertia; copy.mass=b.mass;
-        buildShape(copy);
-        result.push_back(std::move(copy));
+struct Vec3KeyHash {
+    std::size_t operator()(const std::array<double,3>& key) const noexcept {
+        std::size_t h=0;
+        for(double coord:key) {
+            double normalized=coord==0.0?0.0:coord;
+            std::uint64_t bits=0;
+            std::memcpy(&bits,&normalized,sizeof(bits));
+            h^=std::hash<std::uint64_t>{}(bits)+0x9e3779b97f4a7c15ULL+(h<<6)+(h>>2);
+        }
+        return h;
     }
-    return result;
-}
+};
 std::pair<btVector3,btVector3> worldAabb(const Body& b, const btTransform& tr, double pad = 0) {
     const btVector3 half=(b.localMax-b.localMin)*0.5;
     const btVector3 center=(b.localMin+b.localMax)*0.5;
@@ -155,27 +382,34 @@ int root(std::vector<int>& groups, int i) {
     while (groups[i] != i) { groups[i] = groups[groups[i]]; i = groups[i]; }
     return i;
 }
-Body body(const Json& value, const Settings& s, std::size_t& totalTriangles, std::size_t& totalVertices, bool fixed = false) {
+Body body(const Json& value, const Settings& s, std::size_t& totalTriangles, std::size_t& totalVertices, bool fixed = false, bool buildCollisionShape = true) {
     Body b; b.id = text(value,"id");
     if (!value.contains("vertices") || !value.at("vertices").is_array() || !value.contains("triangles") || !value.at("triangles").is_array()) throw Invalid("Body requires vertices and triangles arrays");
-    totalVertices += value.at("vertices").size(); totalTriangles += value.at("triangles").size();
-    if (totalVertices > maxVertices || totalTriangles > maxTriangles || value.at("vertices").size() < 4 || value.at("triangles").size() < 4) throw Invalid("Assembly geometry exceeds supported limits");
-    std::map<std::array<double,3>,int> unique;
+    const auto& rawVertices = value.at("vertices");
+    const auto& rawTriangles = value.at("triangles");
+    totalVertices += rawVertices.size(); totalTriangles += rawTriangles.size();
+    if (totalVertices > maxVertices || totalTriangles > maxTriangles || rawVertices.size() < 4 || rawTriangles.size() < 4) throw Invalid("Assembly geometry exceeds supported limits");
+    std::unordered_map<std::array<double,3>,int,Vec3KeyHash> unique;
+    unique.reserve(rawVertices.size());
     std::vector<int> canonical;
-    for (const auto& point : value.at("vertices")) {
+    canonical.reserve(rawVertices.size());
+    b.vertices.reserve(rawVertices.size());
+    for (const auto& point : rawVertices) {
         auto v = vector(point,.001);
         std::array<double,3> key{v.x(),v.y(),v.z()};
         auto [entry, added] = unique.emplace(key,int(unique.size()));
         canonical.push_back(entry->second);
         b.vertices.push_back(v);
     }
-    std::vector<int> groups(value.at("triangles").size()); std::iota(groups.begin(),groups.end(),0);
+    std::vector<int> groups(rawTriangles.size()); std::iota(groups.begin(),groups.end(),0);
     struct Edge { int count=0, orientation=0, firstFace=0; };
-    std::map<std::pair<int,int>,Edge> edges;
+    std::unordered_map<std::uint64_t,Edge> edges;
+    edges.reserve(rawTriangles.size()*3/2+16);
+    b.triangles.reserve(rawTriangles.size());
     // Signed tetrahedra use a nearby origin so scene placement does not cancel small moments.
     btVector3 reference=b.vertices.front();
     double volume = 0; btVector3 first(0,0,0); btMatrix3x3 second(0,0,0,0,0,0,0,0,0);
-    for (const auto& face : value.at("triangles")) {
+    for (const auto& face : rawTriangles) {
         if (!face.is_array() || face.size() != 3) throw Invalid("Each triangle must contain three indices");
         std::array<int,3> indices;
         for (int i=0;i<3;++i) {
@@ -189,7 +423,8 @@ Body body(const Json& value, const Settings& s, std::size_t& totalTriangles, std
         int faceIndex=int(b.triangles.size());
         for (int i=0;i<3;++i) {
             int x=canonical[indices[i]], y=canonical[indices[(i+1)%3]];
-            auto& edge=edges[{std::min(x,y),std::max(x,y)}];
+            const std::uint64_t edgeKey=(std::uint64_t(std::uint32_t(std::min(x,y)))<<32)|std::uint64_t(std::uint32_t(std::max(x,y)));
+            auto& edge=edges[edgeKey];
             if(edge.count==0) edge.firstFace=faceIndex;
             else groups[root(groups,faceIndex)]=root(groups,edge.firstFace);
             ++edge.count; edge.orientation += x<y?1:-1;
@@ -223,7 +458,7 @@ Body body(const Json& value, const Settings& s, std::size_t& totalTriangles, std
     if(!b.topology.empty()) return b;
     // The fixed root needs no inertia frame; keep its contact tree aligned with the exported geometry.
     if (fixed) { b.basis.setIdentity(); b.isStatic=true; }
-    buildShape(b);
+    if (buildCollisionShape) buildShape(b);
     return b;
 }
 struct Connection {
@@ -265,14 +500,14 @@ struct World {
     btDiscreteDynamicsWorld world{&dispatcher,&broadphase,&solver,&configuration};
     std::vector<std::unique_ptr<btRigidBody>> bodies;
     std::set<std::size_t> removed;
-    World(std::vector<Body>& definitions,std::size_t fixture,const Settings& s,const State* initial=nullptr,const std::vector<bool>* active=nullptr,const std::vector<bool>* movingGroup=nullptr) {
-        btGImpactCollisionAlgorithm::registerAlgorithm(&dispatcher);
+    World(const std::vector<Body>& definitions,std::size_t fixture,const Settings& s,const State* initial=nullptr,const std::vector<bool>* active=nullptr,const std::vector<bool>* movingGroup=nullptr) {
+        FastGImpactCollisionAlgorithm::registerFast(&dispatcher);
         world.setGravity(s.gravity);
         world.getSolverInfo().m_numIterations=s.iterations;
         world.getSolverInfo().m_splitImpulse=true;
         world.getSolverInfo().m_splitImpulsePenetrationThreshold=0;
         for(std::size_t i=0;i<definitions.size();++i) {
-            auto& part = definitions[i];
+            const auto& part = definitions[i];
             bool fixed = i == fixture;
             btRigidBody::btRigidBodyConstructionInfo info(
                 fixed ? 0 : part.mass, nullptr, part.shape.get(), fixed ? btVector3(0, 0, 0) : part.moments);
@@ -379,7 +614,7 @@ struct Trial {Json result;State finalState;};
 // A free body under a retention load travels retentionLoad/2 times the bound within the probe; arrest compares drift over the final arrestWindow of the probe.
 constexpr double retentionLoad=4,arrestWindow=.25,arrestFraction=.25;
 // Loads exercise contacts. The declared connections are observed, never added to Bullet as constraints.
-Trial trial(std::vector<Body>& definitions,std::size_t fixture,const std::vector<Connection>& connections,const Settings& s,
+Trial trial(const std::vector<Body>& definitions,std::size_t fixture,const std::vector<Connection>& connections,const Settings& s,
             const State* initial,const std::map<std::size_t,double>& targets,std::size_t loaded,btVector3 force,btVector3 torque,
             const std::string& kind,double duration,int& budget,const std::vector<bool>* active=nullptr) {
     int steps=int(std::ceil(duration/s.dt));
@@ -560,7 +795,7 @@ std::vector<DisassemblyStep> parseDisassemblySteps(
 }
 struct RouteResult {std::string status,code;Json steps,details;};
 // Sampled reverse-disassembly checks preserve the order of removed physical pieces.
-RouteResult assemblyRoute(std::vector<Body>& definitions,std::size_t fixture,const std::vector<DisassemblyStep>& steps,const Settings& s,int& budget) {
+RouteResult assemblyRoute(const std::vector<Body>& definitions,std::size_t fixture,const std::vector<DisassemblyStep>& steps,const Settings& s,int& budget) {
     std::set<std::size_t> removed;Json complete=Json::array();
     std::vector<bool> active(definitions.size(),true);
     bool usedExtended=false;
@@ -706,10 +941,34 @@ Json evaluate(const Json& request) {
     if(!a.at("parts").is_array() || a.at("parts").size()!=request.at("bodies").size())throw Invalid("Assembly must map every physical body");
     if(!a.at("connections").is_array() || a.at("connections").size()>128)throw Invalid("Expected at most 128 connections");
     std::vector<Body> bodies;std::map<std::string,std::size_t> names;std::size_t triangles=0,vertices=0;
+    bodies.reserve(request.at("bodies").size());
     for(const auto& input:request.at("bodies")) {
-        Body b=body(input,s,triangles,vertices,text(input,"id")==text(a,"root"));
+        Body b=body(input,s,triangles,vertices,text(input,"id")==text(a,"root"),false);
         if(!names.emplace(b.id,bodies.size()).second)throw Invalid("Body ids must be unique");
         bodies.push_back(std::move(b));
+    }
+    {
+        std::vector<std::size_t> shapeIndices;
+        shapeIndices.reserve(bodies.size());
+        for(std::size_t i=0;i<bodies.size();++i) if(bodies[i].topology.empty()) shapeIndices.push_back(i);
+        const int buildWorkers=std::min(s.retentionWorkers,int(shapeIndices.size()));
+        if(buildWorkers<=1) {
+            for(std::size_t idx:shapeIndices) buildShape(bodies[idx]);
+        } else {
+            std::atomic<std::size_t> nextShape{0};
+            std::vector<std::thread> pool;
+            pool.reserve(std::size_t(buildWorkers));
+            for(int w=0;w<buildWorkers;++w) {
+                pool.emplace_back([&] {
+                    for(;;) {
+                        const std::size_t pos=nextShape.fetch_add(1,std::memory_order_relaxed);
+                        if(pos>=shapeIndices.size()) break;
+                        buildShape(bodies[shapeIndices[pos]]);
+                    }
+                });
+            }
+            for(auto& th:pool) th.join();
+        }
     }
     std::set<std::string> parts,meshes;
     for(const auto& p:a.at("parts"))if(!parts.insert(text(p,"id")).second || !meshes.insert(text(p,"mesh")).second || !names.count(text(p,"id")))throw Invalid("Every part needs a unique physical mesh and body id");
@@ -836,16 +1095,6 @@ Json evaluate(const Json& request) {
         }
         return true;
     };
-    std::vector<std::vector<Body>> workerBodies;
-    auto ensureWorkers=[&](int count) {
-        if(count<=1)return;
-        const int have=int(workerBodies.size());
-        if(have>=count)return;
-        workerBodies.resize(count);
-        std::vector<std::future<std::vector<Body>>> pending;
-        for(int i=have;i<count;++i)pending.push_back(std::async(std::launch::async,[&] {return cloneBodies(bodies);}));
-        for(int i=have;i<count;++i)workerBodies[i]=pending[i-have].get();
-    };
     auto localCluster=[&](std::size_t index,const State& state) {
         std::vector<bool> active(bodies.size(),false);
         active[fixture]=true;
@@ -866,14 +1115,14 @@ Json evaluate(const Json& request) {
         return active;
     };
     struct RetentionTask {
+        std::size_t stateIndex;
         std::size_t connIndex;
         std::size_t clusterIndex;
         btVector3 force, torque;
         std::string inconclusiveReason;
     };
-    auto runRetentionSet=[&](const std::vector<std::size_t>& connIndices,const State& state) {
-        std::vector<std::vector<bool>> clusters;
-        std::vector<RetentionTask> tasks;
+    auto appendRetentionTasks=[&](const std::vector<std::size_t>& connIndices,std::size_t stateIndex,const State& state,
+                                  std::vector<std::vector<bool>>& clusters,std::vector<RetentionTask>& tasks) {
         for(std::size_t index : connIndices) {
             const auto& c=connections[index];
             if(isFrictionRetainer(c))continue;
@@ -884,16 +1133,16 @@ Json evaluate(const Json& request) {
             if(c.kind!="revolute" && !isRotationalRetainer(c))rotations.push_back(c.axis);
             double force=retentionLoad*mass*s.retentionTravel/(s.retentionDuration*s.retentionDuration);
             if(force>s.force) {
-                tasks.push_back({index,0,btVector3(0,0,0),btVector3(0,0,0),"force_cap"});
-                break;
+                tasks.push_back({stateIndex,index,0,btVector3(0,0,0),btVector3(0,0,0),"force_cap"});
+                return true;
             }
             const std::size_t clusterIdx=clusters.size();
             bool torqueCapped=false;
             std::vector<RetentionTask> connTasks;
             connTasks.reserve((translations.size()+rotations.size())*2);
             for(auto axis:translations) {
-                connTasks.push_back({index,clusterIdx,axis*-force,btVector3(0,0,0),""});
-                connTasks.push_back({index,clusterIdx,axis*force,btVector3(0,0,0),""});
+                connTasks.push_back({stateIndex,index,clusterIdx,axis*-force,btVector3(0,0,0),""});
+                connTasks.push_back({stateIndex,index,clusterIdx,axis*force,btVector3(0,0,0),""});
             }
             for(auto axis:rotations) {
                 auto worldAxis=state.transforms[c.parent].getBasis()*axis;
@@ -902,35 +1151,39 @@ Json evaluate(const Json& request) {
                 if(c.parent!=fixture)inverse+=worldAxis.dot(parentBasis*btMatrix3x3(1/parent.moments.x(),0,0,0,1/parent.moments.y(),0,0,0,1/parent.moments.z())*parentBasis.transpose()*worldAxis);
                 double torque=retentionLoad/inverse*s.retentionTilt/(s.retentionDuration*s.retentionDuration);
                 if(torque>s.torque) {torqueCapped=true;break;}
-                connTasks.push_back({index,clusterIdx,btVector3(0,0,0),axis*-torque,""});
-                connTasks.push_back({index,clusterIdx,btVector3(0,0,0),axis*torque,""});
+                connTasks.push_back({stateIndex,index,clusterIdx,btVector3(0,0,0),axis*-torque,""});
+                connTasks.push_back({stateIndex,index,clusterIdx,btVector3(0,0,0),axis*torque,""});
             }
             if(torqueCapped) {
-                tasks.push_back({index,0,btVector3(0,0,0),btVector3(0,0,0),"torque_cap"});
-                break;
+                tasks.push_back({stateIndex,index,0,btVector3(0,0,0),btVector3(0,0,0),"torque_cap"});
+                return true;
             }
             clusters.push_back(localCluster(index,state));
             tasks.insert(tasks.end(),connTasks.begin(),connTasks.end());
         }
-        if(tasks.empty())return true;
-        const int steps=int(std::ceil(s.retentionDuration/s.dt));
-        const int workers=std::min(s.retentionWorkers,int(tasks.size()));
-        if(workers==1) {
-            for(const auto& task : tasks) {
-                if(!task.inconclusiveReason.empty()) {
-                    finding("probe_inconclusive",connections[task.connIndex].id,"warning",{{"reason",task.inconclusiveReason}});
-                    return false;
-                }
-                int reserved=budget;
-                auto t=trial(bodies,fixture,connections,s,&state,{},task.connIndex,
-                    task.force,task.torque,"retention",s.retentionDuration,reserved,&clusters[task.clusterIndex]);
-                if(budget+steps<=s.maxTotalSteps)budget+=steps;
-                if(!accept(t,task.connIndex))return false;
-            }
-            return true;
-        }
-        ensureWorkers(workers);
+        return false;
+    };
+    const int retentionStepCount=int(std::ceil(s.retentionDuration/s.dt));
+    auto executeRetentionBatch=[&](const std::vector<State>& states,const std::vector<std::vector<bool>>& clusters,
+                                   const std::vector<RetentionTask>& tasks,int baseBudget) {
         std::vector<Trial> outcomes(tasks.size());
+        if(tasks.empty()) return std::pair{std::move(outcomes),std::size_t(0)};
+        const int workers=std::min(s.retentionWorkers,int(tasks.size()));
+        if(workers<=1) {
+            int runningBudget=baseBudget;
+            std::size_t completed=0;
+            for(std::size_t idx=0;idx<tasks.size();++idx) {
+                completed=idx+1;
+                const auto& task=tasks[idx];
+                if(!task.inconclusiveReason.empty()) break;
+                int reserved=runningBudget;
+                outcomes[idx]=trial(bodies,fixture,connections,s,&states[task.stateIndex],{},task.connIndex,
+                    task.force,task.torque,"retention",s.retentionDuration,reserved,&clusters[task.clusterIndex]);
+                if(runningBudget+retentionStepCount<=s.maxTotalSteps) runningBudget+=retentionStepCount;
+                if(outcomes[idx].result.at("status")!="passed") break;
+            }
+            return std::pair{std::move(outcomes),completed};
+        }
         std::atomic<std::size_t> nextTask{0};
         std::atomic<std::size_t> firstFail{tasks.size()};
         auto recordFail=[&](std::size_t idx) {
@@ -938,10 +1191,9 @@ Json evaluate(const Json& request) {
             while(idx<cur && !firstFail.compare_exchange_weak(cur,idx,std::memory_order_relaxed)) {}
         };
         std::vector<std::thread> pool;
-        pool.reserve(workers);
+        pool.reserve(std::size_t(workers));
         for(int w=0;w<workers;++w) {
-            pool.emplace_back([&,w] {
-                auto& geometry=workerBodies[w];
+            pool.emplace_back([&] {
                 for(;;) {
                     const std::size_t idx=nextTask.fetch_add(1,std::memory_order_relaxed);
                     if(idx>=firstFail.load(std::memory_order_relaxed))break;
@@ -950,8 +1202,10 @@ Json evaluate(const Json& request) {
                         recordFail(idx);
                         break;
                     }
-                    int reserved=budget+int(idx)*steps;
-                    outcomes[idx]=trial(geometry,fixture,connections,s,&state,{},task.connIndex,
+                    int reserved=int(std::min<std::int64_t>(
+                        std::int64_t(baseBudget)+std::int64_t(idx)*retentionStepCount,
+                        std::int64_t(s.maxTotalSteps)+1));
+                    outcomes[idx]=trial(bodies,fixture,connections,s,&states[task.stateIndex],{},task.connIndex,
                         task.force,task.torque,"retention",s.retentionDuration,reserved,&clusters[task.clusterIndex]);
                     if(outcomes[idx].result.at("status")!="passed")recordFail(idx);
                 }
@@ -959,13 +1213,22 @@ Json evaluate(const Json& request) {
         }
         for(auto& th : pool)th.join();
         const std::size_t stop=std::min(tasks.size(),firstFail.load(std::memory_order_relaxed)+1);
+        return std::pair{std::move(outcomes),stop};
+    };
+    auto runRetentionSet=[&](const std::vector<std::size_t>& connIndices,const State& state) {
+        std::vector<State> states{state};
+        std::vector<std::vector<bool>> clusters;
+        std::vector<RetentionTask> tasks;
+        appendRetentionTasks(connIndices,0,states[0],clusters,tasks);
+        if(tasks.empty())return true;
+        auto [outcomes,stop]=executeRetentionBatch(states,clusters,tasks,budget);
         for(std::size_t idx=0;idx<stop;++idx) {
             const auto& task=tasks[idx];
             if(!task.inconclusiveReason.empty()) {
                 finding("probe_inconclusive",connections[task.connIndex].id,"warning",{{"reason",task.inconclusiveReason}});
                 return false;
             }
-            if(budget+steps<=s.maxTotalSteps)budget+=steps;
+            if(budget+retentionStepCount<=s.maxTotalSteps)budget+=retentionStepCount;
             if(!accept(outcomes[idx],task.connIndex))return false;
         }
         return true;
@@ -1075,28 +1338,107 @@ Json evaluate(const Json& request) {
         };
         // Pre-run fast kinematic collision sweeps before dynamic retention probes so static range blocks fail in seconds.
         if(simulate && fullBudget) {
-            for(std::size_t i=0;i<connections.size()&&simulate;++i) {
+            struct SweepJob { std::size_t connIdx; int ep; double endpoint; };
+            std::vector<SweepJob> jobs;
+            for(std::size_t i=0;i<connections.size();++i) {
                 const auto& c=connections[i];if(c.kind=="fixed")continue;
                 const double endpoints[2]={c.low,c.high};
-                for(int ep=0;ep<2&&simulate;++ep)if(endpoints[ep]!=0) {
-                    auto sw=runKinSweep(i,endpoints[ep]);
-                    if(sw.belowTolerance) {finding("probe_inconclusive",c.id,"warning",{{"reason","movement_below_tolerance"}});simulate=false;break;}
-                    if(sw.kinBlocked) {
-                        const double scale=c.kind=="revolute"?180/pi:1000;
-                        Trial fail{{{"kind","movement"},{"status","needs_repair"},{"code","excessive_penetration"},
-                            {"durationSeconds",0.0},{"actual",Json{{c.id,sw.blockedValue*scale}}},
-                            {"maxPivotDriftMm",0.0},{"maxOffAxisDegrees",0.0},{"maxPenetrationMm",sw.kinCollision.depth*1000},
-                            {"retentionTravelMm",s.retentionTravel*1000},{"maxForceN",0.0},{"maxTorqueNm",0.0},
-                            {"collision",sw.kinCollision.diagnostic(bodies)},{"connection",c.id}},State{}};
-                        accept(fail,i);
-                        simulate=false;break;
-                    }
-                    sweepCache.emplace(std::pair{i,ep},std::move(sw));
+                for(int ep=0;ep<2;++ep)if(endpoints[ep]!=0) jobs.push_back({i,ep,endpoints[ep]});
+            }
+            std::vector<KinSweep> resultsList(jobs.size());
+            const int sweepWorkers=std::min(s.retentionWorkers,int(jobs.size()));
+            std::size_t stopCount=jobs.size();
+            if(sweepWorkers<=1) {
+                stopCount=0;
+                for(std::size_t idx=0;idx<jobs.size();++idx) {
+                    stopCount=idx+1;
+                    resultsList[idx]=runKinSweep(jobs[idx].connIdx,jobs[idx].endpoint);
+                    if(resultsList[idx].belowTolerance || resultsList[idx].kinBlocked) break;
                 }
+            } else {
+                std::atomic<std::size_t> nextJob{0};
+                std::atomic<std::size_t> firstFail{jobs.size()};
+                auto recordFail=[&](std::size_t idx) {
+                    std::size_t cur=firstFail.load(std::memory_order_relaxed);
+                    while(idx<cur && !firstFail.compare_exchange_weak(cur,idx,std::memory_order_relaxed)) {}
+                };
+                std::vector<std::thread> pool;
+                pool.reserve(std::size_t(sweepWorkers));
+                for(int w=0;w<sweepWorkers;++w) {
+                    pool.emplace_back([&] {
+                        for(;;) {
+                            const std::size_t idx=nextJob.fetch_add(1,std::memory_order_relaxed);
+                            if(idx>=firstFail.load(std::memory_order_relaxed)) break;
+                            resultsList[idx]=runKinSweep(jobs[idx].connIdx,jobs[idx].endpoint);
+                            if(resultsList[idx].belowTolerance || resultsList[idx].kinBlocked) recordFail(idx);
+                        }
+                    });
+                }
+                for(auto& th:pool) th.join();
+                stopCount=std::min(jobs.size(),firstFail.load(std::memory_order_relaxed)+1);
+            }
+            for(std::size_t idx=0;idx<stopCount && simulate;++idx) {
+                const auto& job=jobs[idx];
+                const auto& c=connections[job.connIdx];
+                auto& sw=resultsList[idx];
+                if(sw.belowTolerance) {finding("probe_inconclusive",c.id,"warning",{{"reason","movement_below_tolerance"}});simulate=false;break;}
+                if(sw.kinBlocked) {
+                    const double scale=c.kind=="revolute"?180/pi:1000;
+                    Trial fail{{{"kind","movement"},{"status","needs_repair"},{"code","excessive_penetration"},
+                        {"durationSeconds",0.0},{"actual",Json{{c.id,sw.blockedValue*scale}}},
+                        {"maxPivotDriftMm",0.0},{"maxOffAxisDegrees",0.0},{"maxPenetrationMm",sw.kinCollision.depth*1000},
+                        {"retentionTravelMm",s.retentionTravel*1000},{"maxForceN",0.0},{"maxTorqueNm",0.0},
+                        {"collision",sw.kinCollision.diagnostic(bodies)},{"connection",c.id}},State{}};
+                    accept(fail,job.connIdx);
+                    simulate=false;break;
+                }
+                sweepCache.emplace(std::pair{job.connIdx,job.ep},std::move(sw));
             }
         }
         if(simulate)simulate=runRetentionSet(allConnections,rest.finalState);
         if(!fullBudget)simulate=false;
+        struct PendingEndpoint {
+            std::size_t connIdx;
+            int ep;
+            std::size_t taskBegin;
+            std::size_t taskEnd;
+        };
+        std::vector<PendingEndpoint> pendingEndpoints;
+        std::vector<State> endpointStates;
+        std::vector<std::vector<bool>> endpointClusters;
+        std::vector<RetentionTask> endpointTasks;
+        bool endpointHitCap=false;
+        auto flushEndpoints=[&]() {
+            if(pendingEndpoints.empty()) return;
+            auto [outcomes,stop]=executeRetentionBatch(endpointStates,endpointClusters,endpointTasks,budget);
+            for(const auto& pe : pendingEndpoints) {
+                const auto& c=connections[pe.connIdx];
+                const auto& sw=sweepCache.at({pe.connIdx,pe.ep});
+                const double scale=c.kind=="revolute"?180/pi:1000;
+                for(const double target:sw.targets) {
+                    Trial passed{{{"kind","movement"},{"status","passed"},{"code","probe_passed"},
+                        {"durationSeconds",0.0},{"actual",Json{{c.id,target*scale}}},
+                        {"maxPivotDriftMm",0.0},{"maxOffAxisDegrees",0.0},{"maxPenetrationMm",sw.sweepMaxDepth*1000},
+                        {"retentionTravelMm",s.retentionTravel*1000},{"maxForceN",0.0},{"maxTorqueNm",0.0}},State{}};
+                    accept(passed,pe.connIdx);
+                }
+                for(std::size_t idx=pe.taskBegin;idx<pe.taskEnd;++idx) {
+                    const auto& task=endpointTasks[idx];
+                    if(!task.inconclusiveReason.empty()) {
+                        finding("probe_inconclusive",connections[task.connIndex].id,"warning",{{"reason",task.inconclusiveReason}});
+                        simulate=false;break;
+                    }
+                    if(budget+retentionStepCount<=s.maxTotalSteps)budget+=retentionStepCount;
+                    if(!accept(outcomes[idx],task.connIndex)) {simulate=false;break;}
+                }
+                if(!simulate) break;
+            }
+            pendingEndpoints.clear();
+            endpointStates.clear();
+            endpointClusters.clear();
+            endpointTasks.clear();
+            endpointHitCap=false;
+        };
         for(std::size_t i=0;i<connections.size()&&simulate;++i) {
             const auto& c=connections[i];if(c.kind=="fixed")continue;
             const auto [sub,subMask]=subtreeOf(c.child);
@@ -1116,6 +1458,8 @@ Json evaluate(const Json& request) {
                 const auto& sw=sweepCache.at({i,ep});
                 const int samples=int(sw.targets.size())-1;
                 if(sw.needsDynamic) {
+                    flushEndpoints();
+                    if(!simulate)break;
                     State state=rest.finalState;
                     for(std::size_t step=0;step<sw.targets.size();++step) {
                         const double target=sw.targets[step];
@@ -1127,14 +1471,8 @@ Json evaluate(const Json& request) {
                         if(!simulate)break;
                     }
                 } else {
-                    const double scale=c.kind=="revolute"?180/pi:1000;
-                    for(const double target:sw.targets) {
-                        Trial passed{{{"kind","movement"},{"status","passed"},{"code","probe_passed"},
-                            {"durationSeconds",0.0},{"actual",Json{{c.id,target*scale}}},
-                            {"maxPivotDriftMm",0.0},{"maxOffAxisDegrees",0.0},{"maxPenetrationMm",sw.sweepMaxDepth*1000},
-                            {"retentionTravelMm",s.retentionTravel*1000},{"maxForceN",0.0},{"maxTorqueNm",0.0}},State{}};
-                        accept(passed,i);
-                    }
+                    if(endpointHitCap) continue;
+                    const std::size_t taskBegin=endpointTasks.size();
                     // Verify retention at the endpoint pose for the moved connection and any connection whose contact or gravity frame changed.
                     // For a full-turn revolute joint (e.g. [-180, +180]), c.high is physically identical to c.low.
                     const bool duplicateFullTurnPose=c.kind=="revolute" && ep==1 && c.low!=0
@@ -1160,11 +1498,15 @@ Json evaluate(const Json& request) {
                                 endpointConns.push_back(other);
                             }
                         }
-                        simulate=runRetentionSet(endpointConns,endpointState);
+                        const std::size_t stateIdx=endpointStates.size();
+                        endpointStates.push_back(std::move(endpointState));
+                        endpointHitCap=appendRetentionTasks(endpointConns,stateIdx,endpointStates[stateIdx],endpointClusters,endpointTasks);
                     }
+                    pendingEndpoints.push_back({i,ep,taskBegin,endpointTasks.size()});
                 }
             }
         }
+        flushEndpoints();
         for(const auto& [id,points]:sequences)if(simulate) {
             State state=rest.finalState;bool complete=true;
             for(const auto& target:points) {

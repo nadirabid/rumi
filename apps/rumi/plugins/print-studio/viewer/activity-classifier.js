@@ -33,6 +33,7 @@ const SKILL_STAGE = Object.freeze({
   'built-in-mesh-operations': 'controls',
   'analog-shaping': 'controls',
   'interactive-controls': 'controls',
+  'shape-options': 'controls',
   'clarify-mesh-changes': 'look',
 })
 
@@ -47,6 +48,7 @@ const DIRECT_TOOL_STAGE = Object.freeze({
   validation_accept: 'checking',
   viewer_controls: 'controls',
   viewer_shape_controls: 'controls',
+  viewer_shape_options: 'controls',
   viewer_camera: 'look',
   viewer_cursor_snapshot: 'look',
   viewer_load: 'sculpt',

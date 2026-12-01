@@ -8,6 +8,14 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { PANEL_ID, type ProjectList } from './project-list.ts'
 
+const RETRYABLE_INSTALL_FAILURES = new Set([
+  'install',
+  'install-network',
+  'stop-failed',
+  'tasks-changed',
+  'tasks-unavailable',
+])
+
 function UpdateBadge({ updates, t }: { updates: any; t: (key: string) => string }) {
   const [state, setState] = React.useState<any>(null)
   React.useEffect(() => {
@@ -24,11 +32,15 @@ function UpdateBadge({ updates, t }: { updates: any; t: (key: string) => string 
     return () => { current = false; unsubscribe() }
   }, [updates])
 
-  if (state?.phase !== 'downloading' && state?.phase !== 'verifying' && state?.phase !== 'ready') return null
-  const ready = state.phase === 'ready'
-  const downloading = state.phase === 'downloading'
+  const ready = state?.phase === 'ready'
+    || (state?.phase === 'error' && RETRYABLE_INSTALL_FAILURES.has(state?.failure))
+  const downloading = state?.phase === 'downloading'
+  const verifying = state?.phase === 'verifying'
+  const installing = state?.phase === 'installing'
+  if (!ready && !downloading && !verifying && !installing) return null
   const percent = Number.isFinite(state.percent) ? state.percent : 0
-  const label = ready ? t('updateRestartLabel') : t(downloading ? 'updateDownloading' : 'updateVerifying')
+  const statusKey = downloading ? 'updateDownloading' : installing ? 'updateRestarting' : 'updateVerifying'
+  const label = ready ? t('updateRestartLabel') : t(statusKey)
 
   if (ready) {
     return (
@@ -58,7 +70,7 @@ function UpdateBadge({ updates, t }: { updates: any; t: (key: string) => string 
           </span>
           {`${percent}%`}
         </>
-      ) : t('updateVerifying')}
+      ) : t(statusKey)}
     </span>
   )
 }

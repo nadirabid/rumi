@@ -66,6 +66,7 @@ const harness = await vi.hoisted(async () => {
   const updateInstall = vi.fn(
     async (_version: string, _options?: { readonly skipConfirmation?: boolean }): Promise<DesktopUpdateState> => updateState,
   )
+  const preparePlatformInstall = vi.fn(async () => {})
   const popup = vi.fn<(options: { window: FakeWindow; x?: number; y?: number; callback?: () => void }) => void>()
   const menuBuilder = vi.fn<(template: MenuItemConstructorOptions[]) => { popup: typeof popup }>(() => ({ popup }))
   const menu = Object.assign(menuBuilder, { buildFromTemplate: menuBuilder, setApplicationMenu: vi.fn() })
@@ -195,7 +196,7 @@ const harness = await vi.hoisted(async () => {
     failWindow(error: Error) { windowFailure = error },
     windows, hosts, handlers, app, FakeWindow, FakeHost, powerMonitor, nativeTheme, analytics,
     trays, FakeTray, backgroundNotice, shellDialog,
-    menu, popup, socketHeaders: vi.fn(), loginShell, readLoginShell, updateCheck, updateDownload, updateInstall,
+    menu, popup, socketHeaders: vi.fn(), loginShell, readLoginShell, updateCheck, updateDownload, updateInstall, preparePlatformInstall,
     platformDispose,
     platformCloseAndWait,
 
@@ -256,6 +257,7 @@ const harness = await vi.hoisted(async () => {
       loginShell.mockReset().mockImplementation(base => readLoginShell(base))
       updateDownload.mockReset().mockImplementation(async () => updateState)
       updateInstall.mockReset().mockImplementation(async () => updateState)
+      preparePlatformInstall.mockReset().mockResolvedValue(undefined)
       nativeTheme.themeSource = 'system'; nativeTheme.shouldUseDarkColors = false
       preparing = deferred(); prepared = deferred(); hostStarted = deferred()
       navigated = deferred(); dialogShown = deferred(); quitCompleted = deferred()
@@ -352,6 +354,7 @@ vi.mock('../src/update-coordinator.ts', () => ({ DesktopUpdateCoordinator: class
   readonly check = harness.updateCheck
   readonly download = harness.updateDownload
   readonly install = harness.updateInstall
+  readonly preparePlatformInstall = harness.preparePlatformInstall
   readonly dispose = vi.fn()
 } }))
 vi.mock('../src/platform-view.ts', async importOriginal => ({
@@ -1791,10 +1794,29 @@ describe('desktop main startup', () => {
     const preparing = harness.prepareUpdate({ skipConfirmation: true })
     await host.stopping.promise
     expect(harness.dialog.showMessageBox).not.toHaveBeenCalled()
+    expect(harness.preparePlatformInstall).toHaveBeenCalledOnce()
     expect(host.updateTasks.mock.calls).toEqual([['lock']])
     expect(host.stop).toHaveBeenCalledWith(true)
     host.exited.resolve()
     await expect(preparing).resolves.toBe(true)
+  })
+
+  it('retries restart directly from the header after a recoverable install failure and keeps Host alive on staging failure', async () => {
+    const host = await readyForUpdate()
+    harness.updateState = { phase: 'error', version: '1.0.1-nightly.1', failedOperation: 'download', message: 'download failed' }
+    harness.publishUpdate(harness.updateState)
+    await invoke(DESKTOP_IPC.updatesRestart, 'app')
+    expect(harness.updateInstall).not.toHaveBeenCalled()
+
+    harness.updateState = { phase: 'error', version: '1.0.1-nightly.1', failedOperation: 'install', message: 'Could not stage' }
+    harness.publishUpdate(harness.updateState)
+    await invoke(DESKTOP_IPC.updatesRestart, 'app')
+    expect(harness.updateInstall).toHaveBeenCalledExactlyOnceWith('1.0.1-nightly.1', { skipConfirmation: true })
+
+    harness.preparePlatformInstall.mockRejectedValueOnce(new Error('Squirrel staging failed'))
+    await expect(harness.prepareUpdate({ skipConfirmation: true })).rejects.toThrow(/Squirrel staging failed/u)
+    expect(host.updateTasks).not.toHaveBeenCalled()
+    expect(host.stop).not.toHaveBeenCalled()
   })
 
   it('does not lock or stop tasks when restart confirmation is dismissed', async () => {

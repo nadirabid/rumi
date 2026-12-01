@@ -349,20 +349,24 @@ export async function createEntry({
     drain() {
       return Promise.allSettled([...turns]);
     },
-    /** Return everything queued, waiting up to `timeoutMs` for the first item. */
-    async poll(timeoutMs) {
+    /** Return everything queued, waiting up to `timeoutMs` for the first item or request abort. */
+    async poll(timeoutMs, signal) {
+      if (signal?.aborted) return { events: [], closed: isClosed };
       if (queue.length === 0 && !isClosed) {
         await new Promise((resolve) => {
           const timer = setTimeout(finish, timeoutMs);
           timer.unref?.();
           function finish() {
             clearTimeout(timer);
+            signal?.removeEventListener('abort', finish);
             if (waiter === finish) waiter = null;
             resolve();
           }
           waiter = finish;
+          signal?.addEventListener('abort', finish, { once: true });
         });
       }
+      if (signal?.aborted) return { events: [], closed: isClosed };
       const events = queue.splice(0, queue.length);
       return { events, closed: isClosed };
     },

@@ -96,6 +96,20 @@ describe('desktop update coordinator', () => {
     expect(f.coordinator.state).toMatchObject({ phase: 'error', failedOperation: 'install', message: 'installer could not start' })
   })
 
+  it('ignores updater error events during beforeRestart so platform staging retries do not fail early', async () => {
+    const f = fixture()
+    await f.coordinator.check()
+    await f.coordinator.download('1.1.0-rc.2')
+    f.beforeRestart.mockImplementationOnce(async () => {
+      f.events.emit('error', new Error('transient proxy error'))
+      return true
+    })
+    const installed = await f.coordinator.install('1.1.0-rc.2')
+    expect(installed).toEqual({ phase: 'installing', version: '1.1.0-rc.2' })
+    expect(f.quitAndInstall).toHaveBeenCalledWith(true, true)
+    expect(f.states.some(state => state.phase === 'error')).toBe(false)
+  })
+
   it('waits for platform preparation after its downloaded event and rejects stale download approval', async () => {
     const f = fixture()
     const prepared = Promise.withResolvers<string[]>()

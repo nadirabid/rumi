@@ -45,6 +45,7 @@ import { openWelcomeWindow } from './welcome-window.ts'
 import { WELCOME_IPC, needsWelcome, type WelcomeNotice } from './welcome-api.ts'
 import { connectDesktopWelcome, type DesktopWelcomeBackend } from './welcome-backend.ts'
 import { DesktopUpdateJournal } from './update-journal.ts'
+import { DesktopUpdateLog } from './update-log.ts'
 import { DesktopUpdatePreparationError } from './update-error.ts'
 import { DesktopUpdateSchedule, resolveDesktopUpdateScheduleConfig } from './update-schedule.ts'
 import { desktopUpdateErrorSummary, presentDesktopUpdate } from './update-presentation.ts'
@@ -325,6 +326,7 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
 async function main(): Promise<void> {
   const desktopSettings = readDesktopSettings(app.getPath('userData'))
   void pruneCrashReports(app.getPath('logs'))
+  const updateLog = new DesktopUpdateLog(app.getPath('logs'), { appVersion: app.getVersion() })
   const journalDirectory = process.env.DSH_DESKTOP_UPDATE_JOURNAL_DIR
   const updateJournal = journalDirectory === undefined ? undefined : new DesktopUpdateJournal(journalDirectory, app.getVersion())
   const resources = runtimeResources()
@@ -382,8 +384,22 @@ async function main(): Promise<void> {
   const isMandatory = (): boolean => mandatoryPolicy?.state.blocking === true
   const usesUpdateHeader = (): boolean => process.platform === 'darwin' && enteredWorkspace && welcomeWindow === undefined
   const restartFromHeader = (window: BrowserWindow): Promise<void> => {
+    const canRestart = updateState.phase === 'ready'
+      || (updateState.phase === 'error' && updateState.failedOperation === 'install' && updateState.version !== undefined)
     if (window !== mainWindow || quitting || isMandatory() || updateOverlays.input(window).blocked
-      || updateState.phase !== 'ready') return Promise.resolve()
+      || !canRestart) {
+      updateLog.info('shell', 'header restart ignored', {
+        phase: updateState.phase,
+        failedOperation: updateState.failedOperation ?? null,
+        quitting,
+        mandatory: isMandatory(),
+      })
+      return Promise.resolve()
+    }
+    updateLog.info('shell', 'header restart requested', {
+      phase: updateState.phase,
+      version: updateState.version ?? null,
+    })
     return openUpdatePrompt(false, { skipConfirmation: true })
   }
   const ordinaryMessageBox = async (options: UpdateDialogOptions): Promise<Electron.MessageBoxReturnValue> => {
@@ -540,6 +556,13 @@ async function main(): Promise<void> {
     if (isMandatory()) { mandatoryUI?.sync(); return Promise.resolve() }
     let shown = updateErrors.get(state)
     if (shown === undefined) {
+      updateLog.error('dialog', 'showing update failure dialog', {
+        version: state.version ?? null,
+        failedOperation: state.failedOperation ?? null,
+        preparationFailure: state.preparationFailure ?? null,
+        message: state.message ?? null,
+        technicalDetails: state.technicalDetails ?? null,
+      })
       shown = ordinaryMessageBox({ type: 'error', title: locale.messages.updateFailedTitle,
         message: desktopUpdateErrorSummary(state, locale.messages),
         technicalDetails: state.technicalDetails ?? state.message ?? '' }).then(() => {})
@@ -610,18 +633,36 @@ async function main(): Promise<void> {
 
   const manifest: unknown = JSON.parse(await readFile(join(app.getAppPath(), 'package.json'), 'utf8'))
   const updateChannel = desktopUpdateChannel(manifest)
+  updateLog.info('shell', 'updater initialized', {
+    version: app.getVersion(),
+    packaged: app.isPackaged,
+    channel: updateChannel,
+    platform: process.platform,
+    arch: process.arch,
+  })
   const updates = new DesktopUpdateCoordinator(
     publishUpdate,
     async (options) => {
+      const startedAt = Date.now()
+      const elapsed = (): number => Date.now() - startedAt
+      updateLog.info('restart', 'prepare started', {
+        version: updates.state.version ?? null,
+        skipConfirmation: options?.skipConfirmation === true,
+        platform: process.platform,
+      })
       await commandManager.idle()
       await workspaceRecovery
       await startup?.catch(() => undefined)
       const host = backend.host
-      if (host === undefined) throw new DesktopUpdatePreparationError('tasks-unavailable', locale.messages.updateTasksUnavailable)
+      if (host === undefined) {
+        updateLog.warn('restart', 'host unavailable before confirmation', { elapsedMs: elapsed() })
+        throw new DesktopUpdatePreparationError('tasks-unavailable', locale.messages.updateTasksUnavailable)
+      }
       const skipConfirmation = options?.skipConfirmation === true && !isMandatory()
       let active = false
       if (!skipConfirmation) {
         active = await host.updateTasks('inspect')
+        updateLog.info('restart', 'inspected active tasks', { active, elapsedMs: elapsed() })
         const ready = desktopUpdateReadyConfirmation(locale.messages, updates.state.version ?? '', process.platform)
         const confirmation: Electron.MessageBoxOptions = {
           type: active ? 'warning' : 'info', title: locale.messages.updateTitle,
@@ -631,36 +672,86 @@ async function main(): Promise<void> {
           defaultId: 1, cancelId: 1,
         }
         if (isMandatory()) {
-          if (!await mandatoryUI?.confirm(updates.state.version ?? '', active)) return false
+          if (!await mandatoryUI?.confirm(updates.state.version ?? '', active)) {
+            updateLog.info('restart', 'mandatory confirmation declined', { elapsedMs: elapsed() })
+            return false
+          }
         } else {
           const parent = currentDialogWindow()
           if (parent === undefined) return false
           const result = await updateDialog.show(parent, confirmation)
-          if (result.response !== 0 || isMandatory()) return false
+          if (result.response !== 0 || isMandatory()) {
+            updateLog.info('restart', 'confirmation declined', { response: result.response, elapsedMs: elapsed() })
+            return false
+          }
         }
       }
       // The update lock rejects new HTTP requests, including analytics intake.
       await track('desktop_upgrade_install_restart_click', {})
       if (skipConfirmation && isMandatory()) return false
-      if (backend.host !== host) throw new DesktopUpdatePreparationError('tasks-unavailable', locale.messages.updateTasksUnavailable)
+      if (backend.host !== host) {
+        updateLog.warn('restart', 'host changed before platform staging', { elapsedMs: elapsed() })
+        throw new DesktopUpdatePreparationError('tasks-unavailable', locale.messages.updateTasksUnavailable)
+      }
+      // Pre-stage macOS Squirrel while the Host is still alive so proxy or staging recovery never leaves a dead Host.
+      await updates.preparePlatformInstall()
+      if (backend.host !== host) {
+        updateLog.warn('restart', 'host changed during platform staging', { elapsedMs: elapsed() })
+        throw new DesktopUpdatePreparationError('tasks-unavailable', locale.messages.updateTasksUnavailable)
+      }
+      let lockAcquired = false
       try {
+        const beforePause = updateReads.snapshotInFlight()
+        updateLog.info('restart', 'pausing renderer reads', {
+          inFlightCount: beforePause.length,
+          inFlight: beforePause,
+          elapsedMs: elapsed(),
+        })
         // Viewer long polls can outlive the Host's admission deadline; writes still drain under its lock.
         updateReads.pause()
+        const lockStartedAt = Date.now()
         const stillActive = await host.updateTasks('lock')
+        lockAcquired = true
+        updateLog.info('restart', 'host update lock acquired', {
+          stillActive,
+          lockDurationMs: Date.now() - lockStartedAt,
+          elapsedMs: elapsed(),
+        })
         if (!skipConfirmation && stillActive && !active) throw new DesktopUpdatePreparationError('tasks-changed', locale.messages.updateTasksChanged)
         mandatoryUI?.preparingRestart(stillActive)
         // The embedded Platform document holds credentials issued by the Host that is about to stop.
+        const platformStartedAt = Date.now()
         await platformView.closeAndWait()
+        updateLog.info('restart', 'platform view closed', {
+          durationMs: Date.now() - platformStartedAt,
+          elapsedMs: elapsed(),
+        })
         requireCleanStop = true
         updateStopFailure = undefined
+        const stopStartedAt = Date.now()
         await backend.stop()
         updateStoppedHost = true
         // The backend's async cleanup callback can assign this after the reset above.
         const stopFailure = updateStopFailure as DesktopHostUncleanExitError | undefined
+        updateLog.info('restart', 'host stopped', {
+          durationMs: Date.now() - stopStartedAt,
+          cleanStopFailure: stopFailure?.message ?? null,
+          elapsedMs: elapsed(),
+        })
         if (stopFailure !== undefined) throw new DesktopUpdatePreparationError('stop-failed', locale.messages.updateStopFailed, stopFailure.message)
         updateJournal?.action('install-confirmed')
         shellInstallerOwnsQuit = true
+        updateLog.info('restart', 'ready for installer handoff', { elapsedMs: elapsed() })
       } catch (error) {
+        const remaining = updateReads.snapshotInFlight()
+        updateLog.error('restart', 'prepare failed', {
+          error: error instanceof Error ? error.message : String(error),
+          lockAcquired,
+          updateStoppedHost,
+          inFlightCount: remaining.length,
+          inFlight: remaining,
+          elapsedMs: elapsed(),
+        })
         if (!updateStoppedHost) await host.updateTasks('unlock').catch((unlockError: unknown) => { console.error(unlockError) })
         throw error
       } finally {
@@ -671,6 +762,7 @@ async function main(): Promise<void> {
     undefined, undefined, undefined,
     (success, reason) => { void track('desktop_upgrade_download_result', { is_success: success, ...reason === undefined ? {} : { error_reason: reason } }) },
     updateChannel,
+    updateLog,
   )
 
   const updateSchedule = new DesktopUpdateSchedule(updates, resolveDesktopUpdateScheduleConfig(process.env))
@@ -1328,6 +1420,7 @@ async function main(): Promise<void> {
   }
   app.on('before-quit', (event) => {
     if (shellInstallerOwnsQuit) {
+      updateLog.info('shell', 'before-quit handed off to installer')
       shuttingDown = true
       quitConfirmation.dispose()
       backgroundNotice?.dispose()

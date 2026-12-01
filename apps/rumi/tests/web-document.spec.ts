@@ -165,6 +165,59 @@ it('replaces the immutable cache header of plugin bundles with no-store and leav
   expect(asset.headers.get('cache-control')).toBe(immutable)
 })
 
+it('gates POST /api/live-voice/poll as a read and snapshots in-flight requests without query parameters', async () => {
+  const pollEntered = Promise.withResolvers<undefined>()
+  const pollClosed = Promise.withResolvers<undefined>()
+  const writeEntered = Promise.withResolvers<undefined>()
+  const finishWrite = Promise.withResolvers<undefined>()
+  const server = createServer((request, response) => {
+    if (request.url?.startsWith('/api/live-voice/poll')) {
+      response.once('close', () => { pollClosed.resolve(undefined) })
+      pollEntered.resolve(undefined)
+      return
+    }
+    writeEntered.resolve(undefined)
+    void finishWrite.promise.then(() => { response.end('ok') })
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const address = server.address()
+  if (address === null || typeof address === 'string') throw new Error('Missing TCP address')
+  const host = `http://127.0.0.1:${address.port}`
+  const gate = new DesktopUpdateReadGate()
+  const poll = gate.forward(new Request('dsh-app://app/api/live-voice/poll?secret=1', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ liveId: 'voice-1' }),
+  }), host, 'session=test')
+  const write = gate.forward(new Request('dsh-app://app/api/save?token=hidden', {
+    method: 'POST',
+    body: 'payload',
+  }), host, 'session=test')
+  try {
+    await Promise.all([pollEntered.promise, writeEntered.promise])
+    const snapshot = gate.snapshotInFlight()
+    expect(snapshot).toEqual(expect.arrayContaining([
+      expect.objectContaining({ method: 'POST', pathname: '/api/live-voice/poll', gated: true }),
+      expect.objectContaining({ method: 'POST', pathname: '/api/save', gated: false }),
+    ]))
+    expect(JSON.stringify(snapshot)).not.toContain('secret')
+    expect(JSON.stringify(snapshot)).not.toContain('hidden')
+    gate.pause()
+    expect((await poll).status).toBe(503)
+    await pollClosed.promise
+    finishWrite.resolve(undefined)
+    expect(await (await write).text()).toBe('ok')
+    expect(gate.snapshotInFlight()).toEqual([])
+  } finally {
+    gate.pause()
+    finishWrite.resolve(undefined)
+    await Promise.allSettled([poll, write])
+    server.closeAllConnections()
+    await new Promise<void>((resolve, reject) => { server.close((error) => { if (error) reject(error); else resolve() }) })
+  }
+})
+
 it('refuses another page origin without forwarding its request', async () => {
   const fetch = vi.fn()
   vi.stubGlobal('fetch', fetch)

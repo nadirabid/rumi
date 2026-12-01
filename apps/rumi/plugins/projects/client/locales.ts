@@ -22,6 +22,7 @@ export const en = {
   cancel: 'Cancel',
   updateDownloading: 'Downloading update',
   updateVerifying: 'Verifying',
+  updateRestarting: 'Restarting…',
   updateRestart: 'Restart',
   updateRestartLabel: 'Restart to update',
 }
@@ -48,6 +49,7 @@ export const zh: Record<keyof typeof en, string> = {
   cancel: '取消',
   updateDownloading: '正在下载更新',
   updateVerifying: '正在校验',
+  updateRestarting: '正在重启…',
   updateRestart: '重启',
   updateRestartLabel: '重启以更新',
 }

@@ -29,6 +29,7 @@ require_separate_moving_parts = _robot_usd['require_separate_moving_parts']
 make_valid_identifier = _robot_usd['make_valid_identifier']
 MAX_COLORS_PER_PART = _robot_usd['MAX_COLORS_PER_PART']
 triangle_intersections = _control_geom['intersections']
+cross_triangle_intersections = _control_geom['cross_intersections']
 resolve_profile = _print_profile['resolve_profile']
 evaluate_snap_flexure = _print_profile['evaluate_snap_flexure']
 
@@ -1040,91 +1041,315 @@ def _mesh_pair_distance(
     threshold: float,
 ) -> float | None:
     """Return exact screening distance (< threshold) between two meshes, or None if >= threshold."""
-    # 1. Check mesh-mesh triangle overlap first (gap == 0.0).
-    combined_pts = np.vstack([pts_a, pts_b])
-    offset = len(pts_a)
-    combined_tris = np.vstack([tris_a, tris_b + offset])
-    # Adjacent topology only within each part; cross-part pairs always have disjoint keys.
-    n_a = len(tris_a)
-    topo_a = [frozenset((0, int(t[0]), int(t[1]), int(t[2]))) for t in tris_a]
-    topo_b = [frozenset((1, int(t[0]), int(t[1]), int(t[2]))) for t in tris_b]
-    # Fast cross-part intersection check: keep only cross-part overlapping AABB triangles.
     a_min = pts_a.min(axis=0)
     a_max = pts_a.max(axis=0)
     b_min = pts_b.min(axis=0)
     b_max = pts_b.max(axis=0)
+    av0, av1, av2 = pts_a[tris_a[:, 0]], pts_a[tris_a[:, 1]], pts_a[tris_a[:, 2]]
+    bv0, bv1, bv2 = pts_b[tris_b[:, 0]], pts_b[tris_b[:, 1]], pts_b[tris_b[:, 2]]
+    at_min = np.minimum(np.minimum(av0, av1), av2)
+    at_max = np.maximum(np.maximum(av0, av1), av2)
+    bt_min = np.minimum(np.minimum(bv0, bv1), bv2)
+    bt_max = np.maximum(np.maximum(bv0, bv1), bv2)
+
+    # 1. Check cross-part mesh-mesh triangle overlap first (gap == 0.0).
     if (
         a_max[0] >= b_min[0] - 1e-7 and b_max[0] >= a_min[0] - 1e-7
         and a_max[1] >= b_min[1] - 1e-7 and b_max[1] >= a_min[1] - 1e-7
         and a_max[2] >= b_min[2] - 1e-7 and b_max[2] >= a_min[2] - 1e-7
     ):
-        # Filter triangles inside overlapping region
         ov_min = np.maximum(a_min, b_min) - 1e-6
         ov_max = np.minimum(a_max, b_max) + 1e-6
-        av0, av1, av2 = pts_a[tris_a[:, 0]], pts_a[tris_a[:, 1]], pts_a[tris_a[:, 2]]
         amask = (
-            (np.maximum(np.maximum(av0[:, 0], av1[:, 0]), av2[:, 0]) >= ov_min[0])
-            & (np.minimum(np.minimum(av0[:, 0], av1[:, 0]), av2[:, 0]) <= ov_max[0])
-            & (np.maximum(np.maximum(av0[:, 1], av1[:, 1]), av2[:, 1]) >= ov_min[1])
-            & (np.minimum(np.minimum(av0[:, 1], av1[:, 1]), av2[:, 1]) <= ov_max[1])
-            & (np.maximum(np.maximum(av0[:, 2], av1[:, 2]), av2[:, 2]) >= ov_min[2])
-            & (np.minimum(np.minimum(av0[:, 2], av1[:, 2]), av2[:, 2]) <= ov_max[2])
+            (at_max[:, 0] >= ov_min[0]) & (at_min[:, 0] <= ov_max[0])
+            & (at_max[:, 1] >= ov_min[1]) & (at_min[:, 1] <= ov_max[1])
+            & (at_max[:, 2] >= ov_min[2]) & (at_min[:, 2] <= ov_max[2])
         )
-        bv0, bv1, bv2 = pts_b[tris_b[:, 0]], pts_b[tris_b[:, 1]], pts_b[tris_b[:, 2]]
         bmask = (
-            (np.maximum(np.maximum(bv0[:, 0], bv1[:, 0]), bv2[:, 0]) >= ov_min[0])
-            & (np.minimum(np.minimum(bv0[:, 0], bv1[:, 0]), bv2[:, 0]) <= ov_max[0])
-            & (np.maximum(np.maximum(bv0[:, 1], bv1[:, 1]), bv2[:, 1]) >= ov_min[1])
-            & (np.minimum(np.minimum(bv0[:, 1], bv1[:, 1]), bv2[:, 1]) <= ov_max[1])
-            & (np.maximum(np.maximum(bv0[:, 2], bv1[:, 2]), bv2[:, 2]) >= ov_min[2])
-            & (np.minimum(np.minimum(bv0[:, 2], bv1[:, 2]), bv2[:, 2]) <= ov_max[2])
+            (bt_max[:, 0] >= ov_min[0]) & (bt_min[:, 0] <= ov_max[0])
+            & (bt_max[:, 1] >= ov_min[1]) & (bt_min[:, 1] <= ov_max[1])
+            & (bt_max[:, 2] >= ov_min[2]) & (bt_min[:, 2] <= ov_max[2])
         )
         if np.any(amask) and np.any(bmask):
-            sub_a = tris_a[amask]
-            sub_b = tris_b[bmask] + offset
-            sub_tris = np.vstack([sub_a, sub_b])
-            sub_topo = [frozenset((0,)) for _ in range(len(sub_a))] + [frozenset((1,)) for _ in range(len(sub_b))]
-            if triangle_intersections(combined_pts, sub_tris, sub_topo):
+            if cross_triangle_intersections(pts_a, tris_a[amask], pts_b, tris_b[bmask]):
                 return 0.0
 
-    # 2. Bidirectional vertex-to-surface distance within `threshold`
+    # 2. Grid-accelerated bidirectional vertex-to-surface distance within `threshold`.
     best_d2 = threshold * threshold
     found = False
+    band_lo = np.maximum(a_min, b_min) - threshold
+    band_hi = np.minimum(a_max, b_max) + threshold
+    cell = max(threshold * 2.0, 1.5)
 
-    def reach(src_pts: np.ndarray, dst_pts: np.ndarray, dst_tris: np.ndarray) -> None:
+    def reach(
+        src_pts: np.ndarray,
+        dv0: np.ndarray,
+        dv1: np.ndarray,
+        dv2: np.ndarray,
+        dt_min: np.ndarray,
+        dt_max: np.ndarray,
+    ) -> None:
         nonlocal best_d2, found
-        dlow = dst_pts.min(axis=0) - threshold
-        dhigh = dst_pts.max(axis=0) + threshold
         in_box = (
-            (src_pts[:, 0] >= dlow[0]) & (src_pts[:, 0] <= dhigh[0])
-            & (src_pts[:, 1] >= dlow[1]) & (src_pts[:, 1] <= dhigh[1])
-            & (src_pts[:, 2] >= dlow[2]) & (src_pts[:, 2] <= dhigh[2])
+            (src_pts[:, 0] >= band_lo[0]) & (src_pts[:, 0] <= band_hi[0])
+            & (src_pts[:, 1] >= band_lo[1]) & (src_pts[:, 1] <= band_hi[1])
+            & (src_pts[:, 2] >= band_lo[2]) & (src_pts[:, 2] <= band_hi[2])
         )
         candidates = src_pts[in_box]
         if len(candidates) == 0:
             return
-        dv0 = dst_pts[dst_tris[:, 0]]
-        dv1 = dst_pts[dst_tris[:, 1]]
-        dv2 = dst_pts[dst_tris[:, 2]]
-        dt_min = np.minimum(np.minimum(dv0, dv1), dv2)
-        dt_max = np.maximum(np.maximum(dv0, dv1), dv2)
-        for p in candidates:
+        dmask = (
+            (dt_max[:, 0] >= band_lo[0]) & (dt_min[:, 0] <= band_hi[0])
+            & (dt_max[:, 1] >= band_lo[1]) & (dt_min[:, 1] <= band_hi[1])
+            & (dt_max[:, 2] >= band_lo[2]) & (dt_min[:, 2] <= band_hi[2])
+        )
+        if not np.any(dmask):
+            return
+        dv0s, dv1s, dv2s = dv0[dmask], dv1[dmask], dv2[dmask]
+        dmins, dmaxs = dt_min[dmask], dt_max[dmask]
+        c0 = np.floor((dmins - band_lo) / cell).astype(np.int64)
+        c1 = np.floor((dmaxs - band_lo) / cell).astype(np.int64)
+        span = c1 - c0 + 1
+        cnts = span[:, 0] * span[:, 1] * span[:, 2]
+        grid: dict[tuple[int, int, int], list[int]] = {}
+        large: list[int] = []
+        for k in range(len(dv0s)):
+            if int(cnts[k]) > 64:
+                large.append(k)
+                continue
+            for cx in range(int(c0[k, 0]), int(c1[k, 0]) + 1):
+                for cy in range(int(c0[k, 1]), int(c1[k, 1]) + 1):
+                    for cz in range(int(c0[k, 2]), int(c1[k, 2]) + 1):
+                        key = (cx, cy, cz)
+                        bk = grid.get(key)
+                        if bk is None:
+                            grid[key] = [k]
+                        else:
+                            bk.append(k)
+        grid_arr = {k: np.asarray(v, dtype=np.int64) for k, v in grid.items()}
+        large_arr = np.asarray(large, dtype=np.int64) if large else None
+
+        sc0 = np.floor((candidates - threshold - band_lo) / cell).astype(np.int64)
+        sc1 = np.floor((candidates + threshold - band_lo) / cell).astype(np.int64)
+        for pi in range(len(candidates)):
+            p = candidates[pi]
+            chunks: list[np.ndarray] = []
+            for cx in range(int(sc0[pi, 0]), int(sc1[pi, 0]) + 1):
+                for cy in range(int(sc0[pi, 1]), int(sc1[pi, 1]) + 1):
+                    for cz in range(int(sc0[pi, 2]), int(sc1[pi, 2]) + 1):
+                        bk = grid_arr.get((cx, cy, cz))
+                        if bk is not None:
+                            chunks.append(bk)
+            if large_arr is not None:
+                chunks.append(large_arr)
+            if not chunks:
+                continue
+            cands = chunks[0] if len(chunks) == 1 else np.unique(np.concatenate(chunks))
             rad = math.sqrt(best_d2)
             tmask = (
-                (dt_max[:, 0] >= p[0] - rad) & (dt_min[:, 0] <= p[0] + rad)
-                & (dt_max[:, 1] >= p[1] - rad) & (dt_min[:, 1] <= p[1] + rad)
-                & (dt_max[:, 2] >= p[2] - rad) & (dt_min[:, 2] <= p[2] + rad)
+                (dmaxs[cands, 0] >= p[0] - rad) & (dmins[cands, 0] <= p[0] + rad)
+                & (dmaxs[cands, 1] >= p[1] - rad) & (dmins[cands, 1] <= p[1] + rad)
+                & (dmaxs[cands, 2] >= p[2] - rad) & (dmins[cands, 2] <= p[2] + rad)
             )
-            if not np.any(tmask):
+            cands = cands[tmask]
+            if len(cands) == 0:
                 continue
-            d2 = _point_to_triangles_min_dist2(p, dv0[tmask], dv1[tmask], dv2[tmask])
+            d2 = _point_to_triangles_min_dist2(p, dv0s[cands], dv1s[cands], dv2s[cands])
             if d2 < best_d2:
                 best_d2 = d2
                 found = True
 
-    reach(pts_a, pts_b, tris_b)
-    reach(pts_b, pts_a, tris_a)
+    reach(pts_a, bv0, bv1, bv2, bt_min, bt_max)
+    reach(pts_b, av0, av1, av2, at_min, at_max)
     return math.sqrt(best_d2) if found else None
+
+
+def _brep_solid_contained(shape_a: Any, shape_b: Any) -> bool:
+    """Return True if any solid of `shape_a` has a vertex strictly inside or on `shape_b`."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+    from OCP.TopAbs import TopAbs_IN, TopAbs_ON, TopAbs_SOLID, TopAbs_VERTEX
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    solid_exp = TopExp_Explorer(shape_a, TopAbs_SOLID)
+    while solid_exp.More():
+        v_exp = TopExp_Explorer(solid_exp.Current(), TopAbs_VERTEX)
+        if v_exp.More():
+            pnt = BRep_Tool.Pnt_s(TopoDS.Vertex(v_exp.Current()))
+            clf = BRepClass3d_SolidClassifier(shape_b, pnt, 1e-7)
+            if clf.State() in (TopAbs_IN, TopAbs_ON):
+                return True
+        solid_exp.Next()
+    return False
+
+
+def _extract_brep_face_bounds(shape: Any) -> tuple[list[Any], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Extract conservative per-face triangulation AABBs (expanded by exact OCCT deflection).
+
+    Every point on a face lies within its triangulation triangles expanded by `poly.Deflection()`.
+    Faces without an embedded triangulation fall back to a conservative `BRepBndLib.Add_s` box.
+    """
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBndLib import BRepBndLib
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS
+
+    faces: list[Any] = []
+    tri_mins_all: list[np.ndarray] = []
+    tri_maxs_all: list[np.ndarray] = []
+    tri_fidx_all: list[np.ndarray] = []
+
+    exp = TopExp_Explorer(shape, TopAbs_FACE)
+    while exp.More():
+        face = TopoDS.Face(exp.Current())
+        fidx = len(faces)
+        faces.append(face)
+        loc = TopLoc_Location()
+        poly = BRep_Tool.Triangulation_s(face, loc)
+        if poly is not None and poly.NbTriangles() > 0:
+            trsf = loc.Transformation()
+            # Multiply triangulation deflection by location scale factor plus numerical margin.
+            defl = abs(float(poly.Deflection())) * abs(float(trsf.ScaleFactor())) + 1e-4
+            n_nodes = poly.NbNodes()
+            nodes = np.empty((n_nodes, 3), dtype=np.float64)
+            for k in range(1, n_nodes + 1):
+                p = poly.Node(k).Transformed(trsf)
+                nodes[k - 1, 0] = p.X()
+                nodes[k - 1, 1] = p.Y()
+                nodes[k - 1, 2] = p.Z()
+            n_tris = poly.NbTriangles()
+            tris = np.empty((n_tris, 3), dtype=np.int64)
+            for k in range(1, n_tris + 1):
+                t = poly.Triangle(k)
+                tris[k - 1, 0] = t.Value(1) - 1
+                tris[k - 1, 1] = t.Value(2) - 1
+                tris[k - 1, 2] = t.Value(3) - 1
+            v0, v1, v2 = nodes[tris[:, 0]], nodes[tris[:, 1]], nodes[tris[:, 2]]
+            tri_mins_all.append(np.minimum(np.minimum(v0, v1), v2) - defl)
+            tri_maxs_all.append(np.maximum(np.maximum(v0, v1), v2) + defl)
+            tri_fidx_all.append(np.full(n_tris, fidx, dtype=np.int64))
+        else:
+            bb = Bnd_Box()
+            BRepBndLib.Add_s(face, bb, False)
+            if not bb.IsVoid():
+                c0, c1 = bb.CornerMin(), bb.CornerMax()
+                lo = np.array([[float(c0.X()), float(c0.Y()), float(c0.Z())]], dtype=np.float64)
+                hi = np.array([[float(c1.X()), float(c1.Y()), float(c1.Z())]], dtype=np.float64)
+                tri_mins_all.append(lo)
+                tri_maxs_all.append(hi)
+                tri_fidx_all.append(np.array([fidx], dtype=np.int64))
+        exp.Next()
+
+    if not tri_mins_all:
+        empty = np.zeros((0, 3), dtype=np.float64)
+        return faces, empty, empty, np.zeros(0, dtype=np.int64), np.zeros(3, dtype=np.float64), np.zeros(3, dtype=np.float64)
+    tmins = np.vstack(tri_mins_all)
+    tmaxs = np.vstack(tri_maxs_all)
+    tfidx = np.concatenate(tri_fidx_all)
+    return faces, tmins, tmaxs, tfidx, tmins.min(axis=0), tmaxs.max(axis=0)
+
+
+def _close_brep_face_indices(
+    tamin: np.ndarray,
+    tamax: np.ndarray,
+    tafidx: np.ndarray,
+    tbmin: np.ndarray,
+    tbmax: np.ndarray,
+    tbfidx: np.ndarray,
+    ov_lo: np.ndarray,
+    ov_hi: np.ndarray,
+    limit: float,
+) -> tuple[set[int], set[int]]:
+    """Return conservative sets of face indices from A and B whose enclosing boxes lie within `limit`."""
+    ta_idx = np.nonzero(
+        (tamax[:, 0] >= ov_lo[0]) & (tamin[:, 0] <= ov_hi[0])
+        & (tamax[:, 1] >= ov_lo[1]) & (tamin[:, 1] <= ov_hi[1])
+        & (tamax[:, 2] >= ov_lo[2]) & (tamin[:, 2] <= ov_hi[2])
+    )[0]
+    tb_idx = np.nonzero(
+        (tbmax[:, 0] >= ov_lo[0]) & (tbmin[:, 0] <= ov_hi[0])
+        & (tbmax[:, 1] >= ov_lo[1]) & (tbmin[:, 1] <= ov_hi[1])
+        & (tbmax[:, 2] >= ov_lo[2]) & (tbmin[:, 2] <= ov_hi[2])
+    )[0]
+    if len(ta_idx) == 0 or len(tb_idx) == 0:
+        return set(), set()
+
+    am, aM, af = tamin[ta_idx], tamax[ta_idx], tafidx[ta_idx]
+    bm, bM, bf = tbmin[tb_idx], tbmax[tb_idx], tbfidx[tb_idx]
+
+    # Index the smaller side in a spatial hash grid and query with the other side.
+    swapped = len(am) < len(bm)
+    if swapped:
+        sm, sM, sf = am, aM, af
+        qm, qM, qf = bm, bM, bf
+    else:
+        sm, sM, sf = bm, bM, bf
+        qm, qM, qf = am, aM, af
+
+    cell = max(limit * 4.0, 1.0)
+    c0 = np.floor((sm - ov_lo) / cell).astype(np.int64)
+    c1 = np.floor((sM - ov_lo) / cell).astype(np.int64)
+    span = c1 - c0 + 1
+    cnt = span[:, 0] * span[:, 1] * span[:, 2]
+    grid: dict[tuple[int, int, int], list[int]] = {}
+    large: list[int] = []
+    for k in range(len(sm)):
+        if int(cnt[k]) > 64:
+            large.append(k)
+            continue
+        for cx in range(int(c0[k, 0]), int(c1[k, 0]) + 1):
+            for cy in range(int(c0[k, 1]), int(c1[k, 1]) + 1):
+                for cz in range(int(c0[k, 2]), int(c1[k, 2]) + 1):
+                    key = (cx, cy, cz)
+                    bk = grid.get(key)
+                    if bk is None:
+                        grid[key] = [k]
+                    else:
+                        bk.append(k)
+    grid_arr = {k: np.asarray(v, dtype=np.int64) for k, v in grid.items()}
+    large_arr = np.asarray(large, dtype=np.int64) if large else None
+
+    qc0 = np.floor((qm - limit - ov_lo) / cell).astype(np.int64)
+    qc1 = np.floor((qM + limit - ov_lo) / cell).astype(np.int64)
+    qspan = qc1 - qc0 + 1
+    qcnt = qspan[:, 0] * qspan[:, 1] * qspan[:, 2]
+    lim2 = limit * limit
+    surv_s: set[int] = set()
+    surv_q: set[int] = set()
+
+    for k in range(len(qm)):
+        if int(qcnt[k]) > 64:
+            d = np.maximum(0.0, np.maximum(qm[k] - sM, sm - qM[k]))
+            hit = np.nonzero((d * d).sum(axis=1) <= lim2)[0]
+            if len(hit) > 0:
+                surv_q.add(int(qf[k]))
+                for si in hit:
+                    surv_s.add(int(sf[si]))
+            continue
+        chunks: list[np.ndarray] = []
+        for cx in range(int(qc0[k, 0]), int(qc1[k, 0]) + 1):
+            for cy in range(int(qc0[k, 1]), int(qc1[k, 1]) + 1):
+                for cz in range(int(qc0[k, 2]), int(qc1[k, 2]) + 1):
+                    bk = grid_arr.get((cx, cy, cz))
+                    if bk is not None:
+                        chunks.append(bk)
+        if large_arr is not None:
+            chunks.append(large_arr)
+        if not chunks:
+            continue
+        cands = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+        d = np.maximum(0.0, np.maximum(qm[k] - sM[cands], sm[cands] - qM[k]))
+        hit = (d * d).sum(axis=1) <= lim2
+        if np.any(hit):
+            surv_q.add(int(qf[k]))
+            for si in cands[hit]:
+                surv_s.add(int(sf[si]))
+
+    return (surv_s, surv_q) if swapped else (surv_q, surv_s)
 
 
 def measure_clearances(
@@ -1135,9 +1360,10 @@ def measure_clearances(
 ) -> list[tuple[float, str, str]]:
     """Return part pairs closer than `threshold` mm as (gap, a, b), nearest first.
 
-    When exact OpenCASCADE B-Rep shapes are available, uses `BRepExtrema_DistShapeShape`
-    for exact surface-to-surface clearance (including curved bores) and checks fixed mates
-    for volumetric overlap while permitting flush (0.0 mm) or intentional press/snap contacts.
+    When exact OpenCASCADE B-Rep shapes are available, prunes provably clear face pairs
+    using conservative deflection-expanded triangulation AABBs (plus solid containment
+    checks for nested solids) and evaluates surviving faces with exact `BRepExtrema_DistShapeShape`.
+    Fixed mates are checked for volumetric overlap while permitting flush (0.0 mm) contacts.
     """
     fixed = {
         frozenset((item['parent'], item['child']))
@@ -1147,29 +1373,27 @@ def measure_clearances(
     use_brep = brep_shapes is not None and all(body['id'] in brep_shapes for body in bodies)
 
     if use_brep:
-        from OCP.Bnd import Bnd_Box
+        from OCP.BRep import BRep_Builder
         from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
-        from OCP.BRepBndLib import BRepBndLib
         from OCP.BRepExtrema import BRepExtrema_DistShapeShape
         from OCP.BRepGProp import BRepGProp
         from OCP.GProp import GProp_GProps
+        from OCP.TopoDS import TopoDS_Compound
 
-        boxes = []
         assert brep_shapes is not None
+        brep_data = []
+        boxes = []
         for body in bodies:
             shape = brep_shapes[body['id']]
             wrapped = shape.wrapped if hasattr(shape, 'wrapped') else shape
-            bnd = Bnd_Box()
-            BRepBndLib.AddOptimal_s(wrapped, bnd, False, False)
-            if bnd.IsVoid():
-                boxes.append((body['points'].min(axis=0), body['points'].max(axis=0)))
+            entry = _extract_brep_face_bounds(wrapped)
+            brep_data.append((wrapped, *entry))
+            if len(entry[1]) > 0:
+                boxes.append((entry[4], entry[5]))
             else:
-                cmin, cmax = bnd.CornerMin(), bnd.CornerMax()
-                boxes.append((
-                    np.array([float(cmin.X()), float(cmin.Y()), float(cmin.Z())], dtype=np.float64),
-                    np.array([float(cmax.X()), float(cmax.Y()), float(cmax.Z())], dtype=np.float64),
-                ))
+                boxes.append((body['points'].min(axis=0), body['points'].max(axis=0)))
     else:
+        brep_data = []
         boxes = [
             (body['points'].min(axis=0), body['points'].max(axis=0))
             for body in bodies
@@ -1180,21 +1404,43 @@ def measure_clearances(
         for j in range(i + 1, len(bodies)):
             id_a, id_b = bodies[i]['id'], bodies[j]['id']
             is_fixed = frozenset((id_a, id_b)) in fixed
+            limit = 1e-4 if is_fixed else threshold
             sep = np.maximum(0.0, np.maximum(boxes[i][0] - boxes[j][1], boxes[j][0] - boxes[i][1]))
-            if float(np.linalg.norm(sep)) >= threshold:
+            if float(np.linalg.norm(sep)) > limit if is_fixed else float(np.linalg.norm(sep)) >= limit:
                 continue
 
             if use_brep:
-                assert brep_shapes is not None
-                shape_a = brep_shapes[id_a]
-                shape_b = brep_shapes[id_b]
-                sa = shape_a.wrapped if hasattr(shape_a, 'wrapped') else shape_a
-                sb = shape_b.wrapped if hasattr(shape_b, 'wrapped') else shape_b
-                extrema = BRepExtrema_DistShapeShape(sa, sb)
-                extrema.Perform()
-                if not extrema.IsDone():
-                    raise RuntimeError(f'BRepExtrema_DistShapeShape failed for ({id_a}, {id_b})')
-                gap = float(extrema.Value())
+                sa, fa, tamin, tamax, tafidx, loa, hia = brep_data[i]
+                sb, fb, tbmin, tbmax, tbfidx, lob, hib = brep_data[j]
+                ov_lo = np.maximum(loa, lob) - limit
+                ov_hi = np.minimum(hia, hib) + limit
+                surv_a, surv_b = _close_brep_face_indices(
+                    tamin, tamax, tafidx, tbmin, tbmax, tbfidx, ov_lo, ov_hi, limit,
+                )
+                gap: float | None = None
+                if surv_a and surv_b:
+                    bldr = BRep_Builder()
+                    ca = TopoDS_Compound()
+                    bldr.MakeCompound(ca)
+                    for idx in surv_a:
+                        bldr.Add(ca, fa[idx])
+                    cb = TopoDS_Compound()
+                    bldr.MakeCompound(cb)
+                    for idx in surv_b:
+                        bldr.Add(cb, fb[idx])
+                    extrema = BRepExtrema_DistShapeShape(ca, cb)
+                    extrema.Perform()
+                    if not extrema.IsDone():
+                        raise RuntimeError(f'BRepExtrema_DistShapeShape failed for ({id_a}, {id_b})')
+                    gap = float(extrema.Value())
+
+                # Detect strictly nested solids whose boundaries are farther than `limit` apart.
+                if (gap is None or gap > 1e-4) and float(np.linalg.norm(sep)) <= 1e-6:
+                    if _brep_solid_contained(sa, sb) or _brep_solid_contained(sb, sa):
+                        gap = 0.0
+
+                if gap is None:
+                    continue
                 if is_fixed:
                     # Fixed mates may touch flush (0.0 mm) or use intentional tight press/snap fit,
                     # but true volumetric overlap is still a blocking error.
@@ -1321,10 +1567,20 @@ def _check_brep_validity(brep_shapes: dict[str, Any]) -> list[str]:
 
 # -------------------------------------------------------------------- main validation entry
 
+def _report_status(checks: list[dict[str, Any]]) -> str:
+    return (
+        'needs_repair'
+        if any(c['count'] and c['severity'] == 'error' for c in checks)
+        else 'review'
+        if any(c['count'] for c in checks)
+        else 'passed'
+    )
+
+
 def validate(request: dict[str, Any]) -> dict[str, Any]:
     """Validate evaluated geometry in millimetres without changing project files."""
     stage = request.get('stage', 'all')
-    if stage not in ('all', 'assembly', 'geometry', 'fit'):
+    if stage not in ('all', 'assembly', 'geometry', 'fit', 'prepare'):
         raise ValueError('Unknown validation stage')
 
     input_path = Path(request['input'])
@@ -1354,15 +1610,21 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
         except (ValueError, KeyError, TypeError, AttributeError) as error:
             robot_error = str(error)
             request.pop('mechanicsOutput', None)
+        assembly_report: dict[str, Any] = {
+            'version': 1,
+            'status': 'needs_repair' if robot_error or policy_checks else 'passed',
+            'checks': list(policy_checks),
+            'dimensions': {'x': 0, 'y': 0, 'z': 0},
+            'printReady': False,
+            'robot': robot,
+            'robotError': robot_error,
+        }
         if stage == 'assembly':
+            return assembly_report
+        if stage == 'prepare' and (robot_error or policy_checks):
             return {
-                'version': 1,
-                'status': 'needs_repair' if robot_error or policy_checks else 'passed',
-                'checks': policy_checks,
-                'dimensions': {'x': 0, 'y': 0, 'z': 0},
-                'printReady': False,
-                'robot': robot,
-                'robotError': robot_error,
+                **assembly_report,
+                'stageReports': {'assembly': assembly_report},
             }
         # If robot metadata failed to parse, still attempt to read raw mesh geometry if possible.
         if not raw_meshes:
@@ -1375,14 +1637,15 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
                 raw_meshes.append({'name': prim['name'], 'points': pts, 'triangles': tris, 'colors': colors})
         factor = 1000.0
     elif path_str.endswith('.stl'):
+        assembly_report = {
+            'version': 1,
+            'status': 'passed',
+            'checks': [],
+            'dimensions': {'x': 0, 'y': 0, 'z': 0},
+            'printReady': False,
+        }
         if stage == 'assembly':
-            return {
-                'version': 1,
-                'status': 'passed',
-                'checks': [],
-                'dimensions': {'x': 0, 'y': 0, 'z': 0},
-                'printReady': False,
-            }
+            return assembly_report
         pts, tris = _read_stl(input_path)
         raw_meshes = [{'name': 'model', 'points': pts, 'triangles': tris}]
         factor = 1.0
@@ -1403,7 +1666,7 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
         total_triangles += len(tris)
         bodies.append({'name': mesh['name'], 'id': mesh['name'], 'points': pts_mm, 'triangles': tris, 'colors': mesh.get('colors', [])})
 
-    # Verify assembly part mapping when mechanicsOutput is requested.
+    # Verify assembly part mapping when mechanicsOutput is requested or assembly parts map meshes.
     if 'mechanicsOutput' in request:
         if len(bodies) > MAX_BODIES:
             raise ValueError('Mechanical validation supports at most 128 mesh bodies')
@@ -1415,6 +1678,11 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
             raise ValueError('Assembly part mappings must match every imported mesh exactly')
         for body in bodies:
             body['id'] = names[body['name']]
+    elif isinstance(request.get('assembly'), dict) and isinstance(request['assembly'].get('parts'), list):
+        names = {part['mesh']: part['id'] for part in request['assembly']['parts'] if isinstance(part, dict) and 'mesh' in part and 'id' in part}
+        if len(names) == len(request['assembly']['parts']) and set(names) == {b['name'] for b in bodies}:
+            for body in bodies:
+                body['id'] = names[body['name']]
 
     # Weld per-part vertices at 0.001 mm (preserving clean manifold topology).
     for body in bodies:
@@ -1467,103 +1735,13 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
                 for pid, shape in raw_breps.items()
             }
 
-    # Write mechanicsOutput JSON for Bullet when requested.
-    clearance: tuple[float, list[tuple[float, str, str]]] | None = None
     settings = request.get('settings') or {}
-    if 'mechanicsOutput' in request:
-        threshold = float(settings.get('minimumClearanceMm', 0.0))
-        if threshold > 0 and len(bodies) >= 2:
-            clearance = (threshold, measure_clearances(bodies, request['assembly'], threshold, companion_breps))
-
-        assembly_out = json.loads(json.dumps(request['assembly']))
-        # Bullet protocol 2 does not consume snap flexure metadata; strip it from mechanicsOutput.
-        assembly_out.get('manufacturing', {}).pop('snapFlexures', None)
-        for connection in assembly_out['connections']:
-            if connection['kind'] == 'fixed':
-                if 'axis' in connection:
-                    connection['axis'] = rotate_vec(connection['axis'])
-                if 'pivot' in connection:
-                    connection['pivot'] = placed(connection['pivot'])
-                continue
-            connection['pivot'] = placed(connection['pivot'])
-            connection['axis'] = rotate_vec(connection['axis'])
-            if connection['kind'] == 'prismatic':
-                connection['range'] = [float(value) * scale for value in connection['range']]
-        sliders = {item['id'] for item in assembly_out['connections'] if item['kind'] == 'prismatic'}
-        for sequence in assembly_out.get('sequences', []):
-            for waypoint in sequence['waypoints']:
-                for conn_id in waypoint:
-                    if conn_id in sliders:
-                        waypoint[conn_id] = float(waypoint[conn_id]) * scale
-        for step in assembly_out['manufacturing'].get('steps', []):
-            if 'path' in step:
-                step['path'] = [rotate_vec(point, scale) for point in step['path']]
-            if 'actions' in step:
-                transformed_actions = []
-                for action in step['actions']:
-                    act = dict(action)
-                    kind = act.get('kind')
-                    if kind == 'translate':
-                        act['delta'] = rotate_vec(act['delta'], scale)
-                    elif kind == 'rotate':
-                        act['pivot'] = placed(act['pivot'])
-                        act['axis'] = rotate_vec(act['axis'])
-                        if 'pitchMm' in act:
-                            act['pitchMm'] = float(act['pitchMm']) * scale
-                    elif kind == 'snap':
-                        act['delta'] = rotate_vec(act['delta'], scale)
-                        if 'maxInterferenceMm' in act:
-                            act['maxInterferenceMm'] = float(act['maxInterferenceMm']) * scale
-                    transformed_actions.append(act)
-                step['actions'] = transformed_actions
-
-        def _collision_mesh(body_entry: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
-            if companion_breps is None or total_triangles <= 25000:
-                return body_entry['points'], body_entry['triangles']
-            shape = companion_breps.get(body_entry['id'])
-            if shape is None or len(body_entry['triangles']) <= 4000:
-                return body_entry['points'], body_entry['triangles']
-            try:
-                import build123d as bd
-                from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
-                from OCP.BRepTools import BRepTools
-
-                copied = BRepBuilderAPI_Copy(shape, True).Shape()
-                BRepTools.Clean_s(copied)
-                verts, tris = bd.Shape(copied).tessellate(0.15, 0.40)
-                if not verts or not tris:
-                    return body_entry['points'], body_entry['triangles']
-                c_pts = np.array([(v.X, v.Y, v.Z) for v in verts], dtype=np.float64)
-                c_tris = np.asarray(tris, dtype=np.int64)
-                c_pts, c_tris = weld_mesh(c_pts, c_tris, dist=0.001)
-                if len(c_tris) >= len(body_entry['triangles']) or len(c_tris) < 4:
-                    return body_entry['points'], body_entry['triangles']
-                topo = _check_part_topology(c_pts, c_tris, 1e-12, 160.0, valid_closed_brep=False)
-                if topo['non_manifold_edges'] == 0 and topo['inconsistent_winding'] == 0 and topo['degenerate_faces'] == 0:
-                    return c_pts, c_tris
-            except Exception as _collision_tess_err:
-                # Fall back to the preview mesh if collision re-tessellation fails.
-                pass
-            return body_entry['points'], body_entry['triangles']
-
-        mechanics_bodies = []
-        for body in bodies:
-            m_pts, m_tris = _collision_mesh(body)
-            mechanics_bodies.append({
-                'id': body['id'],
-                'vertices': m_pts.tolist(),
-                'triangles': m_tris.tolist(),
-            })
-        Path(request['mechanicsOutput']).write_text(
-            json.dumps({'bodies': mechanics_bodies, 'assembly': assembly_out}, allow_nan=False) + '\n',
-            encoding='utf-8',
-        )
-
-    # Geometry checks
-    checks: list[dict[str, Any]] = []
+    dimensions = {axis: float(high[i] - low[i]) for i, axis in enumerate('xyz')}
+    geometry_checks: list[dict[str, Any]] = []
+    fit_checks: list[dict[str, Any]] = []
     print_orientations: dict[str, dict[str, Any]] | None = None
 
-    if stage in ('all', 'geometry'):
+    if stage in ('all', 'geometry', 'prepare'):
         min_thickness = float(settings.get('minimumThicknessMm', 1.0))
         degen_thresh = float(settings.get('degenerateThreshold', 1e-6))
         overhang_deg = float(settings.get('overhangDegrees', 45.0))
@@ -1631,24 +1809,6 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
                     continue
 
                 is_fixed = frozenset((bodies[i]['id'], bodies[j]['id'])) in fixed_pairs
-                if is_fixed and companion_breps is not None and bodies[i]['id'] in companion_breps and bodies[j]['id'] in companion_breps:
-                    from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
-                    from OCP.BRepGProp import BRepGProp
-                    from OCP.GProp import GProp_GProps
-
-                    sa = companion_breps[bodies[i]['id']]
-                    sb = companion_breps[bodies[j]['id']]
-                    common = BRepAlgoAPI_Common(
-                        sa.wrapped if hasattr(sa, 'wrapped') else sa,
-                        sb.wrapped if hasattr(sb, 'wrapped') else sb,
-                    )
-                    common.Build()
-                    if common.IsDone():
-                        props = GProp_GProps()
-                        BRepGProp.VolumeProperties_s(common.Shape(), props)
-                        if float(props.Mass()) <= 1e-3:
-                            continue
-
                 ov_min = np.maximum(lo_i, lo_j) - 1e-6
                 ov_max = np.minimum(hi_i, hi_j) + 1e-6
                 pts_a, tris_a = bodies[i]['points'], bodies[i]['triangles']
@@ -1675,20 +1835,32 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
                 b_indices = np.nonzero(bmask)[0]
                 if len(a_indices) == 0 or len(b_indices) == 0:
                     continue
-                pair_pts = np.vstack([pts_a, pts_b])
-                pair_tris = np.vstack([tris_a[a_indices], tris_b[b_indices] + len(pts_a)])
-                n_sub_a = len(a_indices)
-                pair_topo = [frozenset((0,)) for _ in range(n_sub_a)] + [frozenset((1,)) for _ in range(len(b_indices))]
                 strict = is_fixed and (companion_breps is None)
-                for ta, tb in triangle_intersections(pair_pts, pair_tris, pair_topo, strict_interior=strict):
-                    if ta < n_sub_a:
-                        intersecting_face_keys.add((i, int(a_indices[ta])))
-                    else:
-                        intersecting_face_keys.add((j, int(b_indices[ta - n_sub_a])))
-                    if tb < n_sub_a:
-                        intersecting_face_keys.add((i, int(a_indices[tb])))
-                    else:
-                        intersecting_face_keys.add((j, int(b_indices[tb - n_sub_a])))
+                hits = cross_triangle_intersections(
+                    pts_a, tris_a[a_indices], pts_b, tris_b[b_indices], strict_interior=strict,
+                )
+                if not hits:
+                    continue
+                if is_fixed and companion_breps is not None and bodies[i]['id'] in companion_breps and bodies[j]['id'] in companion_breps:
+                    from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
+                    from OCP.BRepGProp import BRepGProp
+                    from OCP.GProp import GProp_GProps
+
+                    sa = companion_breps[bodies[i]['id']]
+                    sb = companion_breps[bodies[j]['id']]
+                    common = BRepAlgoAPI_Common(
+                        sa.wrapped if hasattr(sa, 'wrapped') else sa,
+                        sb.wrapped if hasattr(sb, 'wrapped') else sb,
+                    )
+                    common.Build()
+                    if common.IsDone():
+                        props = GProp_GProps()
+                        BRepGProp.VolumeProperties_s(common.Shape(), props)
+                        if float(props.Mass()) <= 1e-3:
+                            continue
+                for ta, tb in hits:
+                    intersecting_face_keys.add((i, int(a_indices[ta])))
+                    intersecting_face_keys.add((j, int(b_indices[tb])))
 
         intersecting_faces = len(intersecting_face_keys)
 
@@ -1775,7 +1947,7 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
                 metrics = _overhang_metrics(body['points'], body['triangles'], overhang_deg)
                 overhang_count += metrics['overhangFaceCount']
 
-        checks.extend([
+        geometry_checks.extend([
             {'code': 'non_manifold_edges', 'count': non_manifold_total, 'severity': 'error'},
             {'code': 'inconsistent_winding', 'count': winding_total, 'severity': 'error'},
             {'code': 'intersecting_faces', 'count': intersecting_faces, 'severity': 'error'},
@@ -1793,35 +1965,35 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
         ])
 
         if small_contact_parts:
-            checks.append({
+            geometry_checks.append({
                 'code': 'small_bed_contact',
                 'count': len(small_contact_parts),
                 'severity': 'warning',
                 'details': {'minimumBedContactMm2': MIN_BED_CONTACT_MM2, 'parts': small_contact_parts[:8]},
             })
         if floating_island_parts:
-            checks.append({
+            geometry_checks.append({
                 'code': 'floating_islands',
                 'count': sum(item['count'] for item in floating_island_parts),
                 'severity': 'warning',
                 'details': {'parts': floating_island_parts[:8]},
             })
         if thin_wall_parts:
-            checks.append({
+            geometry_checks.append({
                 'code': 'unprintable_thin_walls',
                 'count': len(thin_wall_parts),
                 'severity': 'warning',
                 'details': {'nozzleMm': 0.4, 'parts': thin_wall_parts[:8]},
             })
         if tip_over_parts:
-            checks.append({
+            geometry_checks.append({
                 'code': 'tip_over_risk',
                 'count': len(tip_over_parts),
                 'severity': 'warning',
                 'details': {'parts': tip_over_parts[:8]},
             })
         if trapped_overhang_parts:
-            checks.append({
+            geometry_checks.append({
                 'code': 'trapped_overhangs',
                 'count': len(trapped_overhang_parts),
                 'severity': 'warning',
@@ -1829,9 +2001,9 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
             })
 
         if companion_breps is not None:
-            invalid_solids = _check_brep_validity(companion_breps)
+            invalid_solids = [pid for pid in companion_breps if pid not in valid_closed_ids]
             if invalid_solids:
-                checks.append({
+                geometry_checks.append({
                     'code': 'invalid_brep_solid',
                     'count': len(invalid_solids),
                     'severity': 'error',
@@ -1844,7 +2016,7 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
             if len(body.get('colors', ())) > MAX_COLORS_PER_PART
         ]
         if too_many_color_parts:
-            checks.append({
+            geometry_checks.append({
                 'code': 'too_many_colors_per_part',
                 'count': len(too_many_color_parts),
                 'severity': 'error',
@@ -1854,9 +2026,34 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
                 },
             })
 
-    # Snap-fit mechanics & rescaling checks (evaluated at final baked scale and chosen print orientation).
+        if stage == 'prepare':
+            geometry_report: dict[str, Any] = {
+                'version': 1,
+                'status': _report_status(geometry_checks),
+                'checks': geometry_checks,
+                'dimensions': dimensions,
+                'settings': request.get('settings'),
+                'printReady': False,
+                'robot': robot,
+                'robotError': robot_error,
+            }
+            if print_orientations is not None:
+                geometry_report['printOrientations'] = print_orientations
+            if any(c['count'] and c['severity'] == 'error' for c in geometry_checks):
+                return {
+                    **geometry_report,
+                    'stageReports': {'assembly': assembly_report, 'geometry': geometry_report},
+                }
+
+    # Snap-fit mechanics, exact clearance & rescaling checks.
+    clearance: tuple[float, list[tuple[float, str, str]]] | None = None
     snap_summary: list[dict[str, Any]] = []
-    if stage in ('all', 'fit'):
+    if stage in ('all', 'fit', 'prepare'):
+        if 'mechanicsOutput' in request or (isinstance(request.get('assembly'), dict) and request.get('checkClearance')):
+            threshold = float(settings.get('minimumClearanceMm', 0.0))
+            if threshold > 0 and len(bodies) >= 2 and isinstance(request.get('assembly'), dict):
+                clearance = (threshold, measure_clearances(bodies, request['assembly'], threshold, companion_breps))
+
         asm_fit = request.get('assembly') or {}
         mfg_fit = asm_fit.get('manufacturing') or {}
         conns_fit = asm_fit.get('connections') or ()
@@ -1872,7 +2069,7 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
                 )
             )
             scale_severity = 'error' if (has_snap_or_moving or scale < 1.0) else 'warning'
-            checks.append({
+            fit_checks.append({
                 'code': 'scaled_jointed_assembly',
                 'count': 1,
                 'severity': scale_severity,
@@ -1951,7 +2148,7 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
                     if pair is None or pair not in covered_snap_pairs:
                         unverified_snaps.append({'part': part_id, 'mate': mate_id, 'maxInterferenceMm': act.get('maxInterferenceMm')})
         if unverified_snaps:
-            checks.append({
+            fit_checks.append({
                 'code': 'snap_flexure_unverified',
                 'count': len(unverified_snaps),
                 'severity': 'warning',
@@ -1959,7 +2156,7 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
             })
 
         for code, bucket in snap_findings.items():
-            checks.append({
+            fit_checks.append({
                 'code': code,
                 'count': len(bucket['items']),
                 'severity': bucket['severity'],
@@ -1970,11 +2167,9 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
                 },
             })
 
-    checks.extend(policy_checks)
-
     if clearance is not None:
         threshold, close = clearance
-        checks.append({
+        fit_checks.append({
             'code': 'insufficient_clearance',
             'count': len(close),
             'severity': 'error',
@@ -1984,25 +2179,173 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
             },
         })
 
-    dimensions = {axis: float(high[i] - low[i]) for i, axis in enumerate('xyz')}
     volume = request.get('volume')
     if volume is not None:
-        checks.append({
+        oversized_check = {
             'code': 'oversized',
             'count': int(any(dimensions[a] > float(volume[a]) for a in 'xyz')),
             'severity': 'error',
-        })
+        }
+        if stage in ('all', 'fit', 'prepare'):
+            fit_checks.append(oversized_check)
+        else:
+            geometry_checks.append(oversized_check)
 
-    status = (
-        'needs_repair'
-        if any(c['count'] and c['severity'] == 'error' for c in checks)
-        else 'review'
-        if any(c['count'] for c in checks)
-        else 'passed'
-    )
-    report: dict[str, Any] = {
+    # Write mechanicsOutput JSON for Bullet when requested (skip on prepare if fit already blocked).
+    fit_blocked = any(c['count'] and c['severity'] == 'error' for c in fit_checks)
+    if 'mechanicsOutput' in request and (stage != 'prepare' or not fit_blocked):
+        assembly_out = json.loads(json.dumps(request['assembly']))
+        # Bullet protocol 2 does not consume snap flexure metadata; strip it from mechanicsOutput.
+        assembly_out.get('manufacturing', {}).pop('snapFlexures', None)
+        for connection in assembly_out['connections']:
+            if connection['kind'] == 'fixed':
+                if 'axis' in connection:
+                    connection['axis'] = rotate_vec(connection['axis'])
+                if 'pivot' in connection:
+                    connection['pivot'] = placed(connection['pivot'])
+                continue
+            connection['pivot'] = placed(connection['pivot'])
+            connection['axis'] = rotate_vec(connection['axis'])
+            if connection['kind'] == 'prismatic':
+                connection['range'] = [float(value) * scale for value in connection['range']]
+        sliders = {item['id'] for item in assembly_out['connections'] if item['kind'] == 'prismatic'}
+        for sequence in assembly_out.get('sequences', []):
+            for waypoint in sequence['waypoints']:
+                for conn_id in waypoint:
+                    if conn_id in sliders:
+                        waypoint[conn_id] = float(waypoint[conn_id]) * scale
+        for step in assembly_out['manufacturing'].get('steps', []):
+            if 'path' in step:
+                step['path'] = [rotate_vec(point, scale) for point in step['path']]
+            if 'actions' in step:
+                transformed_actions = []
+                for action in step['actions']:
+                    act = dict(action)
+                    kind = act.get('kind')
+                    if kind == 'translate':
+                        act['delta'] = rotate_vec(act['delta'], scale)
+                    elif kind == 'rotate':
+                        act['pivot'] = placed(act['pivot'])
+                        act['axis'] = rotate_vec(act['axis'])
+                        if 'pitchMm' in act:
+                            act['pitchMm'] = float(act['pitchMm']) * scale
+                    elif kind == 'snap':
+                        act['delta'] = rotate_vec(act['delta'], scale)
+                        if 'maxInterferenceMm' in act:
+                            act['maxInterferenceMm'] = float(act['maxInterferenceMm']) * scale
+                    transformed_actions.append(act)
+                step['actions'] = transformed_actions
+
+        def _collision_mesh(body_entry: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+            if companion_breps is None or total_triangles <= 25000:
+                return body_entry['points'], body_entry['triangles']
+            shape = companion_breps.get(body_entry['id'])
+            if shape is None or len(body_entry['triangles']) <= 4000:
+                return body_entry['points'], body_entry['triangles']
+            try:
+                from OCP.BRep import BRep_Tool
+                from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+                from OCP.BRepMesh import BRepMesh_IncrementalMesh
+                from OCP.BRepTools import BRepTools
+                from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
+                from OCP.TopExp import TopExp_Explorer
+                from OCP.TopLoc import TopLoc_Location
+                from OCP.TopoDS import TopoDS
+
+                copied = BRepBuilderAPI_Copy(shape, True).Shape()
+                BRepTools.Clean_s(copied)
+                BRepMesh_IncrementalMesh(copied, 0.15, True, 0.40, True)
+                verts_list: list[tuple[float, float, float]] = []
+                tris_list: list[tuple[int, int, int]] = []
+                offset = 0
+                exp = TopExp_Explorer(copied, TopAbs_FACE)
+                while exp.More():
+                    face = TopoDS.Face(exp.Current())
+                    loc = TopLoc_Location()
+                    poly = BRep_Tool.Triangulation_s(face, loc)
+                    if poly is not None:
+                        trsf = loc.Transformation()
+                        reverse = face.Orientation() == TopAbs_REVERSED
+                        nb_nodes = poly.NbNodes()
+                        for ni in range(1, nb_nodes + 1):
+                            pt = poly.Node(ni).Transformed(trsf)
+                            verts_list.append((pt.X(), pt.Y(), pt.Z()))
+                        for ti in range(1, poly.NbTriangles() + 1):
+                            tri = poly.Triangle(ti)
+                            i1, i2, i3 = tri.Get()
+                            if reverse:
+                                tris_list.append((i1 + offset - 1, i3 + offset - 1, i2 + offset - 1))
+                            else:
+                                tris_list.append((i1 + offset - 1, i2 + offset - 1, i3 + offset - 1))
+                        offset += nb_nodes
+                    exp.Next()
+                if not verts_list or not tris_list:
+                    return body_entry['points'], body_entry['triangles']
+                c_pts = np.asarray(verts_list, dtype=np.float64)
+                c_tris = np.asarray(tris_list, dtype=np.int64)
+                c_pts, c_tris = weld_mesh(c_pts, c_tris, dist=0.001)
+                if len(c_tris) >= len(body_entry['triangles']) or len(c_tris) < 4:
+                    return body_entry['points'], body_entry['triangles']
+                topo = _check_part_topology(c_pts, c_tris, 1e-12, 160.0, valid_closed_brep=False)
+                if topo['non_manifold_edges'] == 0 and topo['inconsistent_winding'] == 0 and topo['degenerate_faces'] == 0:
+                    return c_pts, c_tris
+            except Exception as _collision_tess_err:
+                # Fall back to the preview mesh if collision re-tessellation fails.
+                pass
+            return body_entry['points'], body_entry['triangles']
+
+        mechanics_bodies = []
+        for body in bodies:
+            m_pts, m_tris = _collision_mesh(body)
+            mechanics_bodies.append({
+                'id': body['id'],
+                'vertices': m_pts.tolist(),
+                'triangles': m_tris.tolist(),
+            })
+        Path(request['mechanicsOutput']).write_text(
+            json.dumps({'bodies': mechanics_bodies, 'assembly': assembly_out}, allow_nan=False) + '\n',
+            encoding='utf-8',
+        )
+
+    if stage == 'prepare':
+        fit_report: dict[str, Any] = {
+            'version': 1,
+            'status': _report_status(fit_checks),
+            'checks': fit_checks,
+            'dimensions': dimensions,
+            'settings': request.get('settings'),
+            'printReady': False,
+            'robot': robot,
+            'robotError': robot_error,
+        }
+        if snap_summary:
+            fit_report['snapSummary'] = snap_summary
+        combined_checks = [*geometry_checks, *fit_checks, *policy_checks]
+        report: dict[str, Any] = {
+            'version': 1,
+            'status': _report_status(combined_checks),
+            'checks': combined_checks,
+            'dimensions': dimensions,
+            'settings': request.get('settings'),
+            'printReady': False,
+            'robot': robot,
+            'robotError': robot_error,
+            'stageReports': {
+                'assembly': assembly_report,
+                'geometry': geometry_report,
+                'fit': fit_report,
+            },
+        }
+        if print_orientations is not None:
+            report['printOrientations'] = print_orientations
+        if snap_summary:
+            report['snapSummary'] = snap_summary
+        return report
+
+    checks = [*geometry_checks, *fit_checks, *policy_checks]
+    report = {
         'version': 1,
-        'status': status,
+        'status': _report_status(checks),
         'checks': checks,
         'dimensions': dimensions,
         'settings': request.get('settings'),

@@ -8,7 +8,7 @@ import { normalizePlacement } from '../viewer/transform.js'
 import { encodeStl } from '../viewer/stl.js'
 import { createValidation } from '../viewer/validation.js'
 import { registerValidationTools } from '../viewer/validation-tools.js'
-import { summarizeValidationState } from '../viewer/validation-summary.js'
+import { summarizeValidationReport, summarizeValidationState } from '../viewer/validation-summary.js'
 import { preserveMovement, validationState } from '../viewer/validation-state.js'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -37,8 +37,12 @@ async function fixture() {
       routes.add(route.path)
       return async () => { await releaseRoute(route.path); routes.delete(route.path) }
     } } } }
-  const run = vi.fn(async (_config, _input, _signal, stage) => ({ ...structuredClone(report),
-    ...(stage === 'fit' ? { preparedGeometry: { bodies: [], assembly: intent.assembly } } : {}) }))
+  const run = vi.fn(async (_config, _input, _signal, stage) => stage === 'prepare'
+    ? { ...structuredClone(report),
+        stageReports: { assembly: structuredClone(report), geometry: structuredClone(report), fit: structuredClone(report) },
+        preparedGeometry: { bodies: [], assembly: intent.assembly } }
+    : { ...structuredClone(report),
+        ...(stage === 'fit' ? { preparedGeometry: { bodies: [], assembly: intent.assembly } } : {}) })
   const bullet = vi.fn(async (_config: object, _geometry: object, _signal: AbortSignal) => structuredClone(mechanics))
   const config = { validation: {}, mechanics: {}, validationTimeoutMs: 1000, mechanicsTimeoutMs: 1000, validationStateDirectory: join(root, 'validation-state') }
   const scene: {
@@ -78,10 +82,10 @@ it('runs missing cheap checks before Bullet, caches each stage and accepts the r
   expect(await f.call('accept', receipt)).toMatchObject({ code: 'prerequisite_required' })
   expect(f.run).not.toHaveBeenCalled()
   expect(await f.call('mechanics')).toMatchObject({ path, fingerprint: receipt.fingerprint, stage: 'mechanics', status: 'passed', cached: false })
-  expect(f.run.mock.calls.map(call => call[3])).toEqual(['assembly', 'geometry', 'fit'])
+  expect(f.run.mock.calls.map(call => call[3])).toEqual(['prepare'])
   expect(f.bullet).toHaveBeenCalledTimes(1)
   expect(await f.call('mechanics')).toMatchObject({ cached: true, fingerprint: receipt.fingerprint })
-  expect(f.run).toHaveBeenCalledTimes(3)
+  expect(f.run).toHaveBeenCalledTimes(1)
   expect(f.bullet).toHaveBeenCalledTimes(1)
   expect(await f.call('accept', receipt)).toMatchObject({ status: 'accepted', printReady: false })
   expect(f.validation.presentation('a', path)).not.toBeNull()
@@ -122,16 +126,27 @@ it('rejects acceptance of earlier revisions and never reuses their reports', asy
 it('stops at the first blocking stage without Bullet, keeping findings and cached stages', async () => {
   const f = await fixture()
   const geometry = { ...structuredClone(report), status: 'needs_repair', checks: [{ code: 'intersecting_faces', severity: 'error', count: 2 }] }
-  f.run.mockImplementation(async (_config, _input, _signal, stage) => stage === 'geometry' ? structuredClone(geometry) : structuredClone(report))
+  f.run.mockImplementation(async (_config, _input, _signal, stage) => stage === 'prepare'
+    ? { ...structuredClone(geometry), stageReports: { assembly: structuredClone(report), geometry: structuredClone(geometry) } }
+    : stage === 'geometry' ? structuredClone(geometry) : structuredClone(report))
   const blocked = await f.call('mechanics')
   expect(blocked).toMatchObject({ path, stage: 'geometry', status: 'blocked', code: 'blocking_findings', bulletStarted: false })
   expect(blocked.fingerprint).toEqual(expect.any(String))
   expect(blocked.report.checks).toContainEqual({ code: 'intersecting_faces', severity: 'error', count: 2 })
-  expect(f.run.mock.calls.map(call => call[3])).toEqual(['assembly', 'geometry'])
+  expect(f.run.mock.calls.map(call => call[3])).toEqual(['prepare'])
   expect(await f.call('mechanics')).toMatchObject({ stage: 'geometry', code: 'blocking_findings' })
-  expect(f.run).toHaveBeenCalledTimes(2)
+  expect(f.run).toHaveBeenCalledTimes(1)
   expect(f.bullet).not.toHaveBeenCalled()
   expect(f.validation.read('a').models[0].report.checks).toContainEqual({ code: 'intersecting_faces', severity: 'error', count: 2 })
+})
+
+it('falls back to sequential cheap stages when a custom runner omits stageReports', async () => {
+  const f = await fixture()
+  f.run.mockImplementation(async (_config, _input, _signal, stage) => ({ ...structuredClone(report),
+    ...(stage === 'fit' ? { preparedGeometry: { bodies: [], assembly: intent.assembly } } : {}) }))
+  expect(await f.call('mechanics')).toMatchObject({ stage: 'mechanics', status: 'passed' })
+  expect(f.run.mock.calls.map(call => call[3])).toEqual(['prepare', 'geometry', 'fit'])
+  expect(f.bullet).toHaveBeenCalledTimes(1)
 })
 
 it('rejects stale results when source changes while a check runs', async () => {
@@ -214,10 +229,8 @@ it('checks legacy renderer exports only through the tool and cancels pending req
   await rejected
   expect(f.validation.submit('a', request.id, bytes, null)).toBe(false)
   const retry = f.call('mechanics', legacy)
-  for (let stage = 0; stage < 3; stage++) {
-    await expect.poll(() => f.validation.requests('a').length).toBe(1)
-    f.validation.submit('a', f.validation.requests('a')[0].id, bytes, null)
-  }
+  await expect.poll(() => f.validation.requests('a').length).toBe(1)
+  f.validation.submit('a', f.validation.requests('a')[0].id, bytes, null)
   expect(await retry).toMatchObject({ status: 'passed' })
 })
 
@@ -333,25 +346,62 @@ it('preserves canonical control limits and connection travel across saved poses 
   expect(preserveMovement(changedPose.required, { motionKeys: [], motionRanges: [], assembly: null }).checks).toHaveLength(2)
 })
 
-it('compacts successful probes without losing failures, coverage, policy or diagnostic data', () => {
-  const full = { ...mechanicalReport, mechanics: { ...mechanicalReport.mechanics,
-    policy: { maxTotalSteps: 2000000 }, coverage: { complete: false, connections: [] },
-    connections: [{ id: 'wheel', probes: [
-      ...Array.from({ length: 1000 }, () => ({ status: 'passed', kind: 'retention' })),
-      { status: 'needs_repair', code: 'excessive_penetration', maxPenetrationMm: 0.23 },
-      { status: 'review', code: 'probe_budget_exhausted' },
-    ] }],
-  } }
+it('compacts successful probes for tool reports and trims context snapshots without losing errors', () => {
+  const full = {
+    ...mechanicalReport,
+    checks: [
+      { code: 'overhangs', severity: 'warning', count: 5, details: { parts: [{ part: 'Body', faces: [1, 2, 3] }] } },
+      { code: 'excessive_penetration', severity: 'error', count: 1, details: { maxPenetrationMm: 0.23 } },
+      { code: 'thin_faces', severity: 'warning', count: 0 },
+    ],
+    mechanics: {
+      ...mechanicalReport.mechanics,
+      policy: { maxTotalSteps: 2000000 },
+      coverage: { complete: false, parts: ['Body', 'Wheel'], connections: ['axle'], assemblySteps: ['Wheel'] },
+      connections: [
+        { id: 'axle', probes: [{ status: 'passed', kind: 'retention' }] },
+        {
+          id: 'wheel',
+          probes: [
+            ...Array.from({ length: 1000 }, () => ({ status: 'passed', kind: 'retention' })),
+            { status: 'needs_repair', code: 'excessive_penetration', maxPenetrationMm: 0.23 },
+            { status: 'review', code: 'probe_budget_exhausted' },
+          ],
+        },
+      ],
+    },
+  }
+  const toolReport = summarizeValidationReport(full)
+  expect(toolReport.mechanics.coverage).toEqual(full.mechanics.coverage)
+  expect(toolReport.mechanics.policy).toEqual(full.mechanics.policy)
+  expect(toolReport.mechanics.connections[1]).toEqual({
+    id: 'wheel',
+    probeCounts: { passed: 1000, needs_repair: 1, review: 1 },
+    probes: full.mechanics.connections[1].probes.slice(-2),
+  })
+
   const state = { models: [{ path: 'models/car/model.usda', status: 'changed', report: full, previousReport: full }] }
   const summary = summarizeValidationState(state)
-  for (const report of [summary.models[0].report, summary.models[0].previousReport]) {
-    expect(report.mechanics.coverage).toEqual(full.mechanics.coverage)
-    expect(report.mechanics.policy).toEqual(full.mechanics.policy)
-    expect(report.mechanics.connections[0]).toEqual({ id: 'wheel', probeCounts: { passed: 1000, needs_repair: 1, review: 1 },
-      probes: full.mechanics.connections[0].probes.slice(-2) })
-  }
-  expect(full.mechanics.connections[0].probes).toHaveLength(1002)
-  expect(JSON.stringify(summary).length).toBeLessThan(JSON.stringify(state).length / 10)
+  const ctxReport = summary.models[0].report
+  expect(summary.models[0].previousReport).toBeNull()
+  expect(ctxReport.checks).toEqual([
+    { code: 'overhangs', severity: 'warning', count: 5 },
+    { code: 'excessive_penetration', severity: 'error', count: 1, details: { maxPenetrationMm: 0.23 } },
+  ])
+  expect(ctxReport.mechanics.policy).toBeUndefined()
+  expect(ctxReport.mechanics.coverage).toEqual({ complete: false, partCount: 2, verifiedConnections: 1, verifiedAssemblySteps: 1 })
+  expect(ctxReport.mechanics.passedConnections).toBe(1)
+  expect(ctxReport.mechanics.connections).toEqual([{
+    id: 'wheel',
+    probeCounts: { passed: 1000, needs_repair: 1, review: 1 },
+    probes: full.mechanics.connections[1].probes.slice(-2),
+  }])
+
+  const fallback = summarizeValidationState({ models: [{ path: 'models/car/model.usda', status: 'changed', report: null, previousReport: full }] })
+  expect(fallback.models[0].report).toBeNull()
+  expect(fallback.models[0].previousReport.mechanics.passedConnections).toBe(1)
+  expect(full.mechanics.connections[1].probes).toHaveLength(1002)
+  expect(JSON.stringify(summary).length).toBeLessThan(JSON.stringify(state).length / 20)
 })
 
 
@@ -416,7 +466,7 @@ it('releases inactive validation routes and restores durable acceptance on reope
   f.scene.volume = null
   f.scene.sourceHash = 'edited model'
   expect(f.validation.read('a').models[0].status).toBe('changed')
-  expect(f.run).toHaveBeenCalledTimes(3)
+  expect(f.run).toHaveBeenCalledTimes(1)
   expect(f.bullet).toHaveBeenCalledTimes(1)
 })
 

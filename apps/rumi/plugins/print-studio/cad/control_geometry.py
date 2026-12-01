@@ -129,19 +129,18 @@ def _coplanar_tris_intersect(
     return False
 
 
-def _test_candidate_pairs(
-    v0: np.ndarray,
-    v1: np.ndarray,
-    v2: np.ndarray,
-    idx_a: np.ndarray,
-    idx_b: np.ndarray,
+def _test_tri_arrays(
+    a0: np.ndarray,
+    a1: np.ndarray,
+    a2: np.ndarray,
+    b0: np.ndarray,
+    b1: np.ndarray,
+    b2: np.ndarray,
     strict_interior: bool = False,
 ) -> np.ndarray:
     """Return boolean mask of truly intersecting triangle pairs."""
-    if len(idx_a) == 0:
+    if len(a0) == 0:
         return np.zeros(0, dtype=bool)
-    a0, a1, a2 = v0[idx_a], v1[idx_a], v2[idx_a]
-    b0, b1, b2 = v0[idx_b], v1[idx_b], v2[idx_b]
 
     # Plane separation reject: check if all vertices of B lie strictly on one side of A's plane.
     na = np.cross(a1 - a0, a2 - a0)
@@ -150,7 +149,7 @@ def _test_candidate_pairs(
     nb_len = np.linalg.norm(nb, axis=1)
     valid = (na_len > 1e-15) & (nb_len > 1e-15)
     if not np.any(valid):
-        return np.zeros(len(idx_a), dtype=bool)
+        return np.zeros(len(a0), dtype=bool)
 
     na_unit = np.divide(na, np.where(valid, na_len, 1.0)[:, None])
     nb_unit = np.divide(nb, np.where(valid, nb_len, 1.0)[:, None])
@@ -166,7 +165,7 @@ def _test_candidate_pairs(
     sep_b = ((da0 > 1e-7) & (da1 > 1e-7) & (da2 > 1e-7)) | ((da0 < -1e-7) & (da1 < -1e-7) & (da2 < -1e-7))
 
     active_idx = np.nonzero(valid & ~sep_a & ~sep_b)[0]
-    hits = np.zeros(len(idx_a), dtype=bool)
+    hits = np.zeros(len(a0), dtype=bool)
     if len(active_idx) == 0:
         return hits
 
@@ -197,6 +196,24 @@ def _test_candidate_pairs(
                 hits[k] = True
 
     return hits
+
+
+def _test_candidate_pairs(
+    v0: np.ndarray,
+    v1: np.ndarray,
+    v2: np.ndarray,
+    idx_a: np.ndarray,
+    idx_b: np.ndarray,
+    strict_interior: bool = False,
+) -> np.ndarray:
+    """Return boolean mask of truly intersecting triangle pairs."""
+    if len(idx_a) == 0:
+        return np.zeros(0, dtype=bool)
+    return _test_tri_arrays(
+        v0[idx_a], v1[idx_a], v2[idx_a],
+        v0[idx_b], v1[idx_b], v2[idx_b],
+        strict_interior=strict_interior,
+    )
 
 
 def intersections(
@@ -248,6 +265,8 @@ def intersections(
                     else:
                         bucket.append(idx)
 
+    tmin_list = tri_min.tolist()
+    tmax_list = tri_max.tolist()
     candidates: set[tuple[int, int]] = set()
     for bucket in grid.values():
         m = len(bucket)
@@ -256,18 +275,18 @@ def intersections(
         if m <= 48:
             for i in range(m):
                 a = bucket[i]
-                ax0, ay0, az0 = tri_min[a]
-                ax1, ay1, az1 = tri_max[a]
+                ax0, ay0, az0 = tmin_list[a]
+                ax1, ay1, az1 = tmax_list[a]
                 ta = topology[a]
                 for j in range(i + 1, m):
                     b = bucket[j]
-                    if (
-                        ax1 >= tri_min[b, 0] and tri_max[b, 0] >= ax0
-                        and ay1 >= tri_min[b, 1] and tri_max[b, 1] >= ay0
-                        and az1 >= tri_min[b, 2] and tri_max[b, 2] >= az0
-                    ):
+                    bx0, by0, bz0 = tmin_list[b]
+                    if ax1 < bx0 or ay1 < by0 or az1 < bz0:
+                        continue
+                    bx1, by1, bz1 = tmax_list[b]
+                    if bx1 >= ax0 and by1 >= ay0 and bz1 >= az0:
                         pair = (a, b) if a < b else (b, a)
-                        if pair not in candidates and not ta.intersection(topology[b]):
+                        if pair not in candidates and ta.isdisjoint(topology[b]):
                             candidates.add(pair)
         else:
             arr = np.asarray(bucket, dtype=np.int64)
@@ -285,7 +304,7 @@ def intersections(
                 for b_val in rest[overlap]:
                     b = int(b_val)
                     pair = (a, b) if a < b else (b, a)
-                    if pair not in candidates and not ta.intersection(topology[b]):
+                    if pair not in candidates and ta.isdisjoint(topology[b]):
                         candidates.add(pair)
 
     # Check oversized triangles against all triangles via vectorized AABB overlap.
@@ -300,7 +319,7 @@ def intersections(
         for b_val in np.nonzero(overlap)[0]:
             b = int(b_val)
             pair = (a, b) if a < b else (b, a)
-            if pair not in candidates and not ta.intersection(topology[b]):
+            if pair not in candidates and ta.isdisjoint(topology[b]):
                 candidates.add(pair)
 
     if not candidates:
@@ -320,6 +339,136 @@ def intersections(
         )
         for offset in np.nonzero(mask)[0]:
             found.add(pair_list[start + int(offset)])
+    return found
+
+
+def cross_intersections(
+    points_a: Any,
+    triangles_a: Any,
+    points_b: Any,
+    triangles_b: Any,
+    strict_interior: bool = False,
+) -> set[tuple[int, int]]:
+    """Return intersecting cross-body triangle pairs (idx_a, idx_b) without testing same-body pairs."""
+    pts_a = np.asarray(points_a, dtype=np.float64)
+    tris_a = np.asarray(triangles_a, dtype=np.int64)
+    pts_b = np.asarray(points_b, dtype=np.float64)
+    tris_b = np.asarray(triangles_b, dtype=np.int64)
+    if len(tris_a) == 0 or len(tris_b) == 0:
+        return set()
+
+    av0, av1, av2 = pts_a[tris_a[:, 0]], pts_a[tris_a[:, 1]], pts_a[tris_a[:, 2]]
+    bv0, bv1, bv2 = pts_b[tris_b[:, 0]], pts_b[tris_b[:, 1]], pts_b[tris_b[:, 2]]
+    a_min = np.minimum(np.minimum(av0, av1), av2) - 1e-7
+    a_max = np.maximum(np.maximum(av0, av1), av2) + 1e-7
+    b_min = np.minimum(np.minimum(bv0, bv1), bv2) - 1e-7
+    b_max = np.maximum(np.maximum(bv0, bv1), bv2) + 1e-7
+
+    # Index the smaller triangle set in the spatial hash and query with the larger set.
+    swapped = len(tris_b) < len(tris_a)
+    if swapped:
+        s_min, s_max = b_min, b_max
+        q_min, q_max = a_min, a_max
+    else:
+        s_min, s_max = a_min, a_max
+        q_min, q_max = b_min, b_max
+
+    extents = np.vstack([s_max - s_min, q_max - q_min])
+    positive = extents[extents > 1e-9]
+    cell_size = float(np.median(positive) * 2.0) if len(positive) else 1.0
+    if not np.isfinite(cell_size) or cell_size < 1e-6:
+        cell_size = 1.0
+
+    origin = np.minimum(s_min.min(axis=0), q_min.min(axis=0))
+    sc0 = np.floor((s_min - origin) / cell_size).astype(np.int64)
+    sc1 = np.floor((s_max - origin) / cell_size).astype(np.int64)
+    s_span = sc1 - sc0 + 1
+    s_counts = s_span[:, 0] * s_span[:, 1] * s_span[:, 2]
+
+    grid: dict[tuple[int, int, int], list[int]] = {}
+    large_s: list[int] = []
+    for idx in range(len(s_min)):
+        if int(s_counts[idx]) > _MAX_CELLS_PER_TRI:
+            large_s.append(idx)
+            continue
+        for cx in range(int(sc0[idx, 0]), int(sc1[idx, 0]) + 1):
+            for cy in range(int(sc0[idx, 1]), int(sc1[idx, 1]) + 1):
+                for cz in range(int(sc0[idx, 2]), int(sc1[idx, 2]) + 1):
+                    key = (cx, cy, cz)
+                    bucket = grid.get(key)
+                    if bucket is None:
+                        grid[key] = [idx]
+                    else:
+                        bucket.append(idx)
+
+    grid_arr: dict[tuple[int, int, int], np.ndarray] = {
+        k: np.asarray(v, dtype=np.int64) for k, v in grid.items()
+    }
+    large_s_arr = np.asarray(large_s, dtype=np.int64) if large_s else None
+
+    qc0 = np.floor((q_min - origin) / cell_size).astype(np.int64)
+    qc1 = np.floor((q_max - origin) / cell_size).astype(np.int64)
+    q_span = qc1 - qc0 + 1
+    q_counts = q_span[:, 0] * q_span[:, 1] * q_span[:, 2]
+
+    cand_s: list[np.ndarray] = []
+    cand_q: list[np.ndarray] = []
+    for q_idx in range(len(q_min)):
+        qlo = q_min[q_idx]
+        qhi = q_max[q_idx]
+        if int(q_counts[q_idx]) > _MAX_CELLS_PER_TRI:
+            overlap = (
+                (qhi[0] >= s_min[:, 0]) & (s_max[:, 0] >= qlo[0])
+                & (qhi[1] >= s_min[:, 1]) & (s_max[:, 1] >= qlo[1])
+                & (qhi[2] >= s_min[:, 2]) & (s_max[:, 2] >= qlo[2])
+            )
+            hits = np.nonzero(overlap)[0]
+        else:
+            chunks: list[np.ndarray] = []
+            for cx in range(int(qc0[q_idx, 0]), int(qc1[q_idx, 0]) + 1):
+                for cy in range(int(qc0[q_idx, 1]), int(qc1[q_idx, 1]) + 1):
+                    for cz in range(int(qc0[q_idx, 2]), int(qc1[q_idx, 2]) + 1):
+                        bk = grid_arr.get((cx, cy, cz))
+                        if bk is not None:
+                            chunks.append(bk)
+            if large_s_arr is not None:
+                chunks.append(large_s_arr)
+            if not chunks:
+                continue
+            cands = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+            overlap = (
+                (qhi[0] >= s_min[cands, 0]) & (s_max[cands, 0] >= qlo[0])
+                & (qhi[1] >= s_min[cands, 1]) & (s_max[cands, 1] >= qlo[1])
+                & (qhi[2] >= s_min[cands, 2]) & (s_max[cands, 2] >= qlo[2])
+            )
+            hits = cands[overlap]
+            if len(hits) > 1 and len(chunks) > 1:
+                hits = np.unique(hits)
+        if len(hits) > 0:
+            cand_s.append(hits)
+            cand_q.append(np.full(len(hits), q_idx, dtype=np.int64))
+
+    if not cand_s:
+        return set()
+
+    all_s = np.concatenate(cand_s)
+    all_q = np.concatenate(cand_q)
+    idx_a, idx_b = (all_q, all_s) if swapped else (all_s, all_q)
+
+    found: set[tuple[int, int]] = set()
+    batch = 8192
+    for start in range(0, len(idx_a), batch):
+        end = min(start + batch, len(idx_a))
+        ia = idx_a[start:end]
+        ib = idx_b[start:end]
+        mask = _test_tri_arrays(
+            av0[ia], av1[ia], av2[ia],
+            bv0[ib], bv1[ib], bv2[ib],
+            strict_interior=strict_interior,
+        )
+        for offset in np.nonzero(mask)[0]:
+            pos = start + int(offset)
+            found.add((int(idx_a[pos]), int(idx_b[pos])))
     return found
 
 

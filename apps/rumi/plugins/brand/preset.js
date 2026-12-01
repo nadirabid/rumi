@@ -12,7 +12,23 @@ const unsupportedRows = new Set([
 ])
 
 /** Context pressure policy applied to each registered Rumi preset. */
-export const Config = z.object({ compactionThresholdRatio: z.number().gt(0).lt(1) })
+export const Config = z.object({
+  compactionThresholdRatio: z.number().gt(0).lt(1),
+  compactionRetainRatio: z.number().gt(0).lt(1).optional(),
+}).refine(
+  config => config.compactionRetainRatio === undefined || config.compactionRetainRatio < config.compactionThresholdRatio,
+  { message: 'compactionRetainRatio must be smaller than compactionThresholdRatio' },
+)
+
+/**
+ * Derive a proportional verbatim-tail budget matching upstream's 1:5 retain-to-threshold ratio.
+ * Keeps post-compaction headroom open on smaller context windows when thresholdRatio is lowered.
+ * @param {number} thresholdRatio - Fraction of the model context window that triggers compaction.
+ * @returns {number} Bounded retainRatio strictly below thresholdRatio.
+ */
+export function defaultRetainRatio(thresholdRatio) {
+  return Math.min(0.16, Number((thresholdRatio * 0.2).toFixed(4)))
+}
 
 /** Resolve a shipped preset patch from installed dependencies or the workspace source tree. */
 function resolvePresetPatch(id) {
@@ -41,7 +57,9 @@ export async function* apply(ctx, config) {
     const rows = composeEntries([patches])
     const preset = rows.find(row => row.id === `preset-${id}`)
     if (!preset?.config?.plugins) throw new Error(`Missing Rumi preset definition: ${id}`)
-    yield await ctx.agentPresets.register(configurePreset(preset.config, config.compactionThresholdRatio))
+    yield await ctx.agentPresets.register(
+      configurePreset(preset.config, config.compactionThresholdRatio, config.compactionRetainRatio),
+    )
   }
 }
 
@@ -49,9 +67,10 @@ export async function* apply(ctx, config) {
  * Apply Rumi's conversation and context-pressure policies to a shipped preset.
  * @param {object} preset - Shipped preset definition.
  * @param {number} thresholdRatio - Fraction of the model context window that triggers compaction.
+ * @param {number} [retainRatio] - Optional verbatim-tail fraction; defaults proportionally to thresholdRatio.
  * @returns {object} Independent definition with the same persistent preset identity.
  */
-export function configurePreset(preset, thresholdRatio) {
+export function configurePreset(preset, thresholdRatio, retainRatio = defaultRetainRatio(thresholdRatio)) {
   const result = structuredClone({ ...preset, plugins: preset.plugins.filter(row => !unsupportedRows.has(row.id)) })
   const persona = result.plugins.find(row => row.id === 'persona')
   if (!persona) throw new Error(`Missing persona in Rumi preset: ${preset.id}`)
@@ -62,6 +81,6 @@ export function configurePreset(preset, thresholdRatio) {
   const group = result.plugins.find(row => row.id === 'compaction')
   const engine = group?.config?.find(row => row.name === '@deepseek-ai/dsh-compaction-basic')
   if (!engine) throw new Error(`Missing compaction engine in Rumi preset: ${preset.id}`)
-  engine.config = { ...engine.config, thresholdRatio }
+  engine.config = { ...engine.config, thresholdRatio, retainRatio }
   return result
 }

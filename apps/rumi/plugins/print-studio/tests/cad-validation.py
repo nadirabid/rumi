@@ -462,4 +462,77 @@ with tempfile.TemporaryDirectory(prefix='rumi-cad-val-') as tmp:
     unv_chk = next(c for c in rep_unv['checks'] if c['code'] == 'snap_flexure_unverified')
     assert unv_chk['severity'] == 'warning' and unv_chk['count'] == 1, unv_chk
 
+    # 9. Strictly nested solid containment (no crossing faces, inner solid fully inside outer solid)
+    outer_box = bd.Box(20, 20, 20)
+    outer_box.label = 'Outer'
+    inner_box = bd.Box(4, 4, 4)
+    inner_box.label = 'Inner'
+    asm_nested = {
+        'version': 1, 'root': 'Outer',
+        'parts': [{'id': 'Outer', 'mesh': 'Outer'}, {'id': 'Inner', 'mesh': 'Inner'}],
+        'connections': [],
+        'manufacturing': {'mode': 'separate'},
+    }
+    pub_nested = CAD['publish'](work / 'nested', [outer_box, inner_box], assembly=asm_nested, check=False)
+    rep_nested = VAL['validate']({
+        'input': pub_nested['revisionUsd'], 'settings': SETTINGS,
+        'transform': IDENTITY_TRANSFORM, 'volume': None, 'checkClearance': True,
+    })
+    assert rep_nested['status'] == 'needs_repair', rep_nested
+    nested_clr = next(c for c in rep_nested['checks'] if c['code'] == 'insufficient_clearance')
+    assert nested_clr['count'] == 1 and nested_clr['details']['pairs'][0]['gapMm'] == 0.0, nested_clr
+
+    # 10. Single-pass stage='prepare' returns stageReports, writes mechanicsOutput on pass, and stops early on blocking geometry
+    clean_a = bd.Box(10, 10, 10)
+    clean_a.label = 'CleanA'
+    clean_b = bd.Pos(12, 0, 0) * bd.Box(10, 10, 10)
+    clean_b.label = 'CleanB'
+    asm_clean = {
+        'version': 1, 'root': 'CleanA',
+        'parts': [{'id': 'CleanA', 'mesh': 'CleanA'}, {'id': 'CleanB', 'mesh': 'CleanB'}],
+        'connections': [],
+        'manufacturing': {'mode': 'separate'},
+    }
+    pub_clean = CAD['publish'](work / 'clean-prepare', [clean_a, clean_b], assembly=asm_clean, check=False)
+    mech_ok = work / 'prepare-ok.mechanics.json'
+    rep_prep_ok = VAL['validate']({
+        'input': pub_clean['revisionUsd'], 'settings': SETTINGS,
+        'transform': IDENTITY_TRANSFORM, 'volume': {'x': 200, 'y': 200, 'z': 200},
+        'stage': 'prepare', 'mechanicsOutput': str(mech_ok),
+    })
+    assert set(rep_prep_ok['stageReports'].keys()) == {'assembly', 'geometry', 'fit'}, rep_prep_ok['stageReports'].keys()
+    assert rep_prep_ok['stageReports']['fit']['status'] == 'passed', rep_prep_ok['stageReports']['fit']
+    assert mech_ok.is_file(), 'stage=prepare should emit mechanicsOutput when fit is unblocked'
+
+    mech_fit_blocked = work / 'prepare-fit-blocked.mechanics.json'
+    rep_prep_fit_blocked = VAL['validate']({
+        'input': pub_nested['revisionUsd'], 'settings': SETTINGS,
+        'transform': IDENTITY_TRANSFORM, 'volume': {'x': 200, 'y': 200, 'z': 200},
+        'stage': 'prepare', 'mechanicsOutput': str(mech_fit_blocked),
+    })
+    assert set(rep_prep_fit_blocked['stageReports'].keys()) == {'assembly', 'geometry', 'fit'}, rep_prep_fit_blocked['stageReports'].keys()
+    assert rep_prep_fit_blocked['stageReports']['fit']['status'] == 'needs_repair'
+    assert not mech_fit_blocked.exists(), 'stage=prepare must skip mechanicsOutput when fit is blocked'
+
+    ov_a = bd.Box(10, 10, 10)
+    ov_a.label = 'OvA'
+    ov_b = bd.Pos(5, 0, 0) * bd.Box(10, 10, 10)
+    ov_b.label = 'OvB'
+    asm_ov = {
+        'version': 1, 'root': 'OvA',
+        'parts': [{'id': 'OvA', 'mesh': 'OvA'}, {'id': 'OvB', 'mesh': 'OvB'}],
+        'connections': [],
+        'manufacturing': {'mode': 'separate'},
+    }
+    pub_ov = CAD['publish'](work / 'ov-prepare', [ov_a, ov_b], assembly=asm_ov, check=False)
+    mech_geom_blocked = work / 'prepare-geom-blocked.mechanics.json'
+    rep_prep_geom_blocked = VAL['validate']({
+        'input': pub_ov['revisionUsd'], 'settings': SETTINGS,
+        'transform': IDENTITY_TRANSFORM, 'volume': {'x': 200, 'y': 200, 'z': 200},
+        'stage': 'prepare', 'mechanicsOutput': str(mech_geom_blocked),
+    })
+    assert set(rep_prep_geom_blocked['stageReports'].keys()) == {'assembly', 'geometry'}, rep_prep_geom_blocked['stageReports'].keys()
+    assert rep_prep_geom_blocked['stageReports']['geometry']['status'] == 'needs_repair'
+    assert not mech_geom_blocked.exists(), 'stage=prepare must skip fit and mechanicsOutput when geometry is blocked'
+
 print('CAD_VALIDATION_OK: USD/STL checks, exact B-Rep curved clearances, fixed mates, transforms, print orientations, 2D-layer printability, per-part color limits, and snap mechanics')

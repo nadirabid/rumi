@@ -348,9 +348,9 @@ def build(
 
     if not isinstance(ops, dict) or 'op' not in ops:
         raise ValueError('Pass a canonical op tree dictionary with an "op" field')
-    if ops.get('space') == 'mount_mm':
+    if ops.get('space') in ('mount_mm', 'model_mm'):
         built = _build_node(bd, ops, 1.0)
-        if mount is not None:
+        if ops.get('space') == 'mount_mm' and mount is not None:
             built = place_on_mount(built, mount)
         if label:
             built.label = label

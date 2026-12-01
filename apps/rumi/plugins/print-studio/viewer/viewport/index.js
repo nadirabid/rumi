@@ -662,12 +662,34 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
       return
     }
     ribbonGhost.group.visible = true
+    const root = ribbonGhost.group
+
+    // Model-local millimetre proposals sit directly at exact identity in designRoot (Z up, 1:1 mm).
+    if (ribbonGhost.space === 'model_mm') {
+      if (ribbonGhostMirror) ribbonGhostMirror.visible = false
+      if (design) {
+        designRoot.updateWorldMatrix(true, false)
+        const worldPos = new THREE.Vector3()
+        const worldQuat = new THREE.Quaternion()
+        const worldScale = new THREE.Vector3()
+        designRoot.matrixWorld.decompose(worldPos, worldQuat, worldScale)
+        root.position.copy(worldPos)
+        root.quaternion.copy(worldQuat)
+        root.scale.copy(worldScale)
+      } else {
+        root.position.set(0, 0, 0)
+        root.quaternion.identity()
+        root.scale.set(1, 1, 1)
+      }
+      root.updateMatrixWorld(true)
+      return
+    }
+
     const sphere = modelBounds.getBoundingSphere(new THREE.Sphere())
     const targetSize = THREE.MathUtils.clamp(sphere.radius * 0.42, 8, 60)
     const gSize = ribbonGhost.bounds.getSize(new THREE.Vector3())
     const gCenter = ribbonGhost.bounds.getCenter(new THREE.Vector3())
     const longest = Math.max(gSize.x, gSize.y, gSize.z, 0.2)
-    const root = ribbonGhost.group
 
     if (ribbonMount && Array.isArray(ribbonMount.anchorMm) && Array.isArray(ribbonMount.centerMm)) {
       const mountSpan = Number.isFinite(ribbonMount.targetSpanMm) ? ribbonMount.targetSpanMm : targetSize

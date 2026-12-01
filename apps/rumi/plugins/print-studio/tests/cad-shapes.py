@@ -119,7 +119,30 @@ def main() -> None:
     assert abs(eb.min.Y - (-78.0)) < 1.5, f'Expected forward reach to y=-78, got {eb.min.Y}'
     assert abs(eb.max.Z - 44.0) < 1.5 and abs(eb.min.Z - 20.0) < 1.5, f'Expected Z in [20, 44], got [{eb.min.Z}, {eb.max.Z}]'
 
-    # 7. Invalid ops must raise ValueError cleanly.
+    # 7. Direct model_mm coordinates build 1:1 in model-local space without any mount transform or recentering.
+    model_mm_ops = {
+        'op': 'compose',
+        'space': 'model_mm',
+        'children': [
+            {
+                'op': 'sweep',
+                'path': [[24.0, -30.0, 22.0], [24.0, -72.0, 22.0], [24.0, -72.0, 40.0], [24.0, -30.0, 40.0]],
+                'rStart': 2.0,
+                'rEnd': 2.0,
+                'section': 'rect',
+                'smooth': False,
+                'mirror': 'x',
+            },
+        ],
+    }
+    model_part = build(model_mm_ops, label='model_mm_cage')
+    assert model_part.label == 'model_mm_cage'
+    assert model_part.volume > 800.0
+    mb = model_part.bounding_box()
+    assert abs(mb.min.Y - (-74.0)) < 1.5 and abs(mb.max.Y - (-30.0)) < 1.5, f'Unexpected model_mm Y bounds: [{mb.min.Y}, {mb.max.Y}]'
+    assert abs(mb.min.Z - 20.0) < 1.5 and abs(mb.max.Z - 42.0) < 1.5, f'Unexpected model_mm Z bounds: [{mb.min.Z}, {mb.max.Z}]'
+
+    # 8. Invalid ops must raise ValueError cleanly.
     for bad in [{}, {'op': 'unknown'}, {'op': 'revolve', 'profile': [[0.5, 0.0]]}, {'op': 'compose', 'children': []}]:
         try:
             build(bad)

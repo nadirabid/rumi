@@ -32,20 +32,16 @@ const FALLBACK_ERROR_CODES = new Set([
 
 const RIBBON_SYSTEM_PROMPT = [
   'You power Rumi’s live vertical 3D shape ribbon for kids designing 3D-printable models.',
-  'Read the current spoken/typed fragment and optional model context, and decide whether showing 4–5 concrete 3D piece cards right now will help the child visually pick or disambiguate a NEW or REPLACEMENT 3D part they are describing.',
+  'Read the current spoken/typed fragment and optional model context, and decide whether showing 4–5 concrete 3D piece cards right now will help the child visually pick or disambiguate the 3D part or feature they are describing.',
   '',
   'Output STRICT NDJSON only — one JSON object per line, no markdown fences, no commentary.',
   'Line 1 MUST be either:',
   '  {"show":false}',
   'or:',
   '  {"show":true,"topic":"2-4 word topic"}',
-  'STRICT OPT-IN GATE — default to {"show":false} whenever in doubt. Emit {"show":true} ONLY when the person is explicitly asking to ADD, CREATE, DESIGN, or REPLACE a concrete 3D part/feature (or visually refining currently visibleCards) where picking among 4–5 distinct 3D silhouettes genuinely helps them choose what it looks like.',
-  'You MUST emit {"show":false} for ALL of the following:',
-  '- Questions, explanations, or debugging ("why did you...", "wouldn\'t it snag...", "how does...", "what happened...")',
-  '- Fixing or rebuilding an existing part\'s fit, tolerance, clearance, flex, snap action, strength, or printability ("rebuild it so the snap works", "make it actually flex", "I printed it and it broke/stuck", "widen the gap", "make it thicker/stronger/looser")',
-  '- Removing, deleting, hiding, undoing, moving, rotating, scaling, recoloring/painting, checking print status, or continuing ("remove that", "keep going", "move it forward", "paint it blue")',
-  '- Picking an already-shown option ("let\'s go with #4", "use option 2")',
-  '- Early sentence fragments where no concrete 3D shape or part has been named yet ("okay I want to", "can we change the")',
+  'Decision rule:',
+  '- Emit {"show":true,"topic":"..."} when the person is describing a 3D part, attachment, enclosure, frame, cutout, mechanism, or visual redesign/replacement (or visually refining currently visibleCards) where seeing 4–5 concrete 3D shape options helps them pick what it looks like.',
+  '- Emit {"show":false} for questions or explanations ("why did you...", "wouldn\'t it snag..."), fit/tolerance/flex/printability fixes with no new shape choice ("make it flex", "I printed it and it stuck"), removals/undo/moves/recolors/continuations ("get rid of...", "paint it blue", "keep going"), picking an already-shown option ("let\'s go with #4"), or incomplete sentence fragments before any part or shape is named.',
   '',
   'When show is true, emit 4–5 lines (never more than maxCards).',
   'COUPLED (MOUNT + MESH) CARD CONTRACT: whenever `surfaces` or `regions` are present in the input, EVERY card line MUST decide its mounting location AND its mesh together in the SAME JSON object — put `"mount"` FIRST inside each card object, followed immediately by its geometry built for that exact mount:',
@@ -93,32 +89,6 @@ function wordCount(text) {
   return trimmed ? trimmed.split(/\s+/u).length : 0
 }
 
-const CREATION_INTENT_RE = /\b(?:add|put|attach|mount|build|create|design|give\s+it|replace\b.{1,40}\bwith|switch\s+to|make\s+(?:a|an|some|two|four|three|new)|want\s+(?:a|an|to\s+(?:add|put|make|build|create)))\b/iu
-const EXPLANATORY_QUESTION_RE = /^(?:(?:so|and|but|wait|hey|ok(?:ay)?|um|uh)[,\s]+)*(?:why|how\s+come|wouldn'?t|doesn'?t|didn'?t|isn'?t|aren'?t|won'?t|wasn'?t|weren'?t|did\s+you|do\s+you|does\s+(?:it|that|this)|are\s+(?:the|they|those)|is\s+(?:it|that|this)|what\s+(?:is|are|was|were|did|happened|does))\b/iu
-const NON_SHAPE_COMMAND_RE = /^(?:(?:ok(?:ay)?|alright|please|just|now|hey|so)[,\s]+)*(?:keep\s+going|go\s+ahead|continue|try\s+again|undo|redo|revert|remove|delete|hide|cancel|stop|never\s*mind|looks\s+good|sounds\s+good|thanks?|thank\s+you|paint|color|recolor|print|slice|export|check|test)\b/iu
-const PICK_EXISTING_OPTION_RE = /\b(?:go\s+with|use|pick|choose|keep)\s+(?:option\s+|card\s+|#)\s*[1-6]\b/iu
-const MECHANICAL_REPAIR_ONLY_RE = /\b(?:flex(?:es|ing|ible)?|clearance|tolerance|snag(?:s|ging)?|rub(?:s|bing)?|stuck|binding|tight(?:er)?|loos(?:e|er)|wobbl(?:y|e)|printed\s+it|won'?t\s+(?:fit|snap|turn|move|flex|spin)|doesn'?t\s+(?:fit|snap|turn|move|flex|spin)|wouldn'?t\s+(?:fit|snap|turn|move|flex|spin)|so\s+(?:the|it)\s+\w+\s+works?)\b/iu
-const VISUAL_REFINEMENT_RE = /\b(?:like\s*#?\s*[1-6]|option\s*[1-6]|wider|thicker|taller|shorter|rounder|blockier|chamfered|hollow|solid|curved|flatter|bigger|smaller)\b/iu
-
-/**
- * Fast deterministic filter that suppresses obvious non-shape drafts (questions, mechanical/print
- * repairs, removals, recolors, option picks) before spending an LLM call or flashing the ribbon.
- * @param {string} trimmed Normalized non-empty draft or transcript text.
- * @param {boolean} hasOpenCards Whether ribbon cards are already visible for live refinement.
- * @returns {boolean} True when the text should definitely NOT trigger the shape ribbon.
- */
-export function shouldSuppressRibbonDraft(trimmed, hasOpenCards = false) {
-  if (!trimmed) return true
-  if (EXPLANATORY_QUESTION_RE.test(trimmed)) return true
-  if (trimmed.endsWith('?') && !CREATION_INTENT_RE.test(trimmed)) return true
-  if (PICK_EXISTING_OPTION_RE.test(trimmed) && !/\blike\b/iu.test(trimmed)) return true
-  if (NON_SHAPE_COMMAND_RE.test(trimmed) && !CREATION_INTENT_RE.test(trimmed)) return true
-  if (MECHANICAL_REPAIR_ONLY_RE.test(trimmed) && !CREATION_INTENT_RE.test(trimmed)) return true
-  // When cards are already open, allow short visual refinement cues ("like #2, wider").
-  if (hasOpenCards && VISUAL_REFINEMENT_RE.test(trimmed)) return false
-  return false
-}
-
 function tryParseJsonLine(line) {
   const trimmed = line.trim()
   if (!trimmed || trimmed.startsWith('```')) return null
@@ -141,6 +111,7 @@ function extractTokens(text) {
 function rememberCard(entry, card) {
   const key = normalizeNameKey(card?.label)
   if (!key) return
+  const placement = card.mount ? formatConfirmedPlacement(card.mount) : null
   entry.recent.delete(key)
   entry.recent.set(key, {
     label: card.label,
@@ -148,6 +119,7 @@ function rememberCard(entry, card) {
     kind: card.kind,
     family: card.family,
     ...(card.jointsRecipe ? { jointsRecipe: card.jointsRecipe } : {}),
+    ...(placement ? { placement } : {}),
     spec: card.spec,
     ops: card.ops,
   })
@@ -207,6 +179,7 @@ export function createShapeRibbon({
     entry = {
       open: false,
       streaming: false,
+      source: 'live',
       topic: '',
       cards: [],
       selectedId: null,
@@ -306,6 +279,7 @@ export function createShapeRibbon({
     return {
       open: entry.open,
       streaming: entry.streaming,
+      source: entry.source ?? 'live',
       topic: entry.topic,
       generation: entry.generation,
       selectedId: entry.selectedId,
@@ -323,7 +297,7 @@ export function createShapeRibbon({
         kind,
         family,
         ...(jointsRecipe ? { jointsRecipe } : {}),
-        ...(ops?.space === 'mount_mm' ? { space: 'mount_mm' } : {}),
+        ...(ops?.space === 'mount_mm' || ops?.space === 'model_mm' ? { space: ops.space } : {}),
         ...(mount?.id ? { mountId: mount.id } : {}),
         ...(mount?.surfaceId ? { primarySurfaceId: mount.surfaceId } : {}),
         ...(cardMounts?.length ? { mounts: cardMounts.map(serializeMount) } : {}),
@@ -388,6 +362,7 @@ export function createShapeRibbon({
           let generation = entry.generation
           const previousSnapshot = entry.open && entry.cards.length > 0
             ? {
+              source: entry.source ?? 'live',
               topic: entry.topic,
               cards: entry.cards,
               selectedId: entry.selectedId,
@@ -410,6 +385,7 @@ export function createShapeRibbon({
             generation = ++entry.generation
             entry.open = true
             entry.streaming = true
+            entry.source = 'live'
             entry.topic = pendingTopic
             entry.selectedId = null
             if (!preserveMounts) {
@@ -583,23 +559,8 @@ export function createShapeRibbon({
     const words = wordCount(trimmed)
     const entry = stateFor(sessionId)
     if (words < 3 || trimmed === entry.lastText) return
-    // Lock live auto-regeneration while a card is explicitly selected.
-    if (entry.open && entry.selectedId !== null) return
-    if (shouldSuppressRibbonDraft(trimmed, entry.open && entry.cards.length > 0)) {
-      cancelWork(entry)
-      entry.lastText = trimmed
-      entry.lastWordCount = words
-      if (entry.open && entry.selectedId === null) {
-        entry.open = false
-        entry.streaming = false
-        entry.cards = []
-        entry.mounts = []
-        entry.selectedMountId = null
-        entry.customMount = null
-        onChange(sessionId)
-      }
-      return
-    }
+    // Lock live auto-regeneration while a card is explicitly selected or the main agent presented options.
+    if (entry.open && (entry.selectedId !== null || entry.source === 'agent')) return
 
     const compactSpatial = compactRegionsForPrompt(context.regionSummaries ?? null)
     const buildPayload = () => ({
@@ -699,6 +660,71 @@ export function createShapeRibbon({
       onMount(sessionId, custom, snap)
       return snap
     },
+    /** Present 1–6 curated 3D options directly from the main agent into the vertical shape ribbon. */
+    present(sessionId, { topic = 'Shape options', cards: rawCards = [] } = {}, context = {}) {
+      if (closed) return { ok: false, error: 'Shape ribbon is closed.' }
+      if (!Array.isArray(rawCards) || rawCards.length === 0 || rawCards.length > 6) {
+        return { ok: false, error: 'Provide between 1 and 6 shape option cards.' }
+      }
+      const regionSummaries = context.regionSummaries ?? null
+      const normalizedCards = []
+      for (let i = 0; i < rawCards.length; i++) {
+        const raw = rawCards[i]
+        const card = normalizeRibbonCard(raw, i + 1)
+        if (!card) {
+          const name = typeof raw?.label === 'string' && raw.label.trim() ? `"${raw.label.trim()}"` : `#${i + 1}`
+          return { ok: false, error: `Option ${name} has an invalid preset or custom CAD op tree.` }
+        }
+        const ops = expandPieceSpec(card.spec)
+        if (!ops) {
+          return { ok: false, error: `Option #${i + 1} ("${card.label}") could not expand into valid geometry.` }
+        }
+        card.ops = ops
+        if (raw.mount && typeof raw.mount === 'object' && regionSummaries) {
+          const resolved = normalizeCardMounts(raw.mount, card.index, regionSummaries)
+          if (resolved) {
+            card.mount = resolved.primary
+            card.mounts = resolved.mounts
+            card.selectedMountId = resolved.primary.id
+          }
+        }
+        normalizedCards.push(card)
+      }
+      const entry = stateFor(sessionId)
+      cancelWork(entry)
+      if (entry.open && entry.cards.length > 0) {
+        entry.history.push({
+          source: entry.source ?? 'live',
+          topic: entry.topic,
+          cards: entry.cards,
+          selectedId: entry.selectedId,
+          mounts: entry.mounts,
+          selectedMountId: entry.selectedMountId,
+          customMount: entry.customMount,
+        })
+        while (entry.history.length > MAX_HISTORY) entry.history.shift()
+      }
+      entry.generation++
+      entry.open = true
+      entry.streaming = false
+      entry.source = 'agent'
+      entry.topic = typeof topic === 'string' && topic.trim() ? topic.trim().slice(0, 60) : 'Shape options'
+      entry.cards = normalizedCards
+      entry.selectedId = null
+      entry.mounts = []
+      entry.customMount = null
+      entry.selectedMountId = normalizedCards[0]?.mount?.id ?? null
+      entry.latencyMs = 0
+      entry.model = 'agent'
+      for (const card of normalizedCards) rememberCard(entry, card)
+      const snapshot = browserSnapshot(entry)
+      onChange(sessionId)
+      onSettled(sessionId, snapshot)
+      diagnostics?.record(sessionId, 'ribbon.agent_presented', {
+        topic: entry.topic, cardCount: normalizedCards.length, mountCount: allMountsFor(entry).length,
+      })
+      return { ok: true, snapshot }
+    },
     /** Restore the previous card set from the ribbon's short session history stack. */
     back(sessionId) {
       const entry = sessions.get(sessionId)
@@ -708,6 +734,7 @@ export function createShapeRibbon({
       entry.generation++
       entry.open = true
       entry.streaming = false
+      entry.source = previous.source ?? 'live'
       entry.topic = previous.topic
       entry.cards = previous.cards
       entry.mounts = previous.mounts ?? []
@@ -759,7 +786,7 @@ export function createShapeRibbon({
       })
       return true
     },
-    /** Close and clear the active ribbon for a session. */
+    /** Close and clear the active ribbon for a session (preserves the 50-piece recent cache). */
     dismiss(sessionId) {
       const entry = sessions.get(sessionId)
       if (!entry) return false
@@ -767,6 +794,7 @@ export function createShapeRibbon({
       const wasOpen = entry.open || entry.streaming || entry.cards.length > 0
       entry.open = false
       entry.streaming = false
+      entry.source = 'live'
       entry.topic = ''
       entry.cards = []
       entry.selectedId = null
@@ -783,36 +811,97 @@ export function createShapeRibbon({
     read(sessionId) {
       return browserSnapshot(sessions.get(sessionId))
     },
-    /** Read full agent-facing ribbon state (including canonical `ops`, locked placement, and cached pieces). */
-    agentSummary(sessionId, queryText = '') {
+    /** Compact lightweight ribbon status for always-injected `meshState.shapeRibbon` context (no `ops` trees). */
+    contextSummary(sessionId, queryText = '') {
       const entry = sessions.get(sessionId)
       if (!entry) return null
       const isOpen = entry.open && entry.cards.length > 0
       const visibleKeys = new Set(isOpen ? entry.cards.map(c => normalizeNameKey(c.label)) : [])
-      const matchedRecentCards = matchRecentCards(entry, queryText, visibleKeys)
+      const matchedRecentNames = matchRecentCards(entry, queryText, visibleKeys).map(c => c.label)
+      if (!isOpen && matchedRecentNames.length === 0) return null
+      const selected = isOpen ? (entry.cards.find(c => c.id === entry.selectedId) ?? null) : null
+      const activeMount = isOpen ? activeMountFor(entry) : null
+      const recentNames = [...entry.recent.values()].reverse().map(c => c.label).slice(0, 12)
+      return {
+        open: isOpen,
+        ...(isOpen ? {
+          source: entry.source ?? 'live',
+          topic: entry.topic,
+          selectedCard: selected ? {
+            index: selected.index,
+            id: selected.id,
+            label: selected.label,
+            ...(selected.note ? { note: selected.note } : {}),
+            space: selected.ops?.space ?? 'unit',
+            ...(selected.jointsRecipe ? { jointsRecipe: selected.jointsRecipe } : {}),
+          } : null,
+          ...(activeMount ? {
+            selectedPlacement: {
+              id: activeMount.id,
+              label: activeMount.label,
+              ...(activeMount.surfaceId ? { surfaceId: activeMount.surfaceId } : {}),
+              relation: activeMount.relation,
+              anchorPattern: activeMount.anchorPattern ?? 'center',
+            },
+          } : {}),
+          cards: entry.cards.map(c => ({
+            index: c.index,
+            id: c.id,
+            label: c.label,
+            ...(c.note ? { note: c.note } : {}),
+            space: c.ops?.space ?? 'unit',
+            ...(c.mount ? { mountLabel: c.mount.label, ...(c.mount.surfaceId ? { surfaceId: c.mount.surfaceId } : {}) } : {}),
+          })),
+        } : {}),
+        ...(matchedRecentNames.length ? { matchedRecentNames } : {}),
+        ...(recentNames.length ? { recentNames } : {}),
+      }
+    },
+    /** Read full agent-facing ribbon state (canonical `ops`, locked placement, and cached pieces) for tool readout. */
+    agentSummary(sessionId, queryOrOpts = '') {
+      const entry = sessions.get(sessionId)
+      if (!entry) return null
+      const opts = typeof queryOrOpts === 'string' ? { queryText: queryOrOpts } : (queryOrOpts ?? {})
+      const queryText = typeof opts.queryText === 'string' ? opts.queryText : ''
+      const cardIndex = Number.isInteger(opts.cardIndex) ? opts.cardIndex : null
+      const recentName = typeof opts.recentName === 'string' ? opts.recentName.trim() : ''
+
+      const isOpen = entry.open && entry.cards.length > 0
+      const visibleKeys = new Set(isOpen ? entry.cards.map(c => normalizeNameKey(c.label)) : [])
+      let matchedRecentCards = matchRecentCards(entry, recentName || queryText, visibleKeys)
+      if (recentName && matchedRecentCards.length === 0) {
+        const direct = entry.recent.get(normalizeNameKey(recentName))
+        if (direct) matchedRecentCards = [direct]
+      }
       if (!isOpen && matchedRecentCards.length === 0) return null
       const selected = isOpen ? (entry.cards.find(c => c.id === entry.selectedId) ?? null) : null
       const activeMount = isOpen ? activeMountFor(entry) : null
       const candidateMounts = isOpen ? allMountsFor(entry).map(formatConfirmedPlacement).filter(Boolean) : []
       const recentNames = [...entry.recent.values()].reverse().map(c => c.label)
+      const formatCard = c => ({
+        index: c.index,
+        id: c.id,
+        label: c.label,
+        ...(c.note ? { note: c.note } : {}),
+        kind: c.kind,
+        ...(c.jointsRecipe ? { jointsRecipe: c.jointsRecipe } : {}),
+        ...(c.mount ? { placement: formatConfirmedPlacement(c.mount) } : {}),
+        spec: c.spec,
+        ops: c.ops,
+      })
+      const visibleCards = isOpen
+        ? (cardIndex !== null ? entry.cards.filter(c => c.index === cardIndex) : entry.cards).map(formatCard)
+        : []
       return {
         ...(isOpen ? {
+          open: true,
+          source: entry.source ?? 'live',
           topic: entry.topic,
-          selectedCard: selected ? {
-            index: selected.index, label: selected.label, note: selected.note ?? null,
-            kind: selected.kind, ...(selected.jointsRecipe ? { jointsRecipe: selected.jointsRecipe } : {}),
-            ...(selected.mount ? { placement: formatConfirmedPlacement(selected.mount) } : {}),
-            spec: selected.spec, ops: selected.ops,
-          } : null,
+          selectedCard: selected ? formatCard(selected) : null,
           ...(activeMount ? { selectedPlacement: formatConfirmedPlacement(activeMount) } : {}),
           ...(candidateMounts.length ? { candidateMounts } : {}),
-          visibleCards: entry.cards.map(c => ({
-            index: c.index, label: c.label, ...(c.note ? { note: c.note } : {}),
-            kind: c.kind, ...(c.jointsRecipe ? { jointsRecipe: c.jointsRecipe } : {}),
-            ...(c.mount ? { placement: formatConfirmedPlacement(c.mount) } : {}),
-            spec: c.spec, ops: c.ops,
-          })),
-        } : {}),
+          visibleCards,
+        } : { open: false }),
         ...(matchedRecentCards.length ? { matchedRecentCards } : {}),
         ...(recentNames.length ? { recentNames } : {}),
       }

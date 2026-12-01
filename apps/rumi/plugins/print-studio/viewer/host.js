@@ -221,7 +221,7 @@ export function applyViewer(ctx, defineTool, diagnosticsDirectory, loadTimeoutMs
       text: ({ agent }) => {
         if (!agent) return ''
         const record = store.sessions.get(agent.session.id)
-        const shapeRibbon = ribbon?.agentSummary(agent.session.id, latestUserText(agent.session)) ?? null
+        const shapeRibbon = ribbon?.contextSummary(agent.session.id, latestUserText(agent.session)) ?? null
         return modelContextJson({
           meshState: record
             ? {
@@ -375,7 +375,7 @@ export function applyViewer(ctx, defineTool, diagnosticsDirectory, loadTimeoutMs
           text: JSON.stringify({
             reference: 'shape-ribbon-at-dispatch',
             ...summary,
-            instruction: 'The child saw these numbered 3D shape ribbon cards (and recentNames cached from this session) along with any confirmed on-model placement mount in selectedPlacement (and alternatives in candidateMounts). If they picked selectedCard, referred to a numbered option (e.g. "number 3"), or named an earlier piece present in matchedRecentCards, build from its exact ops via S.build(card["ops"], size_mm=...) from cad_status().shapes (or its jointsRecipe in rumi_joints.py for movable parts) and place it at selectedPlacement (honoring centerMm, sizeMm, rotationDeg, relation, mirrorX, and clearMoving clearances).',
+            instruction: 'The child saw these numbered 3D shape ribbon cards (and recentNames cached from this session) along with any confirmed on-model placement mount in selectedPlacement (and alternatives in candidateMounts). If they picked selectedCard, referred to a numbered option (e.g. "number 3"), or named an earlier piece present in matchedRecentCards, build from its exact ops via S.build(card["ops"]) for model_mm, S.build(card["ops"], mount=selectedPlacement) for mount_mm, or S.build(card["ops"], size_mm=...) for unit-space presets from cad_status().shapes (or its jointsRecipe in rumi_joints.py for movable parts), honoring clearMoving clearances.',
           }),
         }]
       },
@@ -386,5 +386,6 @@ export function applyViewer(ctx, defineTool, diagnosticsDirectory, loadTimeoutMs
   registerViewerTools({
     ctx, defineTool, store, diagnostics, receipts, loads, events, focus,
     loadTimeoutMs, validationConfig, loadJobs, captureJobs, captureReference,
+    ribbon, ribbonContext,
   })
 }

@@ -66,6 +66,8 @@ it('documents creating multiple models and bringing a named entry into view', as
     stateToolAvailable: Boolean(f.raw('mesh_state')),
     working: f.raw('viewer_working_model').description,
     analog: f.raw('viewer_controls').description,
+    shapeOptions: f.raw('viewer_shape_options').description,
+    shapeOptionsSkill: await readFile(new URL('../skills/shape-options/SKILL.md', import.meta.url), 'utf8'),
     meshEdits: await readFile(new URL('../skills/mesh-edit-controls/SKILL.md', import.meta.url), 'utf8'),
     interactive: await readFile(new URL('../skills/control-widgets/SKILL.md', import.meta.url), 'utf8'),
     shaping: await readFile(new URL('../skills/built-in-mesh-operations/SKILL.md', import.meta.url), 'utf8'),

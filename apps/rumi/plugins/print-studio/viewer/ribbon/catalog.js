@@ -6,7 +6,7 @@
 export const EDGE_STYLES = Object.freeze(['round', 'chamfered', 'blocky'])
 export const FILL_MODES = Object.freeze(['solid', 'hollow'])
 export const MOUNT_PLANES = Object.freeze(['none', 'flat', 'outward'])
-export const SHAPE_SPACES = Object.freeze(['unit', 'mount_mm'])
+export const SHAPE_SPACES = Object.freeze(['unit', 'mount_mm', 'model_mm'])
 export const RAW_OPS = Object.freeze(['revolve', 'sweep', 'loft', 'extrude', 'compose'])
 
 const clamp = (value, min, max, fallback) => {
@@ -1166,8 +1166,8 @@ function cleanCustomOp(raw, depth = 0, isMm = false) {
   if (!raw || typeof raw !== 'object' || depth > 3) return null
   const op = raw.op
   if (!RAW_OPS.includes(op)) return null
-  const space = depth === 0 && raw.space === 'mount_mm' ? 'mount_mm' : null
-  const mm = isMm || space === 'mount_mm'
+  const space = depth === 0 && (raw.space === 'mount_mm' || raw.space === 'model_mm') ? raw.space : null
+  const mm = isMm || space === 'mount_mm' || space === 'model_mm'
   const coordLimit = mm ? 400 : 5
   const base = {
     op,
@@ -1261,7 +1261,10 @@ export function normalizeRibbonCard(raw, index) {
   if (!raw || typeof raw !== 'object') return null
   const label = typeof raw.label === 'string' ? raw.label.trim().replace(/\s+/g, ' ').slice(0, 40) : ''
   const note = typeof raw.note === 'string' ? raw.note.trim().replace(/\s+/g, ' ').slice(0, 120) : ''
-  const spec = raw.spec ?? raw
+  const nestedOps = raw.ops && typeof raw.ops === 'object' && !Array.isArray(raw.ops)
+    ? (typeof raw.space === 'string' && !raw.ops.space ? { space: raw.space, ...raw.ops } : raw.ops)
+    : null
+  const spec = raw.spec ?? nestedOps ?? raw
 
   // Form A: Catalog preset reference
   const presetId = typeof spec.preset === 'string' ? spec.preset.trim()

@@ -11,7 +11,7 @@ import * as THREE from 'three'
 import { buildRibbonPieceGroup } from '../viewer/ribbon/geometry.js'
 import { createRibbonMountVisuals } from '../viewer/viewport/ribbon-mounts.js'
 import { extractMountingSurfaces } from '../viewer/viewport/mounting-surfaces.js'
-import { createShapeRibbon, shouldSuppressRibbonDraft } from '../viewer/ribbon/analyzer.js'
+import { createShapeRibbon } from '../viewer/ribbon/analyzer.js'
 import {
   buildFallbackMounts,
   compactRegionsForPrompt,
@@ -207,62 +207,40 @@ describe('shape ribbon streaming analyzer', () => {
     expect(onSettled).not.toHaveBeenCalled()
   })
 
-  it('suppresses questions, fit/flex repairs, removals, and option picks without waking the LLM or flashing skeletons', async () => {
+  it('lets the ribbon agent decide show/hide, avoids premature empty skeletons, and closes unselected cards on {"show":false}', async () => {
     vi.useFakeTimers()
-    // Deterministic pre-filter catches non-shape drafts cleanly.
-    for (const nonShape of [
-      'why did you make the lower cradle rails disjoint?',
-      'they wouldnt snag on the front axle?',
-      'why would the axle be pulled down',
-      'okay lets rebuild it so the snap works',
-      'lets rebuild it such that it actually flexes, i printed it and it wouldnt flex',
-      'okay remove that cage',
-      'paint the whole robot bright blue please',
-      'lets go with #4',
-    ]) {
-      expect(shouldSuppressRibbonDraft(nonShape), `expected suppress for: ${nonShape}`).toBe(true)
-    }
-    // Genuine part-creation & refinement prompts must pass through.
-    for (const shapePrompt of [
-      'okay i want to add a cage around the front axle',
-      'add two arched handles sticking out of the chest',
-      'make a folding ramp at the back of the truck',
-      'replace the front nose with an exoskeleton frame',
-      'can you add a racing spoiler on the back?',
-    ]) {
-      expect(shouldSuppressRibbonDraft(shapePrompt), `expected allow for: ${shapePrompt}`).toBe(false)
-    }
-
-    const prepareCall = vi.fn(async cfg => ({
-      config: cfg,
-      stream: mockStream([
+    let call = 0
+    const streams = [
+      // 1. Bare show:true with no cards never opens empty skeletons.
+      ['{"show":true,"topic":"Incomplete"}\n'],
+      // 2. Real card opens the ribbon.
+      [
         '{"show":true,"topic":"Front cage"}\n',
         '{"label":"Box Cage","preset":"box_block","params":{}}\n',
-      ]),
+      ],
+      // 3. Explicit show:false from the ribbon agent closes a stale unselected ribbon.
+      ['{"show":false}\n'],
+    ]
+    const prepareCall = vi.fn(async cfg => ({
+      config: cfg,
+      stream: mockStream(streams[call++] ?? ['{"show":false}\n']),
     }))
     const ribbon = createShapeRibbon({ ctx: { llm: { prepareCall } }, config: baseConfig })
     ribbons.push(ribbon)
 
-    // Non-shape drafts never call the LLM and never open the ribbon.
     ribbon.ingestText('sess-gate', 'why did you make the lower cradle rails disjoint?')
     await vi.runAllTimersAsync()
-    expect(prepareCall).not.toHaveBeenCalled()
+    expect(prepareCall).toHaveBeenCalledTimes(1)
     expect(ribbon.read('sess-gate')).toBeNull()
 
-    ribbon.ingestText('sess-gate', 'lets rebuild it such that it actually flexes, i printed it and it wouldnt flex')
-    await vi.runAllTimersAsync()
-    expect(prepareCall).not.toHaveBeenCalled()
-    expect(ribbon.read('sess-gate')).toBeNull()
-
-    // A genuine shape request opens the ribbon; a subsequent non-shape question dismisses the stale unselected ribbon.
     ribbon.ingestText('sess-gate', 'add a protective cage around the front axle')
     await vi.runAllTimersAsync()
-    expect(prepareCall).toHaveBeenCalledTimes(1)
+    expect(prepareCall).toHaveBeenCalledTimes(2)
     expect(ribbon.read('sess-gate')?.open).toBe(true)
 
-    ribbon.ingestText('sess-gate', 'why would the axle be pulled down?')
+    ribbon.ingestText('sess-gate', 'okay get rid of that front clip please')
     await vi.runAllTimersAsync()
-    expect(prepareCall).toHaveBeenCalledTimes(1)
+    expect(prepareCall).toHaveBeenCalledTimes(3)
     expect(ribbon.read('sess-gate')).toBeNull()
   })
 
@@ -1020,6 +998,167 @@ describe('on-model placement mounts', () => {
     } finally {
       ribbon.dispose()
       vi.useRealTimers()
+    }
+  })
+
+  it('supports viewer_shape_options show/read/clear with model_mm, compact meshState summary, and agent-card overwrite protection', async () => {
+    const owner = new Context()
+    const routes = new Map<string, (req: Request) => Promise<Response>>()
+    const tools = new Map<string, { execute: (args: Record<string, unknown>, exec: Record<string, unknown>) => Promise<string> }>()
+    const contexts = new Map<string, { text: (ctx: Record<string, unknown>) => string }>()
+    const prepareCall = vi.fn(async (cfg: Record<string, unknown>) => ({
+      config: cfg,
+      stream: mockStream([
+        '{"show":true,"topic":"Live draft"}\n',
+        '{"label":"Live Hoop","preset":"arch_handle","params":{}}\n',
+      ]),
+    }))
+    try {
+      owner.provide('connection', {
+        fetch: {
+          register: ({ path, fetch: fn }: { path: string; fetch: (req: Request) => Promise<Response> }) => {
+            routes.set(path, fn)
+            return () => routes.delete(path)
+          },
+        },
+      })
+      owner.provide('tools', {
+        register: (tool: { name: string; execute: (args: Record<string, unknown>, exec: Record<string, unknown>) => Promise<string> }) => {
+          tools.set(tool.name, tool)
+          return () => tools.delete(tool.name)
+        },
+      })
+      owner.provide('systemPrompt', {
+        section: () => () => {},
+        context: (def: { name: string; text: (ctx: Record<string, unknown>) => string }) => {
+          contexts.set(def.name, def)
+          return () => contexts.delete(def.name)
+        },
+        getSectionOrder: () => 10,
+        getContextOrder: () => 10,
+      })
+      owner.provide('workingDirectory', { resolve: async () => '/tmp' })
+      owner.provide('sessionQuery', { get: async () => null })
+      owner.provide('attachments', { saveImage: async () => ({ id: 'img-1' }) })
+      owner.provide('agents', { on: () => () => {}, list: () => [] })
+      owner.provide('llm', { prepareCall })
+
+      const plugin = {
+        name: 'viewer-shape-options-test',
+        inject: ['connection', 'tools', 'workingDirectory', 'sessionQuery', 'attachments', 'agents'],
+        apply(ctx: Context) {
+          applyViewer(ctx, (def: unknown) => def, '/tmp/rumi-ribbon-tool-diag', 1000, {
+            shapeRibbon: {
+              enabled: true,
+              provider: 'rumi-chatgpt',
+              model: 'gpt-6.2-sol',
+              fallbackProvider: 'baseten',
+              fallbackModel: 'deepseek-ai/DeepSeek-V4.1-Flash-1017-Fast',
+              debounceMs: 10,
+              wordStride: 3,
+              timeoutMs: 4000,
+              maxCards: 5,
+              maxOutputTokens: 2200,
+            },
+          })
+        },
+      }
+      await owner.plugin(plugin)
+
+      const tool = tools.get('viewer_shape_options')!
+      expect(tool).toBeDefined()
+      const execCtx = { agent: { session: { id: 's-agent-opt', seq: 0, eventAt: () => null } }, signal: new AbortController().signal }
+      const ribbonRoute = routes.get('/api/print-studio/viewer/ribbon')!
+      const stateRoute = routes.get('/api/print-studio/viewer/state')!
+
+      // 1. Read when closed returns open:false cleanly.
+      const emptyRead = JSON.parse(await tool.execute({ action: 'read' }, execCtx))
+      expect(emptyRead.open).toBe(false)
+
+      // 2. Agent presents 3 curated options (flat model_mm, nested ops model_mm, and catalog preset).
+      const shown = JSON.parse(await tool.execute({
+        action: 'show',
+        topic: 'Front latch ideas',
+        cards: [
+          {
+            label: 'Flex Clip',
+            note: 'Cantilever beam directly at model coordinates',
+            space: 'model_mm',
+            op: 'compose',
+            children: [
+              { op: 'sweep', path: [[18, -30, 24], [18, -56, 24], [18, -56, 36]], rStart: 2.0, section: 'rect', smooth: false, mirror: 'x' },
+            ],
+          },
+          {
+            label: 'Nested Rail',
+            note: 'Passed via nested ops field',
+            ops: {
+              space: 'model_mm',
+              op: 'sweep',
+              path: [[-20, -30, 38], [20, -30, 38]],
+              rStart: 2.2,
+              section: 'oct',
+              smooth: false,
+            },
+          },
+          {
+            label: 'Snap Hook',
+            note: 'Catalog snap latch',
+            preset: 'snap_latch',
+            params: { kind: 'hook' },
+          },
+        ],
+      }, execCtx))
+      expect(shown.status).toBe('shown')
+      expect(shown.source).toBe('agent')
+      expect(shown.cardCount).toBe(3)
+      expect(shown.cards[0]?.space).toBe('model_mm')
+      expect(shown.cards[1]?.space).toBe('model_mm')
+
+      // Verify browser state exposes source:'agent' and space:'model_mm'.
+      const stateJson = await (await stateRoute(new Request('http://localhost/api/print-studio/viewer/state?sessionId=s-agent-opt'))).json()
+      expect(stateJson.scene.shapeRibbon?.source).toBe('agent')
+      expect(stateJson.scene.shapeRibbon?.cards[0]?.space).toBe('model_mm')
+
+      // 3. Always-injected meshState.shapeRibbon stays compact (omits raw `ops` trees).
+      const meshStateText = contexts.get('rumi:mesh-state')!.text(execCtx)
+      expect(meshStateText).toContain('Flex Clip')
+      expect(meshStateText).toContain('"source":"agent"')
+      expect(meshStateText).not.toContain('"rStart"')
+
+      // 4. Live typing draft must NOT overwrite agent-presented cards!
+      await ribbonRoute(new Request('http://localhost/api/print-studio/viewer/ribbon?sessionId=s-agent-opt', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'draft', text: 'add a giant horn on top of it' }),
+      }))
+      await new Promise(resolve => setTimeout(resolve, 40))
+      expect(prepareCall).not.toHaveBeenCalled()
+
+      // 5. Tool read with cardIndex returns bounded single card including full ops.
+      const readOne = JSON.parse(await tool.execute({ action: 'read', cardIndex: 1 }, execCtx))
+      expect(readOne.open).toBe(true)
+      expect(readOne.source).toBe('agent')
+      expect(readOne.visibleCards).toHaveLength(1)
+      expect(readOne.visibleCards[0]?.ops?.space).toBe('model_mm')
+      expect(readOne.visibleCards[0]?.ops?.op).toBe('compose')
+
+      // 6. Malformed show call throws an actionable error naming the bad card without clearing existing cards.
+      await expect(tool.execute({
+        action: 'show',
+        topic: 'Broken',
+        cards: [{ label: 'Bad Part', op: 'not_real' }],
+      }, execCtx)).rejects.toThrow(/Bad Part/)
+
+      // 7. Clear closes the ribbon while preserving the 50-piece cache for recentName readout.
+      const cleared = JSON.parse(await tool.execute({ action: 'clear' }, execCtx))
+      expect(cleared.status).toBe('cleared')
+      const recovered = JSON.parse(await tool.execute({ action: 'read', recentName: 'Flex Clip' }, execCtx))
+      expect(recovered.open).toBe(false)
+      expect(recovered.matchedRecentCards?.[0]?.label).toBe('Flex Clip')
+      expect(recovered.matchedRecentCards?.[0]?.ops?.space).toBe('model_mm')
+    } finally {
+      await owner.fiber.dispose()
     }
   })
 })

@@ -8,6 +8,7 @@ import { STL_LIMITS, encodeStl, parseStl } from './stl.js'
 import { discoverModels, saveSelection } from './catalog.js'
 import { findModelRegion } from './model-regions.js'
 import { normalizeSubRegionSpec } from './viewport/sub-regions.js'
+import { compactRegionsForPrompt } from './ribbon/placement.js'
 import {
   datablockFor,
   HIGHLIGHT_FAILURES,
@@ -34,6 +35,7 @@ const HIGHLIGHT_FAILURE_MESSAGES = {
 export function registerViewerTools({
   ctx, defineTool, store, diagnostics, receipts, loads, events, focus,
   loadTimeoutMs, validationConfig, loadJobs, captureJobs, captureReference,
+  ribbon = null, ribbonContext = null,
 }) {
   const { sessions, isClosed, displaySource, recordFor, serialize, loadSource } = store
   const register = (tool, label) => ctx.effect(() => ctx.tools.register(defineTool(tool)), label)
@@ -609,4 +611,84 @@ export function registerViewerTools({
       return JSON.stringify(sceneReport(record), undefined, 2)
     },
   }, 'print-studio: remove mesh tool')
+
+  register({
+    name: 'viewer_shape_options',
+    description: 'Read, present, or clear numbered 3D shape options in the viewer’s vertical ribbon. Call action="read" whenever meshState.shapeRibbon reports visible, selected, or matched recent options to retrieve their exact canonical ops trees, placement mounts, and rigid mounting surfaces before building in build123d. Call action="show" when a request has genuine visual or structural ambiguity (or asks for design ideas) to present 2–5 concrete 3D options directly on the model before building. Call action="clear" to dismiss the ribbon once finished. Read the shape-options skill for authoring and workflow rules.',
+    parameters: {
+      action: {
+        type: 'string', required: true, enum: ['read', 'show', 'clear'],
+        description: 'read returns active/selected options, full ops, placements, and rigid surfaces; show presents 1–6 new options in the ribbon; clear closes the active ribbon while keeping the recent cache.',
+      },
+      cardIndex: {
+        type: 'integer',
+        description: 'For read: 1-based visible card index to fetch only that option’s full ops and placement.',
+      },
+      recentName: {
+        type: 'string',
+        description: 'For read: name of an earlier session option to recover from the 50-piece cache.',
+      },
+      topic: {
+        type: 'string',
+        description: 'For show: short 2–4 word topic label for this option set.',
+      },
+      cards: {
+        type: 'array',
+        description: 'For show: 1–6 option objects. Each requires label and either a custom CAD op tree ({ space: "model_mm"|"mount_mm"|"unit", op: "compose"|"sweep"|"loft"|"extrude"|"revolve", ... }) or a catalog preset ({ preset, params? }), plus optional note and mount ({ surfaceId, targetRegionId?, relation?, anchorPattern?, clearanceMm?, label?, alternates? }).',
+        items: { type: 'object', additionalProperties: true },
+      },
+    },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+    presentCall: args => ({
+      card: 'generic',
+      title: args?.action === 'show'
+        ? 'Show 3D shape options'
+        : args?.action === 'clear'
+          ? 'Clear shape options'
+          : 'Read shape options',
+      kind: args?.action === 'read' ? 'read' : 'write',
+    }),
+    isConcurrencySafe: () => false,
+    timeoutMs: 10_000,
+    async execute(args, exec) {
+      if (!exec.agent) throw new Error('Shape options require a conversation')
+      if (isClosed()) throw new Error('Model preview is closed')
+      if (!ribbon) return JSON.stringify({ available: false, reason: 'ribbon_disabled' })
+      const sessionId = exec.agent.session.id
+      const context = ribbonContext?.(sessionId) ?? {}
+
+      if (args.action === 'clear') {
+        ribbon.dismiss(sessionId)
+        return JSON.stringify({ status: 'cleared' })
+      }
+      if (args.action === 'read') {
+        const summary = ribbon.agentSummary(sessionId, {
+          ...(Number.isInteger(args.cardIndex) ? { cardIndex: args.cardIndex } : {}),
+          ...(typeof args.recentName === 'string' && args.recentName.trim() ? { recentName: args.recentName } : {}),
+        })
+        const spatial = compactRegionsForPrompt(context.regionSummaries ?? null)
+        return JSON.stringify({
+          ...(summary ?? { open: false }),
+          ...(spatial?.surfaces?.length ? { surfaces: spatial.surfaces } : {}),
+          ...(spatial?.frontAxis ? { frontAxis: spatial.frontAxis } : {}),
+        })
+      }
+      const presented = ribbon.present(sessionId, { topic: args.topic, cards: args.cards }, context)
+      if (!presented.ok) throw new Error(presented.error)
+      const snap = presented.snapshot
+      return JSON.stringify({
+        status: 'shown',
+        source: 'agent',
+        topic: snap.topic,
+        cardCount: snap.cards.length,
+        cards: snap.cards.map(card => ({
+          index: card.index,
+          id: card.id,
+          label: card.label,
+          space: card.space ?? 'unit',
+          ...(card.primarySurfaceId ? { surfaceId: card.primarySurfaceId } : {}),
+        })),
+      })
+    },
+  }, 'print viewer: shape options ribbon tool')
 }

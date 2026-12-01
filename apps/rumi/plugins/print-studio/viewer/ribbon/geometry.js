@@ -319,7 +319,7 @@ export function buildRibbonPieceGroup(spec, options = {}) {
   root.add(body)
   root.updateMatrixWorld(true)
   const bounds = new THREE.Box3().setFromObject(body)
-  const space = expanded.space === 'mount_mm' ? 'mount_mm' : 'unit'
+  const space = expanded.space === 'mount_mm' || expanded.space === 'model_mm' ? expanded.space : 'unit'
 
   // Add a faint reference surface behind wall-mounted pieces so flat vs. sticking-out orientation reads instantly.
   const rawMountWall = findMountWall(expanded)

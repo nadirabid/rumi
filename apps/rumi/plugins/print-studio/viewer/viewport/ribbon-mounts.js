@@ -3,12 +3,13 @@
  * flush wall mounting sockets (4 corners, 2 sides, center), and direct 3D raycast picking.
  */
 import * as THREE from 'three'
+import { VIEWER_PALETTE } from '../palette.js'
 import { createNamedRegionVisual } from './named-regions.js'
 import { brepFaceForTriangle } from './sub-regions.js'
 
-const MOUNT_COLOR = 0x14b8a6
-const MOUNT_ACTIVE_COLOR = 0x2dd4bf
-const MOUNT_HOVER_COLOR = 0x5eead4
+const MOUNT_COLOR = VIEWER_PALETTE.mount
+const MOUNT_ACTIVE_COLOR = VIEWER_PALETTE.mountActive
+const MOUNT_HOVER_COLOR = VIEWER_PALETTE.mountHover
 
 function socketRadiusFor(bounds, pointCount) {
   if (!bounds || bounds.isEmpty()) return pointCount > 1 ? 2.4 : 4.0

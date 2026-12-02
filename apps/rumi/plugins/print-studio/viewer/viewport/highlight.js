@@ -140,8 +140,8 @@ export function createHighlight(root, highlight, hover = null, activity = null, 
               if (rumiAgentMode == 3.0) amount *= border;
               amount *= rumiAgentMesh;
             }
-            // Linear-light colors belong to this viewer effect, independent of the app theme.
-            vec3 underlying = mix(vec3(0.18, 0.40, 0.37), vec3(0.008, 0.05, 0.045), edge);
+            // Linear-light Crisp Clay Accents colors sampled from the Rumi lightbulb icon.
+            vec3 underlying = mix(vec3(0.03, 0.52, 0.52), vec3(0.004, 0.055, 0.058), edge);
             outgoingLight = mix(outgoingLight, underlying, amount);
             if (rumiActivity.x > 0.5) {
               float phase = rumiActivity.y * 6.2831853;
@@ -152,16 +152,16 @@ export function createHighlight(root, highlight, hover = null, activity = null, 
               float rim = pow(1.0 - abs(dot(faceNormal, viewDir)), 3.0);
               if (rumiActivity.x < 1.5) {
                 float wave = 0.5 + 0.5 * sin(level * 6.2831853 - phase);
-                outgoingLight = mix(outgoingLight, vec3(0.12, 0.72, 0.60), 0.12 + 0.30 * wave * wave + 0.18 * rim);
+                outgoingLight = mix(outgoingLight, vec3(0.03, 0.58, 0.58), 0.12 + 0.30 * wave * wave + 0.18 * rim);
               } else if (rumiActivity.x < 2.5) {
                 float scanCenter = 0.5 - 0.5 * cos(phase);
                 float scan = 1.0 - smoothstep(0.035, 0.18, abs(level - scanCenter));
-                outgoingLight = mix(outgoingLight, vec3(0.12, 0.72, 0.60), 0.12 + scan * 0.55 + 0.12 * rim);
+                outgoingLight = mix(outgoingLight, vec3(0.03, 0.58, 0.58), 0.12 + scan * 0.55 + 0.12 * rim);
               } else if (rumiActivity.x < 3.5) {
                 float diag = normPos.x * 0.35 + normPos.y * 0.65 + normPos.z * 0.95;
                 float forgeWave = 0.5 + 0.5 * sin(diag * 7.5 - phase);
                 float crest = pow(forgeWave, 4.0);
-                vec3 forgeColor = mix(vec3(0.10, 0.44, 0.92), vec3(0.54, 0.86, 1.0), crest * 0.65 + rim * 0.35);
+                vec3 forgeColor = mix(vec3(0.02, 0.16, 0.68), vec3(0.24, 0.58, 1.0), crest * 0.65 + rim * 0.35);
                 outgoingLight = mix(outgoingLight, forgeColor, 0.12 + 0.34 * forgeWave * forgeWave + 0.24 * rim);
               } else if (rumiActivity.x < 4.5) {
                 float bucket = mod(floor(rumiSurfaceId + 0.5) + mod(rumiMeshId, 17.0) * 3.0, 6.0);
@@ -169,15 +169,15 @@ export function createHighlight(root, highlight, hover = null, activity = null, 
                 float bDist = min(abs(bucket - activeBucket), 6.0 - abs(bucket - activeBucket));
                 float partLit = 1.0 - smoothstep(0.18, 1.05, bDist);
                 float luma = dot(outgoingLight, vec3(0.2126, 0.7152, 0.0722));
-                vec3 calmBase = mix(outgoingLight, vec3(luma) * vec3(0.88, 0.90, 1.02), 0.38 * (1.0 - partLit));
-                vec3 auraColor = mix(vec3(0.40, 0.24, 0.92), vec3(0.76, 0.64, 1.0), rim * 0.55);
+                vec3 calmBase = mix(outgoingLight, vec3(luma) * vec3(0.96, 0.94, 0.88), 0.38 * (1.0 - partLit));
+                vec3 auraColor = mix(vec3(0.84, 0.54, 0.02), vec3(0.98, 0.86, 0.22), rim * 0.55);
                 outgoingLight = mix(calmBase, auraColor, partLit * (0.36 + 0.32 * rim) + 0.10 * rim);
               } else if (rumiActivity.x < 5.5) {
                 float luma = dot(outgoingLight, vec3(0.2126, 0.7152, 0.0722));
-                vec3 shieldBase = mix(vec3(0.06, 0.16, 0.32), vec3(0.32, 0.68, 0.98), clamp(luma * 0.9 + rim * 0.75, 0.0, 1.0));
+                vec3 shieldBase = mix(vec3(0.01, 0.06, 0.24), vec3(0.14, 0.44, 0.92), clamp(luma * 0.9 + rim * 0.75, 0.0, 1.0));
                 float pulse = 0.5 + 0.5 * sin(phase * 2.0 - level * 5.0);
                 float seamProximity = clamp(border * 0.85 + pow(1.0 - abs(dot(faceNormal, viewDir)), 1.6) * 0.18, 0.0, 1.0);
-                vec3 shieldTint = mix(shieldBase, vec3(0.96, 0.54, 0.06), seamProximity * (0.42 + 0.45 * pulse));
+                vec3 shieldTint = mix(shieldBase, vec3(0.88, 0.10, 0.03), seamProximity * (0.42 + 0.45 * pulse));
                 outgoingLight = mix(outgoingLight, shieldTint, 0.48 + 0.28 * rim + seamProximity * 0.24);
               } else if (rumiActivity.x < 6.5) {
                 float frontier = rumiActivity.y;
@@ -185,14 +185,14 @@ export function createHighlight(root, highlight, hover = null, activity = null, 
                 float frontierBand = exp(-pow((level - frontier) / 0.075, 2.0));
                 float layerRipple = 0.5 + 0.5 * sin(level * 44.0);
                 float overhang = smoothstep(-0.28, -0.72, faceNormal.z);
-                vec3 emTint = mix(vec3(0.06, 0.68, 0.44), vec3(0.45, 0.98, 0.76), frontierBand);
+                vec3 emTint = mix(vec3(0.02, 0.48, 0.22), vec3(0.22, 0.88, 0.54), frontierBand);
                 outgoingLight = mix(outgoingLight, emTint, below * (0.12 + 0.14 * layerRipple) + frontierBand * 0.58 + 0.12 * rim);
-                outgoingLight = mix(outgoingLight, vec3(0.94, 0.28, 0.08), overhang * (0.34 + 0.38 * below));
+                outgoingLight = mix(outgoingLight, vec3(0.88, 0.09, 0.03), overhang * (0.34 + 0.38 * below));
               } else if (rumiActivity.x < 7.5) {
                 vec2 centered = normPos.xy - vec2(0.5);
                 float angle = length(centered) > 0.0001 ? atan(centered.y, centered.x) : 0.0;
                 float swirl = 0.5 + 0.5 * sin(angle * 2.0 + level * 4.0 - phase * 2.0);
-                vec3 kineticColor = mix(vec3(0.05, 0.68, 0.74), vec3(0.48, 0.96, 0.92), rim * 0.55 + swirl * 0.35);
+                vec3 kineticColor = mix(vec3(0.02, 0.52, 0.54), vec3(0.24, 0.88, 0.88), rim * 0.55 + swirl * 0.35);
                 outgoingLight = mix(outgoingLight, kineticColor, 0.14 + 0.24 * swirl + 0.30 * rim);
               } else if (rumiActivity.x < 8.5) {
                 vec3 orbDir = normalize(vec3(cos(phase), sin(phase), 0.38));
@@ -202,20 +202,20 @@ export function createHighlight(root, highlight, hover = null, activity = null, 
                 float align = clamp(0.5 + dot(normalize(vec3(normPos.xy - vec2(0.5), 0.001)), orbDir) * 0.5, 0.0, 1.0);
                 vec3 litBase = outgoingLight * (0.64 + 0.52 * keyDiff);
                 float bloom = clamp(keySpec * 0.65 + keyDiff * align * 0.34 + rim * align * 0.42, 0.0, 0.85);
-                outgoingLight = mix(litBase, vec3(0.32, 0.76, 1.0), bloom);
+                outgoingLight = mix(litBase, vec3(0.18, 0.54, 0.96), bloom);
               } else {
                 float distCenter = length(normPos - vec3(0.5));
                 float focusMask = rumiRegionCount > 0 ? smoothstep(0.04, 0.45, field) : exp(-2.2 * distCenter * distCenter);
                 float ringWave = 0.5 + 0.5 * sin(distCenter * 18.0 - phase * 2.0);
-                vec3 roseColor = mix(vec3(0.90, 0.20, 0.42), vec3(1.0, 0.64, 0.76), ringWave * 0.45 + rim * 0.4);
+                vec3 roseColor = mix(vec3(0.88, 0.11, 0.16), vec3(1.0, 0.44, 0.49), ringWave * 0.45 + rim * 0.4);
                 outgoingLight = mix(outgoingLight, roseColor, 0.08 + focusMask * (0.28 + 0.32 * ringWave) + 0.20 * rim);
               }
             }
-            vec3 cursorColor = vec3(0.48, 0.65, 0.86);
+            vec3 cursorColor = vec3(0.16, 0.44, 0.88);
             outgoingLight = mix(outgoingLight, cursorColor, 0.62 * cursorAmount * (1.0 - step(0.01, amount)));
             #include <opaque_fragment>`)
         }
-        clone.customProgramCacheKey = () => `${original.customProgramCacheKey()}:rumi-highlight:activity-5`
+        clone.customProgramCacheKey = () => `${original.customProgramCacheKey()}:rumi-highlight:activity-6`
         return clone
       })
       node.geometry = copy

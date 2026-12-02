@@ -31,13 +31,9 @@ import { captureCoverThumbnail } from './cover.js'
 import { createPrintController } from './print-controller.js'
 import { createShapeController } from './shape-controller.js'
 import { buildRibbonPieceGroup } from '../ribbon/geometry.js'
+import { VIEWER_PALETTE } from '../palette.js'
 import { createRibbonMountVisuals } from './ribbon-mounts.js'
 import { extractMountingSurfaces } from './mounting-surfaces.js'
-
-/** Fallbacks for a stage mounted outside a themed tree, such as a test fixture. */
-const FALLBACK_INK = '#8a8a8a'
-const FALLBACK_ACCENT = '#3d6fe0'
-const FALLBACK_BLOCKED = '#c0392b'
 
 function token(element, name, fallback) {
   const value = getComputedStyle(element).getPropertyValue(name).trim()
@@ -87,17 +83,17 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
   let sceneRevision = 0, sceneGeneration = 0
   let designSpec = null, designVolume = null, designPending = null, requestedRenderRequest = null
   let measurement = null
-  const ink = token(element, '--dsw-alias-label-tertiary', FALLBACK_INK)
+  let plateColor = token(element, '--pv-plate', VIEWER_PALETTE.plate)
   const solidMaterial = new THREE.MeshStandardMaterial({
-    color: token(element, '--dsw-alias-brand-primary', FALLBACK_ACCENT),
+    color: token(element, '--pv-solid', VIEWER_PALETTE.solid),
     roughness: 0.65, metalness: 0.05, side: THREE.DoubleSide,
   })
   const blockedMaterial = new THREE.MeshStandardMaterial({
-    color: token(element, '--dsw-alias-state-error-primary', FALLBACK_BLOCKED),
+    color: token(element, '--pv-blocked', VIEWER_PALETTE.blocked),
     roughness: 0.65, metalness: 0.05, side: THREE.DoubleSide,
   })
 
-  let renderer, controls, observer, volumeNodes = [], volumeKey = 'none', framed = false, closed = false
+  let renderer, controls, observer, themeObserver = null, volumeNodes = [], activeVolume = null, volumeKey = 'none', framed = false, closed = false
   let printController, shapeController
   const lost = (event) => { event.preventDefault(); activity.dispose(); onFailure() }
   let marker = null, mappedHit = null, regionFocused = false, regionPresented = false
@@ -177,7 +173,7 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
       : designRoot.worldToLocal(hit.point.clone())
     const dot = new THREE.Mesh(
       new THREE.SphereGeometry(Math.max(markerRadius * 0.95, 0.25), 12, 8),
-      new THREE.MeshBasicMaterial({ color: 0x3b82f6, depthTest: false, depthWrite: false }),
+      new THREE.MeshBasicMaterial({ color: VIEWER_PALETTE.pin, depthTest: false, depthWrite: false }),
     )
     dot.renderOrder = 3
     dot.matrixAutoUpdate = false
@@ -214,13 +210,13 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     if (allPins.length > 1) {
       for (let i = 0; i < allPins.length; i++) {
         const pin = allPins[i]
-        if (i < allPins.length - 1 && pin.named) extraPinVisuals.push(namedVisual(pin.subRegion ?? pin.named, 0x9ab9e1))
+        if (i < allPins.length - 1 && pin.named) extraPinVisuals.push(namedVisual(pin.subRegion ?? pin.named, VIEWER_PALETTE.cursor))
         extraPinVisuals.push(createPinDot(pin))
       }
     }
     mappedHit = null
     if (!entry) return
-    if (!namedCursor) { namedCursor = namedVisual(targetVisual, 0x9ab9e1); namedCursorKey = key }
+    if (!namedCursor) { namedCursor = namedVisual(targetVisual, VIEWER_PALETTE.cursor); namedCursorKey = key }
     const { region } = entry
     const mesh = hit.object ?? designRoot
     const baseName = hit.subRegion?.label ?? region.name
@@ -430,25 +426,44 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
       node.material.dispose()
     }
     volumeNodes = []
+    activeVolume = null
   }
 
   function buildVolume(volume) {
+    activeVolume = volume
     const plate = new THREE.Mesh(
       new THREE.PlaneGeometry(volume.x, volume.y),
-      new THREE.MeshStandardMaterial({ color: ink, transparent: true, opacity: 0.12, side: THREE.DoubleSide }),
+      new THREE.MeshStandardMaterial({ color: plateColor, transparent: true, opacity: 0.14, side: THREE.DoubleSide }),
     )
     plate.position.z = -0.1
-    const plateGrid = new THREE.GridHelper(Math.max(volume.x, volume.y), 16, ink, ink)
+    const plateGrid = new THREE.GridHelper(Math.max(volume.x, volume.y), 16, plateColor, plateColor)
     plateGrid.rotation.x = Math.PI / 2
     plateGrid.material.transparent = true
-    plateGrid.material.opacity = 0.18
+    plateGrid.material.opacity = 0.24
     const envelope = new THREE.LineSegments(
       new THREE.EdgesGeometry(new THREE.BoxGeometry(volume.x, volume.y, volume.z)),
-      new THREE.LineBasicMaterial({ color: ink, transparent: true, opacity: 0.3 }),
+      new THREE.LineBasicMaterial({ color: plateColor, transparent: true, opacity: 0.34 }),
     )
     envelope.position.z = volume.z / 2
     volumeNodes = [plate, plateGrid, envelope]
     scene.add(plate, plateGrid, envelope)
+  }
+
+  function syncThemeColors() {
+    if (closed) return
+    const nextPlate = token(element, '--pv-plate', VIEWER_PALETTE.plate)
+    const nextSolid = token(element, '--pv-solid', VIEWER_PALETTE.solid)
+    const nextBlocked = token(element, '--pv-blocked', VIEWER_PALETTE.blocked)
+    const plateChanged = nextPlate !== plateColor
+    plateColor = nextPlate
+    solidMaterial.color.set(nextSolid)
+    blockedMaterial.color.set(nextBlocked)
+    if (plateChanged && activeVolume) {
+      const volume = activeVolume
+      clearVolume()
+      buildVolume(volume)
+    }
+    render()
   }
 
   function previewBounds() {
@@ -778,17 +793,17 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
       if (highlight.subRegion) {
         const resolved = namedIndex?.resolveSubRegion(highlight.regionId, highlight.subRegion, cameraModelAxes())
         if (resolved) {
-          namedAgent = namedVisual(resolved, 0x29b59d)
+          namedAgent = namedVisual(resolved, VIEWER_PALETTE.agent)
           namedAgent.label = highlight.regionName || resolved.label
         }
       } else {
         const entry = namedIndex?.get(highlight.regionId)
-        if (entry) namedAgent = namedVisual(entry, 0x29b59d)
+        if (entry) namedAgent = namedVisual(entry, VIEWER_PALETTE.agent)
       }
     }
     if (highlight?.positions) {
       surfaceMaterial = new THREE.MeshBasicMaterial({
-        color: 0x29b59d, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1, depthWrite: false,
+        color: VIEWER_PALETTE.agent, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1, depthWrite: false,
       })
       const parts = motionPreview?.overlayParts(highlight.positions)
       const meshFor = positions => {
@@ -910,6 +925,10 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     render()
   })
   observer.observe(element)
+  if (typeof MutationObserver === 'function' && document.body) {
+    themeObserver = new MutationObserver(syncThemeColors)
+    themeObserver.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] })
+  }
   controls.addEventListener('change', cameraChanged)
   renderer.domElement.addEventListener('webglcontextlost', lost)
 
@@ -1437,6 +1456,8 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
       design = null
       measurement = null
       observer.disconnect()
+      themeObserver?.disconnect()
+      themeObserver = null
       controls.dispose()
       renderer.domElement.removeEventListener('webglcontextlost', lost)
       for (const entry of objects.values()) entry.overlay.dispose()

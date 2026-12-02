@@ -3,6 +3,7 @@
  * Builds revolve, sweep, loft, extrude, and compose groups in 1–3 ms per piece.
  */
 import * as THREE from 'three'
+import { VIEWER_PALETTE } from '../palette.js'
 import { expandPieceSpec } from './catalog.js'
 
 const DEG = Math.PI / 180
@@ -296,18 +297,18 @@ export function buildRibbonPieceGroup(spec, options = {}) {
   const geometries = []
   const solid = options.ghost
     ? new THREE.MeshStandardMaterial({
-      color: 0x29b59d, roughness: 0.38, metalness: 0.04,
+      color: VIEWER_PALETTE.ribbonGhost, roughness: 0.38, metalness: 0.04,
       transparent: true, opacity: 0.62, side: THREE.DoubleSide, depthWrite: false,
     })
     : new THREE.MeshStandardMaterial({
-      color: options.solidColor ?? 0x4d82e0, roughness: 0.56, metalness: 0.06, side: THREE.DoubleSide,
+      color: options.solidColor ?? VIEWER_PALETTE.ribbonSolid, roughness: 0.56, metalness: 0.06, side: THREE.DoubleSide,
     })
   const cutout = new THREE.MeshStandardMaterial({
-    color: options.ghost ? 0x134e4a : 0x1f2937, roughness: 0.82, metalness: 0.02,
+    color: options.ghost ? VIEWER_PALETTE.ribbonGhostCutout : VIEWER_PALETTE.ribbonCutout, roughness: 0.82, metalness: 0.02,
     transparent: true, opacity: options.ghost ? 0.45 : 0.72, side: THREE.DoubleSide,
   })
   const wallMat = new THREE.MeshStandardMaterial({
-    color: 0x94a3b8, roughness: 0.75, metalness: 0.02,
+    color: VIEWER_PALETTE.ribbonWall, roughness: 0.75, metalness: 0.02,
     transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false,
   })
   const materials = { solid, cutout }

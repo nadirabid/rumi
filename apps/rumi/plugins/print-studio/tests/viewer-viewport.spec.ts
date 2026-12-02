@@ -273,7 +273,7 @@ it('owns a temporary overlay separately from design geometry and excludes it fro
   expect(viewport.renderedHighlight()).toBe('region-1')
   const shader = { uniforms: { rumiReveal: { value: 1 } }, vertexShader: '#include <begin_vertex>', fragmentShader: '#include <opaque_fragment>' }
   material.onBeforeCompile(shader, state.renderer)
-  expect(shader.fragmentShader).toContain('vec3(0.18, 0.40, 0.37)')
+  expect(shader.fragmentShader).toContain('vec3(0.03, 0.52, 0.52)')
   viewport.setHighlightVisible(false)
   expect(viewport.renderedHighlight()).toBeNull()
   expect(overlay.visible).toBe(false)

@@ -4,6 +4,7 @@
  */
 import * as THREE from 'three'
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
+import { VIEWER_PALETTE } from '../palette.js'
 import { buildRibbonPieceGroup } from './geometry.js'
 
 const RENDER_WIDTH = 224
@@ -55,7 +56,7 @@ export function createRibbonRenderer() {
     let entry = cache.get(cacheKey)
     if (entry) return entry
     const built = buildRibbonPieceGroup(spec, {
-      solidColor: selected ? 0x29b59d : 0x5286e2,
+      solidColor: selected ? VIEWER_PALETTE.ribbonSelected : VIEWER_PALETTE.ribbonSolid,
       showMountWall: true,
     })
     if (!built) return null

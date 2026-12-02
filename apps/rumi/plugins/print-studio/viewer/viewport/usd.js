@@ -5,6 +5,7 @@ import { validateUsd } from '../usd.js'
 import { validateRobotAssembly } from '../mechanics.js'
 import { buildModel } from './model.js'
 import { robotMotion } from './assembly-motion.js'
+import { createMujocoSolver } from './mujoco-motion.js'
 import { parseUsdData } from './usd-parser.js'
 
 function robotDescription(specs, objects) {
@@ -110,6 +111,7 @@ function robotDescription(specs, objects) {
   })
   const steps = attribute(root, 'rumi:disassembly')
   const controls = attribute(root, 'rumi:motionControls')
+  const couplingsRaw = attribute(root, 'rumi:couplings')
   const snapFlexuresRaw = attribute(root, 'rumi:snapFlexures')
   let snapFlexures
   if (typeof snapFlexuresRaw === 'string') {
@@ -120,9 +122,25 @@ function robotDescription(specs, objects) {
       // Ignore malformed optional snap flexure hints; CAD validator enforces structure.
     }
   }
+  const couplings = typeof couplingsRaw === 'string' ? JSON.parse(couplingsRaw) : undefined
+  const masses = {}
+  for (const path of links) {
+    const mass = attribute(path, 'physics:mass')
+    const com = attribute(path, 'physics:centerOfMass')
+    const inertia = attribute(path, 'physics:diagonalInertia')
+    if (Number.isFinite(mass) && mass > 0) {
+      masses[name(path)] = {
+        mass,
+        ...(Array.isArray(com) && com.length === 3 && com.every(Number.isFinite) ? { com: [...com] } : {}),
+        ...(Array.isArray(inertia) && inertia.length === 3 && inertia.every(Number.isFinite) ? { inertia: [...inertia] } : {}),
+      }
+    }
+  }
   return { assembly: { version: 1, root: name(links[0]), parts: links.map(path => ({ id: name(path), mesh: name(path) })),
     connections, sequences: JSON.parse(attribute(root, 'rumi:sequences', '[]')),
+    ...(couplings === undefined ? {} : { couplings }),
     manufacturing: { mode: attribute(root, 'rumi:manufacturingMode', 'print-in-place'), ...(steps === undefined ? {} : { steps: JSON.parse(steps) }) } },
+  ...(Object.keys(masses).length ? { masses } : {}),
   ...(snapFlexures === undefined ? {} : { snapFlexures }),
   presentation: controls === undefined ? undefined : { controls: JSON.parse(controls), joints: new Map(joints.map(path => [path, name(path)])) },
   nodes: meshes.map((path, mesh) => ({ name: name(path), mesh })) }
@@ -252,11 +270,14 @@ export async function parseUsdModel(buffer) {
       const path = [...objects.keys()].find(path => objects.get(path).isMesh && objects.get(path).name === node.name)
       return [objects.get(path), index]
     }))
+    const solver = metadata.assembly?.couplings?.length
+      ? await createMujocoSolver(metadata.assembly, description.masses)
+      : null
     return {
       ...model,
       robot: metadata,
       ...(description.snapFlexures ? { snapFlexures: description.snapFlexures } : {}),
-      ...robotMotion(metadata, description.nodes, root, nodeIndices, undefined, description.presentation),
+      ...robotMotion(metadata, description.nodes, root, nodeIndices, undefined, description.presentation, solver),
     }
   } catch (error) {
     if (model) return { ...model, motionIssue: error.message }

@@ -67,7 +67,7 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     void work.finally(() => tasks.delete(work)).catch(() => {})
     return work
   }
-  function disposeDesign(model) { disposeModel(model.root); model.release?.() }
+  function disposeDesign(model) { model.disposeMotion?.(); disposeModel(model.root); model.release?.() }
 
   const scene = new THREE.Scene()
   const geometries = new Map()
@@ -1330,7 +1330,7 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
             const retained = poses.get(spec.path)
             next.motion = readMotion(next.motionDefinitions, next.parameters, retained?.identity === next.poseIdentity ? retained?.values ?? {} : {})
             placeMesh(next.positions, spec.transform)
-          } catch (error) { if (next) disposeModel(next.root); release(); throw error }
+          } catch (error) { if (next) { next.disposeMotion?.(); disposeModel(next.root) } release(); throw error }
           if (closed || request !== generation) { disposeDesign(next); return null }
           // Validate placement before replacing the last successful design.
           shapeController.clear(); clearMotion(); clearHighlight()

@@ -30,6 +30,7 @@
     "lib/client.js",
     "lib/assets",
     "lib/THREE-LICENSE.txt",
+    "lib/MUJOCO-LICENSE.txt",
     "viewer",
     "cad",
     "bullet/runner.js",

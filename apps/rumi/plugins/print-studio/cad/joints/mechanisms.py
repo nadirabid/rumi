@@ -122,8 +122,9 @@ def gear_pair(
     all_joints = list(res_a.joints) + list(res_b.joints)
     created = [gear_a, *res_a.parts, gear_b, *res_b.parts]
     steps = list(res_a.steps) + list(res_b.steps)
+    couplings = [coupling_ratio(f'{gear_a.name}_{gear_b.name}Mesh', res_a.joints[0]['id'], res_b.joints[0]['id'], -float(teeth_a) / float(teeth_b))]
     features = [_record_badge_feature('gear-pair', [base, *created], all_joints)]
-    return RecipeResult(all_joints, parts=created, steps=steps, features=features, gear_a=gear_a, gear_b=gear_b, cap_a=res_a.cap, cap_b=res_b.cap)
+    return RecipeResult(all_joints, parts=created, steps=steps, features=features, couplings=couplings, gear_a=gear_a, gear_b=gear_b, cap_a=res_a.cap, cap_b=res_b.cap)
 
 
 # ---------------------------------------------------------------- rack and pinion
@@ -224,8 +225,9 @@ def rack_pinion(
     all_joints = [*res_p.joints, rack_joint, *cap_joints]
     created = [pinion, *res_p.parts, rack, *rack_caps]
     steps = [*res_p.steps, *cap_steps, rack_step]
+    couplings = [coupling_ratio(f'{names[0]}_{names[1]}Mesh', res_p.joints[0]['id'], rack_joint['id'], pitch_r * math.pi / 180.0)]
     features = [_record_badge_feature('rack-and-pinion', [base, *created], all_joints)]
-    return RecipeResult(all_joints, parts=created, steps=steps, features=features, pinion=pinion, rack=rack, pinion_cap=res_p.cap, rack_caps=rack_caps)
+    return RecipeResult(all_joints, parts=created, steps=steps, features=features, couplings=couplings, pinion=pinion, rack=rack, pinion_cap=res_p.cap, rack_caps=rack_caps)
 
 
 # ---------------------------------------------------------------- ratchet

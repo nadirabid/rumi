@@ -27,9 +27,10 @@ export function assemblyMotion(manifest, root, nodeIndices) {
  * @param {Map<THREE.Object3D, number>} nodeIndices Loaded objects mapped to mesh identities.
  * @param {object} [labels] Optional legacy control labels.
  * @param {object} [presentation] Optional USD widget declarations and joint path map.
+ * @param {object} [solver] Optional MuJoCo WASM coupled-mechanism solver.
  * @returns {object} Preview factory and controls, or a motion diagnostic.
  */
-export function robotMotion(metadata, nodes, root, nodeIndices, labels, presentation) {
+export function robotMotion(metadata, nodes, root, nodeIndices, labels, presentation, solver) {
   const assembly = metadata.assembly
   const unavailable = message => ({ motionIssue: message })
   if (!assembly) return unavailable(metadata.checks.map(check => check.message).join(' '))
@@ -44,9 +45,11 @@ export function robotMotion(metadata, nodes, root, nodeIndices, labels, presenta
   for (let i = 0; i < pending.length; i++) for (const connection of children.get(pending[i])) {
     ordered.push(connection); pending.push(connection.child)
   }
+  const couplings = assembly.couplings ?? []
+  const followerIds = new Set(couplings.map(item => item.follower))
   const groups = new Map(), bindings = new Map()
   for (const connection of ordered) {
-    if (connection.kind === 'fixed') continue
+    if (connection.kind === 'fixed' || followerIds.has(connection.id)) continue
     const id = connection.control === undefined ? `connection:${connection.id}` : `control:${connection.control}`
     if (!groups.has(id)) groups.set(id, [])
     groups.get(id).push(connection)
@@ -96,6 +99,7 @@ export function robotMotion(metadata, nodes, root, nodeIndices, labels, presenta
   const meshMasses = new WeakMap()
   return {
     parameters, motionDefinitions: definitions, poseIdentity: JSON.stringify(assembly),
+    ...(solver ? { disposeMotion: () => solver.dispose() } : {}),
     motionUnit: key => anchors.get(key)?.kind === 'revolute' ? 'degree' : 'millimeter',
     motionAnchor: (index, target) => target.copy(controlAnchors[index].pivot),
     motionOcclusion: createJointOcclusion(meshes, controlAnchors, meshMasses),
@@ -104,9 +108,10 @@ export function robotMotion(metadata, nodes, root, nodeIndices, labels, presenta
       const transforms = new Map(assembly.parts.map(part => [part.id, new THREE.Matrix4()]))
       const steps = ordered.map(connection => {
         const binding = bindings.get(connection.id)
-        return { kind: connection.kind, parent: transforms.get(connection.parent), child: transforms.get(connection.child),
-          binding, axis: binding && new THREE.Vector3(...connection.axis),
-          pivot: binding && new THREE.Vector3(...connection.pivot) }
+        const movable = connection.kind !== 'fixed'
+        return { id: connection.id, kind: connection.kind, parent: transforms.get(connection.parent), child: transforms.get(connection.child),
+          binding, axis: movable && new THREE.Vector3(...connection.axis),
+          pivot: movable && new THREE.Vector3(...connection.pivot) }
       })
       const delta = new THREE.Matrix4(), offset = new THREE.Vector3()
       const posed = new Map()
@@ -135,10 +140,29 @@ export function robotMotion(metadata, nodes, root, nodeIndices, labels, presenta
           return target.copy(anchor.pivot).applyMatrix4(transforms.get(anchor.parent))
         },
         update(values) {
-          for (const { kind, parent: parentTransform, child, binding, axis, pivot } of steps) {
+          let solved = null
+          if (couplings.length) {
+            const driverValues = new Map()
+            for (const [jointId, binding] of bindings) {
+              driverValues.set(jointId, values[binding.key] - binding.origin)
+            }
+            if (solver) {
+              solved = solver.solve(driverValues)
+            } else {
+              solved = new Map(driverValues)
+              for (let pass = 0; pass < couplings.length; pass++) {
+                for (const item of couplings) {
+                  if (item.kind === 'ratio' && solved.has(item.driver)) {
+                    solved.set(item.follower, solved.get(item.driver) * item.ratio)
+                  }
+                }
+              }
+            }
+          }
+          for (const { id, kind, parent: parentTransform, child, binding, axis, pivot } of steps) {
             if (kind === 'fixed') child.copy(parentTransform)
             else {
-              const value = values[binding.key] - binding.origin
+              const value = solved ? (solved.get(id) ?? 0) : (values[binding.key] - binding.origin)
               if (kind === 'prismatic') delta.makeTranslation(offset.copy(axis).multiplyScalar(value))
               else {
                 delta.makeRotationAxis(axis, THREE.MathUtils.degToRad(value))

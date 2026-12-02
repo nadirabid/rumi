@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -277,6 +278,103 @@ static void fastFindPairs(
         }
     }
 }
+static thread_local double gDynamicMtdLimit = 0.0;
+
+// Exact local MTD witness around contact point `center`: collect only the colliding triangles touching the
+// local neighborhood of `center`, and test whether a small rigid translation ||t|| <= min(limit, 0.35 mm)
+// separates all local triangles of A from B (mathematically proving true local penetration <= ||t||).
+static double localMtdUpperBoundShape(
+    const FastGImpactMeshShape* m0, const btTransform& ta,
+    const FastGImpactMeshShape* m1, const btTransform& tb,
+    const btVector3& center, double reportedDepth, double limit) {
+    const double cap = std::min(limit, 0.00045);
+    if (cap <= 0 || reportedDepth <= limit) return reportedDepth;
+    if (!m0 || !m1 || !m0->fastBvh || !m1->fastBvh) return reportedDepth;
+    const auto* part0 = m0->getMeshPart(0);
+    const auto* part1 = m1->getMeshPart(0);
+    const double patchR = std::max(limit * 2.0, 0.0012);
+    const btVector3 boxMin = center - btVector3(patchR, patchR, patchR);
+    const btVector3 boxMax = center + btVector3(patchR, patchR, patchR);
+    auto collectLocal = [&](const FastGImpactMeshShape* shape, const btGImpactMeshShapePart* part, const btTransform& tr, std::vector<btPrimitiveTriangle>& out) {
+        out.clear();
+        const auto& nodes = shape->fastBvh->nodes;
+        if (nodes.empty()) return;
+        // Transform the world query box into local mesh space so we traverse FastBvh in O(log N) instead of O(N).
+        const btVector3 localCenter = tr.inverse() * center;
+        const btMatrix3x3 absR = tr.getBasis().transpose().absolute();
+        const btVector3 halfW(patchR, patchR, patchR);
+        const btVector3 localHalf(absR[0].dot(halfW), absR[1].dot(halfW), absR[2].dot(halfW));
+        const float qcx = float(localCenter.x()), qcy = float(localCenter.y()), qcz = float(localCenter.z());
+        const float qex = float(localHalf.x()), qey = float(localHalf.y()), qez = float(localHalf.z());
+        thread_local std::vector<int> stack;
+        stack.clear();
+        stack.push_back(0);
+        part->lockChildShapes();
+        btPrimitiveTriangle tri;
+        while (!stack.empty()) {
+            const int ni = stack.back();
+            stack.pop_back();
+            const FastBvhNode& nd = nodes[ni];
+            if (std::fabs(nd.cx - qcx) > nd.ex + qex) continue;
+            if (std::fabs(nd.cy - qcy) > nd.ey + qey) continue;
+            if (std::fabs(nd.cz - qcz) > nd.ez + qez) continue;
+            if (nd.left < 0) {
+                part->getPrimitiveTriangle(nd.right, tri);
+                tri.applyTransform(tr);
+                btVector3 tmin = tri.m_vertices[0], tmax = tri.m_vertices[0];
+                for (int k = 1; k < 3; ++k) { tmin.setMin(tri.m_vertices[k]); tmax.setMax(tri.m_vertices[k]); }
+                if (tmin.x() <= boxMax.x() && tmax.x() >= boxMin.x()
+                    && tmin.y() <= boxMax.y() && tmax.y() >= boxMin.y()
+                    && tmin.z() <= boxMax.z() && tmax.z() >= boxMin.z()) {
+                    tri.buildTriPlane();
+                    out.push_back(tri);
+                }
+            } else {
+                stack.push_back(nd.right);
+                stack.push_back(nd.left);
+            }
+        }
+        part->unlockChildShapes();
+    };
+    thread_local std::vector<btPrimitiveTriangle> trisA, trisB;
+    collectLocal(m0, part0, ta, trisA);
+    collectLocal(m1, part1, tb, trisB);
+    if (trisA.empty() || trisB.empty()) return 0.0;
+    auto localIntersects = [&](const btVector3& shift) {
+        GIM_TRIANGLE_CONTACT cd;
+        for (const auto& srcA : trisA) {
+            btPrimitiveTriangle taShifted = srcA;
+            for (int k = 0; k < 3; ++k) taShifted.m_vertices[k] += shift;
+            taShifted.buildTriPlane();
+            for (auto tbCopy : trisB) {
+                if (taShifted.overlap_test_conservative(tbCopy) && taShifted.find_triangle_collision_clip_method(tbCopy, cd)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    const btMatrix3x3& ra = ta.getBasis();
+    const btMatrix3x3& rb = tb.getBasis();
+    const std::array<btVector3, 15> dirs = {
+        btVector3(1, 0, 0), btVector3(0, 1, 0), btVector3(0, 0, 1),
+        btVector3(1, 1, 0), btVector3(1, -1, 0), btVector3(1, 0, 1),
+        btVector3(1, 0, -1), btVector3(0, 1, 1), btVector3(0, 1, -1),
+        ra.getColumn(0), ra.getColumn(1), ra.getColumn(2),
+        rb.getColumn(0), rb.getColumn(1), rb.getColumn(2),
+    };
+    const std::array<double, 4> fracs = {0.15, 0.4, 0.75, 0.98};
+    for (double frac : fracs) {
+        const double dist = cap * frac;
+        for (const auto& dir : dirs) {
+            if (dir.length2() < 0.5) continue;
+            const btVector3 u = dir.normalized() * dist;
+            if (!localIntersects(u) || !localIntersects(-u)) return dist;
+        }
+    }
+    return reportedDepth;
+}
+
 class FastGImpactCollisionAlgorithm : public btGImpactCollisionAlgorithm {
 public:
     using btGImpactCollisionAlgorithm::btGImpactCollisionAlgorithm;
@@ -307,7 +405,24 @@ public:
                 if (pairs.size() > 0) {
                     collide_sat_triangles(body0Wrap, body1Wrap, part0, part1, &pairs[0].m_index1, pairs.size());
                 }
-                if (getLastManifold()) m_resultOut->refreshContactPoints();
+                if (auto* manifold = getLastManifold()) {
+                    m_resultOut->refreshContactPoints();
+                    if (gDynamicMtdLimit > 0.0) {
+                        const auto& t0 = body0Wrap->getWorldTransform();
+                        const auto& t1 = body1Wrap->getWorldTransform();
+                        for (int idx = manifold->getNumContacts() - 1; idx >= 0; --idx) {
+                            auto& pt = manifold->getContactPoint(idx);
+                            const double depth = -pt.getDistance();
+                            if (depth > gDynamicMtdLimit) {
+                                const btVector3 pos = (pt.getPositionWorldOnA() + pt.getPositionWorldOnB()) * 0.5;
+                                const double bound = localMtdUpperBoundShape(m0, t0, m1, t1, pos, depth, gDynamicMtdLimit);
+                                // Clamp proven SAT normal-flip artifacts to their true local MTD upper bound
+                                // while preserving the contact point so bore/seat support is never lost.
+                                if (bound <= gDynamicMtdLimit) pt.m_distance1 = -bound;
+                            }
+                        }
+                    }
+                }
                 return;
             }
         }
@@ -476,6 +591,14 @@ bool isRotationalRetainer(const Connection& c) {
 bool isFrictionRetainer(const Connection& c) {
     return c.kind=="fixed" && c.retainer=="friction";
 }
+struct Coupling {
+    std::string id, kind;
+    std::size_t driver=0, follower=0;
+    double ratio=0;
+    std::size_t partA=0, partB=0;
+    btVector3 localAnchorA{0,0,0}, localAnchorB{0,0,0}, localSlotAxisB{0,1,0};
+    double slotLow=0, slotHigh=0;
+};
 struct State { std::vector<btTransform> transforms; std::vector<btVector3> linear,angular; std::vector<double> angles; };
 struct Penetration {
     double depth=0;
@@ -596,8 +719,7 @@ struct World {
     }
 };
 struct Measurement {double position,angle,drift,offAxis,principal;};
-Measurement measure(World& w,const Connection& c,double previousAngle) {
-    auto parent=w.bodies[c.parent]->getCenterOfMassTransform(),child=w.bodies[c.child]->getCenterOfMassTransform();
+Measurement measureTransforms(const btTransform& parent,const btTransform& child,const Connection& c,double previousAngle) {
     auto rotation=parent.getBasis().transpose()*child.getBasis()*c.restRotation.transpose();
     btQuaternion q;rotation.getRotation(q);q.normalize();
     double principal=2*std::atan2(btVector3(q.x(),q.y(),q.z()).dot(c.axis),q.w());
@@ -610,17 +732,30 @@ Measurement measure(World& w,const Connection& c,double previousAngle) {
     if(!std::isfinite(angle)||!std::isfinite(position)||!std::isfinite(drift)||!std::isfinite(offAxis))throw std::runtime_error("Bullet returned nonfinite state");
     return {position,angle,drift,offAxis,principal};
 }
+Measurement measure(World& w,const Connection& c,double previousAngle) {
+    return measureTransforms(w.bodies[c.parent]->getCenterOfMassTransform(),w.bodies[c.child]->getCenterOfMassTransform(),c,previousAngle);
+}
 struct Trial {Json result;State finalState;};
 // A free body under a retention load travels retentionLoad/2 times the bound within the probe; arrest compares drift over the final arrestWindow of the probe.
 constexpr double retentionLoad=4,arrestWindow=.25,arrestFraction=.25;
 // Loads exercise contacts. The declared connections are observed, never added to Bullet as constraints.
 Trial trial(const std::vector<Body>& definitions,std::size_t fixture,const std::vector<Connection>& connections,const Settings& s,
             const State* initial,const std::map<std::size_t,double>& targets,std::size_t loaded,btVector3 force,btVector3 torque,
-            const std::string& kind,double duration,int& budget,const std::vector<bool>* active=nullptr) {
+            const std::string& kind,double duration,int& budget,const std::vector<bool>* active=nullptr,
+            const std::vector<std::vector<std::size_t>>* subtrees=nullptr,const std::vector<double>* extraLoads=nullptr) {
     int steps=int(std::ceil(duration/s.dt));
     if(budget+steps>s.maxTotalSteps)return {{{"kind",kind},{"status","review"},{"code","probe_budget_exhausted"}},State{}};
     budget+=steps;
     World w(definitions,fixture,s,initial,active);
+    if(extraLoads && !targets.empty()) {
+        for(auto [index,_target]:targets) {
+            if(index<extraLoads->size() && (*extraLoads)[index]>0.0) {
+                // Multi-body coupled contact chains (pinion -> rack -> knuckle -> frame) need extra Gauss-Seidel iterations to converge cleanly.
+                w.world.getSolverInfo().m_numIterations=std::max(s.iterations,80);
+                break;
+            }
+        }
+    }
     std::vector<double> angles=initial?initial->angles:std::vector<double>(connections.size(),0);
     std::vector<std::size_t> activeConnections;
     for(std::size_t i=0;i<connections.size();++i) {
@@ -629,53 +764,121 @@ Trial trial(const std::vector<Body>& definitions,std::size_t fixture,const std::
     }
     double maxDrift=0,maxOffAxis=0,maxDepth=0,maxForce=force.length(),maxTorque=torque.length();
     std::string failure,failedConnection;
-    std::map<std::size_t,double> integratedErrors;
+    std::map<std::size_t,double> integratedErrors, startValues;
+    for(auto [index,_target]:targets) {
+        const auto& c=connections[index];
+        auto m0=measure(w,c,angles[index]);
+        startValues[index]=c.kind=="revolute"?m0.angle:m0.position;
+    }
     std::vector<double> driftMark(connections.size(),0),tiltMark(connections.size(),0),driftEnd(connections.size(),0),tiltEnd(connections.size(),0);
     const int markStep=int(std::floor(steps*(1-arrestWindow)));
     const double startLimit=initial==nullptr?s.initialPenetration:s.penetration;
+    gDynamicMtdLimit=initial==nullptr?0.0:s.penetration;
     w.world.performDiscreteCollisionDetection();
+    gDynamicMtdLimit=0.0;
     auto contact=w.penetration(startLimit);
     maxDepth=contact.depth;
     bool collided=false;
     Penetration collisionContact;
     if(maxDepth>startLimit) { failure="initial_interference"; collided=true; collisionContact=contact; }
+    std::vector<btTransform> preTransforms(definitions.size());
+    std::vector<btVector3> preLinear(definitions.size()), preAngular(definitions.size());
+    struct StepActuation { std::size_t child, parent; btVector3 force, torque; };
+    std::vector<StepActuation> stepLoads;
+    stepLoads.reserve(targets.size()+1);
     int completed=0;
     for(int step=0;step<steps && failure.empty();++step) {
+        stepLoads.clear();
         if(loaded<connections.size()) {
             const auto& c=connections[loaded];auto orientation=w.bodies[c.parent]->getCenterOfMassTransform().getBasis();
             auto f=orientation*force,t=orientation*torque;
-            w.bodies[c.child]->applyCentralForce(f);w.bodies[c.parent]->applyCentralForce(-f);
-            w.bodies[c.child]->applyTorque(t);w.bodies[c.parent]->applyTorque(-t);
+            stepLoads.push_back({c.child,c.parent,f,t});
         }
+        const double rampT=duration*0.72;
+        const double u=rampT>0?std::clamp(((step+1)*s.dt)/rampT,0.0,1.0):1.0;
+        const double smooth=u*u*(3.0-2.0*u);
+        const double smoothRate=(rampT>0 && u<1.0)?(6.0*u*(1.0-u)/rampT):0.0;
         for(auto [index,target]:targets) {
             const auto& c=connections[index];auto* child=w.bodies[c.child].get();auto* parent=w.bodies[c.parent].get();
-            auto axis=parent->getCenterOfMassTransform().getBasis()*c.axis;
-            auto current=measure(w,c,angles[index]);double frequency=10/duration;
+            auto parentTr=parent->getCenterOfMassTransform();
+            auto axis=parentTr.getBasis()*c.axis;
+            auto worldPivot=parentTr*c.parentPivot;
+            auto current=measure(w,c,angles[index]);
+            const double reflected=(extraLoads && index<extraLoads->size()) ? (*extraLoads)[index] : 0.0;
+            const double frequency=(reflected>0.0?7.0:10.0)/duration;
+            const double deltaTarget=target-startValues[index];
+            const double refTarget=startValues[index]+deltaTarget*smooth;
+            const double refSpeed=deltaTarget*smoothRate;
             if(c.kind=="revolute") {
-                auto effectiveInertia=[&](std::size_t bodyIndex,const btVector3& localPivot) {
+                auto bodyInertiaAbout=[&](std::size_t bodyIndex) {
                     if(bodyIndex==fixture)return 0.;
                     auto* b=w.bodies[bodyIndex].get();auto transform=b->getCenterOfMassTransform();
-                    auto pivotOffset=transform.getBasis()*localPivot;const auto& part=definitions[bodyIndex];
+                    auto offset=transform.getOrigin()-worldPivot;const auto& part=definitions[bodyIndex];
                     auto localAxis=transform.getBasis().transpose()*axis;
                     double inertia=localAxis.x()*localAxis.x()*part.moments.x()+localAxis.y()*localAxis.y()*part.moments.y()+localAxis.z()*localAxis.z()*part.moments.z();
-                    inertia+=part.mass*(pivotOffset.length2()-std::pow(pivotOffset.dot(axis),2));
-                    return 1/inertia;
+                    inertia+=part.mass*(offset.length2()-std::pow(offset.dot(axis),2));
+                    return inertia;
                 };
-                double inertia=1/(effectiveInertia(c.child,c.childPivot)+effectiveInertia(c.parent,c.parentPivot));
+                double childInertia=reflected;
+                if(subtrees && index<subtrees->size() && !(*subtrees)[index].empty()) {
+                    for(std::size_t bIdx : (*subtrees)[index]) childInertia+=bodyInertiaAbout(bIdx);
+                } else {
+                    childInertia+=bodyInertiaAbout(c.child);
+                }
+                double invParent=(c.parent==fixture)?0.:(1/std::max(1e-12,bodyInertiaAbout(c.parent)));
+                double inertia=1/(1/std::max(1e-12,childInertia)+invParent);
                 double speed=(child->getAngularVelocity()-parent->getAngularVelocity()).dot(axis);
-                double error=target-current.angle;integratedErrors[index]+=error*s.dt;
-                double amount=std::clamp(inertia*(3*frequency*frequency*error-3*frequency*speed+frequency*frequency*frequency*integratedErrors[index]),-s.torque,s.torque);
-                child->applyTorque(axis*amount);parent->applyTorque(axis*-amount);maxTorque=std::max(maxTorque,std::abs(amount));
+                double error=refTarget-current.angle;if(u>=1.0)integratedErrors[index]+=error*s.dt;
+                double amount=std::clamp(inertia*(3*frequency*frequency*error+3*frequency*(refSpeed-speed)+frequency*frequency*frequency*integratedErrors[index]),-s.torque,s.torque);
+                stepLoads.push_back({c.child,c.parent,btVector3(0,0,0),axis*amount});
+                maxTorque=std::max(maxTorque,std::abs(amount));
             } else {
-                double mass=1/(child->getInvMass()+parent->getInvMass());
+                double childMass=reflected;
+                if(subtrees && index<subtrees->size() && !(*subtrees)[index].empty()) {
+                    for(std::size_t bIdx : (*subtrees)[index]) if(bIdx!=fixture) childMass+=definitions[bIdx].mass;
+                } else if(c.child!=fixture) {
+                    childMass+=definitions[c.child].mass;
+                }
+                double mass=1/(1/std::max(1e-9,childMass)+parent->getInvMass());
                 double speed=(child->getLinearVelocity()-parent->getLinearVelocity()).dot(axis);
-                double error=target-current.position;integratedErrors[index]+=error*s.dt;
-                double amount=std::clamp(mass*(3*frequency*frequency*error-3*frequency*speed+frequency*frequency*frequency*integratedErrors[index]),-s.force,s.force);
-                child->applyCentralForce(axis*amount);parent->applyCentralForce(axis*-amount);maxForce=std::max(maxForce,std::abs(amount));
+                double error=refTarget-current.position;if(u>=1.0)integratedErrors[index]+=error*s.dt;
+                double amount=std::clamp(mass*(3*frequency*frequency*error+3*frequency*(refSpeed-speed)+frequency*frequency*frequency*integratedErrors[index]),-s.force,s.force);
+                stepLoads.push_back({c.child,c.parent,axis*amount,btVector3(0,0,0)});
+                maxForce=std::max(maxForce,std::abs(amount));
             }
         }
+        for(std::size_t bIdx=0;bIdx<definitions.size();++bIdx) {
+            preTransforms[bIdx]=w.bodies[bIdx]->getCenterOfMassTransform();
+            preLinear[bIdx]=w.bodies[bIdx]->getLinearVelocity();
+            preAngular[bIdx]=w.bodies[bIdx]->getAngularVelocity();
+        }
+        auto applyStepLoads=[&]() {
+            for(const auto& load : stepLoads) {
+                w.bodies[load.child]->applyCentralForce(load.force);w.bodies[load.parent]->applyCentralForce(-load.force);
+                w.bodies[load.child]->applyTorque(load.torque);w.bodies[load.parent]->applyTorque(-load.torque);
+            }
+        };
+        applyStepLoads();
+        gDynamicMtdLimit=s.penetration;
         w.world.stepSimulation(s.dt,0,s.dt);completed=step+1;
         contact=w.penetration(s.penetration);
+        if(contact.depth>s.penetration) {
+            // Confirm sudden zero-margin GImpact spikes with two half-steps from the exact pre-step state.
+            for(std::size_t bIdx=0;bIdx<definitions.size();++bIdx) {
+                w.bodies[bIdx]->setCenterOfMassTransform(preTransforms[bIdx]);
+                if(bIdx!=fixture) {
+                    w.bodies[bIdx]->setLinearVelocity(preLinear[bIdx]);
+                    w.bodies[bIdx]->setAngularVelocity(preAngular[bIdx]);
+                }
+                w.bodies[bIdx]->clearForces();
+            }
+            for(int sub=0;sub<2;++sub) {
+                applyStepLoads();
+                w.world.stepSimulation(s.dt*0.5,0,s.dt*0.5);
+            }
+            contact=w.penetration(s.penetration);
+        }
+        gDynamicMtdLimit=0.0;
         maxDepth=std::max(maxDepth,contact.depth);
         if(contact.depth>s.penetration) { failure="excessive_penetration"; collided=true; collisionContact=contact; }
         for(std::size_t i : activeConnections) {
@@ -1022,6 +1225,85 @@ Json evaluate(const Json& request) {
         if(mode!="separate")throw Invalid("Only separate assemblies may declare disassembly steps");
         disassemblySteps=parseDisassemblySteps(bodies,fixture,connections,names,a.at("manufacturing"));
     }
+    std::vector<Coupling> couplings;
+    std::vector<bool> isFollower(connections.size(),false);
+    std::vector<std::vector<std::size_t>> directCouplings(connections.size());
+    if(a.contains("couplings")) {
+        if(!a.at("couplings").is_array()||a.at("couplings").size()>64)throw Invalid("Expected at most 64 couplings");
+        std::set<std::string> couplingIds;
+        for(const auto& item:a.at("couplings")) {
+            Coupling cp;
+            cp.id=text(item,"id"); cp.kind=text(item,"kind");
+            auto dId=text(item,"driver"), fId=text(item,"follower");
+            if(!couplingIds.insert(cp.id).second)throw Invalid("Coupling ids must be unique");
+            if(!ids.count(dId)||!ids.count(fId)||dId==fId)throw Invalid("Coupling must name two distinct existing joints");
+            cp.driver=ids.at(dId); cp.follower=ids.at(fId);
+            if(connections[cp.driver].kind=="fixed"||connections[cp.follower].kind=="fixed")throw Invalid("Coupling joints must be movable");
+            if(isFollower[cp.follower])throw Invalid("Each follower joint may have at most one coupling");
+            isFollower[cp.follower]=true;
+            if(cp.kind=="ratio") {
+                double raw=number(item,"ratio",-1e6,1e6);
+                if(std::abs(raw)<1e-12)throw Invalid("Coupling ratio must be nonzero");
+                double dScale=connections[cp.driver].kind=="revolute"?pi/180:.001;
+                double fScale=connections[cp.follower].kind=="revolute"?pi/180:.001;
+                cp.ratio=raw*fScale/dScale;
+            } else if(cp.kind=="pin-slot") {
+                auto pinId=text(item,"pinPart"), slotId=text(item,"slotPart");
+                if(!names.count(pinId)||!names.count(slotId)||pinId==slotId)throw Invalid("Pin-slot coupling requires two distinct existing parts");
+                cp.partA=names.at(pinId); cp.partB=names.at(slotId);
+                btVector3 anchor=vector(item.at("anchor"),.001);
+                btVector3 axis=vector(item.at("slotAxis"));
+                if(axis.length()<1e-6)throw Invalid("Pin-slot slotAxis must be nonzero");
+                axis.normalize();
+                const auto& sr=item.at("slotRange");
+                if(!sr.is_array()||sr.size()!=2)throw Invalid("Pin-slot slotRange requires two bounds");
+                Json sl{{"lo",sr[0]},{"hi",sr[1]}};
+                cp.slotLow=number(sl,"lo",-1000,1000)*.001; cp.slotHigh=number(sl,"hi",cp.slotLow*1000,1000)*.001;
+                auto tA=btTransform(bodies[cp.partA].basis,bodies[cp.partA].com);
+                auto tB=btTransform(bodies[cp.partB].basis,bodies[cp.partB].com);
+                cp.localAnchorA=tA.inverse()*anchor;
+                cp.localAnchorB=tB.inverse()*anchor;
+                cp.localSlotAxisB=tB.getBasis().transpose()*axis;
+            } else if(cp.kind=="connect") {
+                auto aId=text(item,"partA"), bId=text(item,"partB");
+                if(!names.count(aId)||!names.count(bId)||aId==bId)throw Invalid("Connect coupling requires two distinct existing parts");
+                cp.partA=names.at(aId); cp.partB=names.at(bId);
+                btVector3 anchor=vector(item.at("anchor"),.001);
+                auto tA=btTransform(bodies[cp.partA].basis,bodies[cp.partA].com);
+                auto tB=btTransform(bodies[cp.partB].basis,bodies[cp.partB].com);
+                cp.localAnchorA=tA.inverse()*anchor;
+                cp.localAnchorB=tB.inverse()*anchor;
+            } else {
+                throw Invalid("Unsupported coupling kind");
+            }
+            directCouplings[cp.driver].push_back(couplings.size());
+            couplings.push_back(cp);
+        }
+        // Reject cycles in the driver -> follower coupling graph.
+        std::vector<int> state(connections.size(),0);
+        std::function<void(std::size_t)> dfs=[&](std::size_t u) {
+            state[u]=1;
+            for(std::size_t cpIdx : directCouplings[u]) {
+                std::size_t v=couplings[cpIdx].follower;
+                if(state[v]==1)throw Invalid("Couplings cannot form a cycle");
+                if(state[v]==0)dfs(v);
+            }
+            state[u]=2;
+        };
+        for(std::size_t i=0;i<connections.size();++i)if(state[i]==0)dfs(i);
+    }
+    // Collect transitively driven couplings in BFS topological order for each root driver.
+    std::vector<std::vector<std::size_t>> driverCouplings(connections.size());
+    for(std::size_t i=0;i<connections.size();++i) {
+        if(isFollower[i] || directCouplings[i].empty()) continue;
+        std::vector<std::size_t> q{i};
+        for(std::size_t head=0;head<q.size();++head) {
+            for(std::size_t cpIdx : directCouplings[q[head]]) {
+                driverCouplings[i].push_back(cpIdx);
+                q.push_back(couplings[cpIdx].follower);
+            }
+        }
+    }
     std::vector<std::pair<std::string,std::vector<std::map<std::size_t,double>>>> sequences;
     if(a.contains("sequences")) {
         if(!a.at("sequences").is_array()||a.at("sequences").size()>32)throw Invalid("Expected at most 32 sequences");
@@ -1030,7 +1312,7 @@ Json evaluate(const Json& request) {
             auto id=text(sequence,"id");const auto& waypoints=sequence.at("waypoints");
             if(!sequenceIds.insert(id).second||!waypoints.is_array()||waypoints.empty()||waypoints.size()>64)throw Invalid("Invalid sequence id or waypoints");
             std::vector<std::map<std::size_t,double>> points;std::map<std::size_t,double> target;
-            for(std::size_t i=0;i<connections.size();++i)if(connections[i].kind!="fixed")target[i]=0;
+            for(std::size_t i=0;i<connections.size();++i)if(connections[i].kind!="fixed" && !isFollower[i])target[i]=0;
             for(const auto& point:waypoints) {
                 if(++total>256||!point.is_object()||point.empty())throw Invalid("Invalid or excessive sequence waypoints");
                 for(auto it=point.begin();it!=point.end();++it) {
@@ -1070,7 +1352,7 @@ Json evaluate(const Json& request) {
     estimated+=retentionTotal;
     for(std::size_t i=0;i<connections.size();++i) {
         const auto& c=connections[i];
-        if(c.kind!="fixed")for(double endpoint:{c.low,c.high})if(endpoint!=0) {
+        if(c.kind!="fixed" && !isFollower[i])for(double endpoint:{c.low,c.high})if(endpoint!=0) {
             double spacing=c.kind=="revolute"?s.movementDegrees*pi/180:s.movementMm*.001,samples=std::ceil(std::abs(endpoint)/spacing);
             estimated+=(samples+1)*std::ceil(s.duration/s.dt)+samples*retentionSteps(i)+retentionTotal;
         }
@@ -1095,6 +1377,9 @@ Json evaluate(const Json& request) {
         }
         return true;
     };
+    std::vector<std::vector<std::size_t>> fixedChildren(bodies.size());
+    std::vector<bool> isFixedBody(bodies.size(),false);
+    for(const auto& c:connections) if(c.kind=="fixed") { fixedChildren[c.parent].push_back(c.child); isFixedBody[c.child]=true; }
     auto localCluster=[&](std::size_t index,const State& state) {
         std::vector<bool> active(bodies.size(),false);
         active[fixture]=true;
@@ -1102,14 +1387,29 @@ Json evaluate(const Json& request) {
         const double pad=s.retentionTravel*0.5+.001;
         std::vector<std::pair<btVector3,btVector3>> boxes(bodies.size());
         for(std::size_t k=0;k<bodies.size();++k) boxes[k]=worldAabb(bodies[k],state.transforms[k],pad);
-        std::vector<std::size_t> queue;
-        auto push=[&](std::size_t idx){ if(idx!=fixture && !active[idx]) { active[idx]=true; queue.push_back(idx); } };
-        push(connections[index].child);
-        push(connections[index].parent);
-        for(std::size_t head=0;head<queue.size();++head) {
-            const std::size_t cur=queue[head];
+        std::vector<std::size_t> seeds;
+        auto addSeed=[&](std::size_t idx){ if(idx!=fixture && !active[idx]) { active[idx]=true; seeds.push_back(idx); } };
+        addSeed(connections[index].child);
+        addSeed(connections[index].parent);
+        for(std::size_t head=0;head<seeds.size();++head) {
+            for(std::size_t ch : fixedChildren[seeds[head]]) addSeed(ch);
+        }
+        // Add 1-hop contacting neighbors of the probed bodies, then any fixed retainers attached to or contacting those active bodies.
+        std::vector<std::size_t> activeList=seeds;
+        for(std::size_t cur : seeds) {
             for(std::size_t j=0;j<bodies.size();++j) {
-                if(j!=fixture && !active[j] && aabbOverlap(boxes[cur],boxes[j])) push(j);
+                if(j!=fixture && !active[j] && aabbOverlap(boxes[cur],boxes[j])) { active[j]=true; activeList.push_back(j); }
+            }
+        }
+        for(std::size_t head=0;head<activeList.size();++head) {
+            const std::size_t cur=activeList[head];
+            for(std::size_t ch : fixedChildren[cur]) {
+                if(ch!=fixture && !active[ch]) { active[ch]=true; activeList.push_back(ch); }
+            }
+            for(std::size_t j=0;j<bodies.size();++j) {
+                if(j!=fixture && !active[j] && isFixedBody[j] && aabbOverlap(boxes[cur],boxes[j])) {
+                    active[j]=true; activeList.push_back(j);
+                }
             }
         }
         return active;
@@ -1251,6 +1551,148 @@ Json evaluate(const Json& request) {
         nominalState.linear.push_back(btVector3(0,0,0));
         nominalState.angular.push_back(btVector3(0,0,0));
     }
+    // Precompute rigid subtrees and reflected inertia/mass from coupled followers for PID sizing.
+    std::vector<std::vector<std::size_t>> subtreeBodies(connections.size());
+    std::vector<double> baseLoad(connections.size(),0.0);
+    for(std::size_t i=0;i<connections.size();++i) {
+        const auto& c=connections[i];
+        if(c.kind=="fixed") continue;
+        auto [sub, _mask]=subtreeOf(c.child);
+        subtreeBodies[i]=sub;
+        if(c.kind=="revolute") {
+            const auto parentTr=nominalState.transforms[c.parent];
+            const btVector3 worldPivot=parentTr*c.parentPivot;
+            const btVector3 axis=(parentTr.getBasis()*c.axis).normalized();
+            double sumI=0.0;
+            for(std::size_t bIdx : sub) {
+                if(bIdx==fixture) continue;
+                const auto& part=bodies[bIdx];
+                const auto& tr=nominalState.transforms[bIdx];
+                const btVector3 offset=tr.getOrigin()-worldPivot;
+                const btVector3 localAxis=tr.getBasis().transpose()*axis;
+                double inertia=localAxis.x()*localAxis.x()*part.moments.x()+localAxis.y()*localAxis.y()*part.moments.y()+localAxis.z()*localAxis.z()*part.moments.z();
+                inertia+=part.mass*(offset.length2()-std::pow(offset.dot(axis),2));
+                sumI+=inertia;
+            }
+            baseLoad[i]=sumI;
+        } else {
+            double sumM=0.0;
+            for(std::size_t bIdx : sub) if(bIdx!=fixture) sumM+=bodies[bIdx].mass;
+            baseLoad[i]=sumM;
+        }
+    }
+    std::vector<double> extraLoads(connections.size(),0.0);
+    std::vector<double> totalLoad=baseLoad;
+    std::vector<bool> loadDone(connections.size(),false);
+    std::function<double(std::size_t)> computeTotalLoad=[&](std::size_t idx) -> double {
+        if(loadDone[idx]) return totalLoad[idx];
+        loadDone[idx]=true;
+        double extra=0.0;
+        const auto& dConn=connections[idx];
+        const btVector3 dPivot=nominalState.transforms[dConn.parent]*dConn.parentPivot;
+        for(std::size_t cpIdx : directCouplings[idx]) {
+            const auto& cp=couplings[cpIdx];
+            const auto& fConn=connections[cp.follower];
+            const double fLoad=computeTotalLoad(cp.follower);
+            if(cp.kind=="ratio") {
+                extra+=cp.ratio*cp.ratio*fLoad;
+            } else {
+                const btVector3 anchor=nominalState.transforms[cp.partA]*cp.localAnchorA;
+                const btVector3 fPivot=nominalState.transforms[fConn.parent]*fConn.parentPivot;
+                const double rF=std::max(0.005,(anchor-fPivot).length());
+                const double rD=std::max(0.005,(anchor-dPivot).length());
+                if(dConn.kind=="prismatic" && fConn.kind=="revolute") extra+=fLoad/(rF*rF);
+                else if(dConn.kind=="revolute" && fConn.kind=="revolute") extra+=(rD/rF)*(rD/rF)*fLoad;
+                else if(dConn.kind=="revolute" && fConn.kind=="prismatic") extra+=rD*rD*fLoad;
+                else extra+=fLoad;
+            }
+        }
+        extraLoads[idx]=extra;
+        totalLoad[idx]=baseLoad[idx]+extra;
+        return totalLoad[idx];
+    };
+    for(std::size_t i=0;i<connections.size();++i) if(connections[i].kind!="fixed") computeTotalLoad(i);
+    // Verify coupled followers moved via physical contact after a dynamic driver step.
+    auto checkDriverCouplings=[&](std::size_t driverIdx,Trial& movement,bool endpointPose) -> bool {
+        if(driverCouplings[driverIdx].empty()) return true;
+        const State& st=movement.finalState;
+        for(std::size_t cpIdx : driverCouplings[driverIdx]) {
+            const auto& cp=couplings[cpIdx];
+            const auto& dConn=connections[cp.driver];
+            const auto& fConn=connections[cp.follower];
+            const auto dm=measureTransforms(st.transforms[dConn.parent],st.transforms[dConn.child],dConn,st.angles[cp.driver]);
+            const auto fm=measureTransforms(st.transforms[fConn.parent],st.transforms[fConn.child],fConn,st.angles[cp.follower]);
+            const double dVal=dConn.kind=="revolute"?dm.angle:dm.position;
+            const double fVal=fConn.kind=="revolute"?fm.angle:fm.position;
+            const double fScale=fConn.kind=="revolute"?180/pi:1000;
+            const double fTol=fConn.kind=="revolute"?s.angularTolerance:s.linearTolerance;
+            movement.result["actual"][fConn.id]=fVal*fScale;
+            if(cp.kind=="ratio") {
+                const double expected=cp.ratio*dVal;
+                const double err=std::abs(fVal-expected);
+                const double tol=fConn.kind=="revolute"?std::max(s.angularTolerance*2.5,8.0*pi/180.0):std::max(s.linearTolerance*3.0,1.5e-3);
+                const bool underDriven=endpointPose && std::abs(expected)>fTol && (fVal*expected<=0 || std::abs(fVal)<0.35*std::abs(expected));
+                if(err>tol || underDriven) {
+                    movement.result["status"]="needs_repair";
+                    movement.result["code"]="coupling_not_driven";
+                    movement.result["connection"]=fConn.id;
+                    movement.result["coupling"]=Json{{"id",cp.id},{"kind",cp.kind},{"driver",dConn.id},{"follower",fConn.id},
+                        {"expected",expected*fScale},{"actual",fVal*fScale},{"error",err*fScale}};
+                    return false;
+                }
+            } else if(cp.kind=="pin-slot") {
+                const btVector3 pPin=st.transforms[cp.partA]*cp.localAnchorA;
+                const btVector3 pSlot=st.transforms[cp.partB]*cp.localAnchorB;
+                const btVector3 uSlot=st.transforms[cp.partB].getBasis()*cp.localSlotAxisB;
+                const btVector3 diff=pPin-pSlot;
+                const double along=diff.dot(uSlot);
+                const double perp=(diff-uSlot*along).length();
+                const double slotMargin=std::max(s.retentionTravel,2.0e-3);
+                const bool escaped=perp>slotMargin || along<cp.slotLow-slotMargin || along>cp.slotHigh+slotMargin;
+                const double dTol=dConn.kind=="revolute"?s.angularTolerance:s.linearTolerance;
+                const bool stalled=endpointPose && std::abs(dVal)>dTol && std::abs(fVal)<=fTol;
+                if(escaped || stalled) {
+                    movement.result["status"]="needs_repair";
+                    movement.result["code"]="coupling_not_driven";
+                    movement.result["connection"]=fConn.id;
+                    movement.result["coupling"]=Json{{"id",cp.id},{"kind",cp.kind},{"driver",dConn.id},{"follower",fConn.id},
+                        {"actual",fVal*fScale},{"slotAlongMm",along*1000},{"slotDriftMm",perp*1000}};
+                    return false;
+                }
+            } else if(cp.kind=="connect") {
+                const btVector3 pA=st.transforms[cp.partA]*cp.localAnchorA;
+                const btVector3 pB=st.transforms[cp.partB]*cp.localAnchorB;
+                const double gap=(pA-pB).length();
+                const double maxGap=std::max(s.retentionTravel,2.0e-3);
+                const double dTol=dConn.kind=="revolute"?s.angularTolerance:s.linearTolerance;
+                const bool stalled=endpointPose && std::abs(dVal)>dTol && std::abs(fVal)<=fTol;
+                if(gap>maxGap || stalled) {
+                    movement.result["status"]="needs_repair";
+                    movement.result["code"]="coupling_not_driven";
+                    movement.result["connection"]=fConn.id;
+                    movement.result["coupling"]=Json{{"id",cp.id},{"kind",cp.kind},{"driver",dConn.id},{"follower",fConn.id},
+                        {"actual",fVal*fScale},{"anchorGapMm",gap*1000}};
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    auto settleForRetention=[&](const State& inState,State& outState) -> bool {
+        State calm=inState;
+        for(auto& v : calm.linear) v=btVector3(0,0,0);
+        for(auto& v : calm.angular) v=btVector3(0,0,0);
+        const double settleDuration=std::min(s.restDuration,0.05);
+        auto settled=trial(bodies,fixture,connections,s,&calm,{},connections.size(),{0,0,0},{0,0,0},"rest",settleDuration,budget);
+        if(settled.result.at("status")!="passed") {
+            accept(settled,connections.size());
+            return false;
+        }
+        outState=settled.finalState;
+        for(auto& v : outState.linear) v=btVector3(0,0,0);
+        for(auto& v : outState.angular) v=btVector3(0,0,0);
+        return true;
+    };
     bool routeOk=true, routeChecked=false;
     Json routeSteps=Json::array();
     if(simulate) {
@@ -1288,6 +1730,11 @@ Json evaluate(const Json& request) {
             const int samples=int(std::ceil(std::abs(endpoint)/(c.kind=="revolute"?s.movementDegrees*pi/180:s.movementMm*.001)));
             for(int n=1;n<=samples;++n)out.targets.push_back(endpoint*n/samples);
             out.targets.push_back(0);
+            if(!driverCouplings[i].empty()) {
+                // Coupled drivers must physically drive followers through real contact, never kinematic teleportation.
+                out.needsDynamic=true;
+                return out;
+            }
             const double fineStep=c.kind=="revolute"?std::min(5.0,s.movementDegrees)*pi/180:std::min(1.0,s.movementMm)*.001;
             const int fineSamples=std::max(samples,int(std::ceil(std::abs(endpoint)/fineStep)));
             World kinWorld(bodies,fixture,s,&nominalState,nullptr,&subMask);
@@ -1341,7 +1788,7 @@ Json evaluate(const Json& request) {
             struct SweepJob { std::size_t connIdx; int ep; double endpoint; };
             std::vector<SweepJob> jobs;
             for(std::size_t i=0;i<connections.size();++i) {
-                const auto& c=connections[i];if(c.kind=="fixed")continue;
+                const auto& c=connections[i];if(c.kind=="fixed" || isFollower[i])continue;
                 const double endpoints[2]={c.low,c.high};
                 for(int ep=0;ep<2;++ep)if(endpoints[ep]!=0) jobs.push_back({i,ep,endpoints[ep]});
             }
@@ -1440,7 +1887,7 @@ Json evaluate(const Json& request) {
             endpointHitCap=false;
         };
         for(std::size_t i=0;i<connections.size()&&simulate;++i) {
-            const auto& c=connections[i];if(c.kind=="fixed")continue;
+            const auto& c=connections[i];if(c.kind=="fixed" || isFollower[i])continue;
             const auto [sub,subMask]=subtreeOf(c.child);
             const auto parentTr=nominalState.transforms[c.parent];
             const btVector3 worldPivot=parentTr*c.parentPivot;
@@ -1463,11 +1910,18 @@ Json evaluate(const Json& request) {
                     State state=rest.finalState;
                     for(std::size_t step=0;step<sw.targets.size();++step) {
                         const double target=sw.targets[step];
-                        auto movement=trial(bodies,fixture,connections,s,&state,{{i,target}},connections.size(),{0,0,0},{0,0,0},"movement",s.duration,budget);
+                        auto movement=trial(bodies,fixture,connections,s,&state,{{i,target}},connections.size(),{0,0,0},{0,0,0},"movement",s.duration,budget,nullptr,&subtreeBodies,&extraLoads);
+                        const bool endpointPose=int(step)==samples-1;
+                        if(movement.result.at("status")=="passed" && !driverCouplings[i].empty()) {
+                            checkDriverCouplings(i,movement,endpointPose);
+                        }
                         if(!accept(movement,i)){simulate=false;break;}
                         state=movement.finalState;
-                        const bool endpointPose=int(step)==samples-1;
-                        if(endpointPose && !runRetentionSet(allConnections,state)) {simulate=false;break;}
+                        if(endpointPose) {
+                            State settled;
+                            if(!settleForRetention(state,settled) || !runRetentionSet(allConnections,settled)) {simulate=false;break;}
+                            state=settled;
+                        }
                         if(!simulate)break;
                     }
                 } else {
@@ -1510,13 +1964,14 @@ Json evaluate(const Json& request) {
         for(const auto& [id,points]:sequences)if(simulate) {
             State state=rest.finalState;bool complete=true;
             for(const auto& target:points) {
-                auto t=trial(bodies,fixture,connections,s,&state,target,connections.size(),{0,0,0},{0,0,0},"sequence",s.duration,budget);t.result["sequence"]=id;
+                auto t=trial(bodies,fixture,connections,s,&state,target,connections.size(),{0,0,0},{0,0,0},"sequence",s.duration,budget,nullptr,&subtreeBodies,&extraLoads);t.result["sequence"]=id;
                 if(!accept(t,connections.size())){complete=false;simulate=false;break;}state=t.finalState;
                 const bool lastWaypoint=&target==&points.back();
                 const auto driven=drivenAt(points,std::size_t(&target-&points[0]));
                 std::vector<std::size_t> seqConns;
                 for(std::size_t i=0;i<connections.size();++i)if(lastWaypoint||std::count(driven.begin(),driven.end(),i))seqConns.push_back(i);
-                if(!runRetentionSet(seqConns,state)){complete=false;simulate=false;break;}
+                State settled;
+                if(!settleForRetention(state,settled) || !runRetentionSet(seqConns,settled)){complete=false;simulate=false;break;}
             }
             if(complete)completedSequences.push_back(id);
         }

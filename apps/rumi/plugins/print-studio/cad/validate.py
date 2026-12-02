@@ -2214,6 +2214,22 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
                 for conn_id in waypoint:
                     if conn_id in sliders:
                         waypoint[conn_id] = float(waypoint[conn_id]) * scale
+        for coupling in assembly_out.get('couplings', []):
+            ckind = coupling.get('kind')
+            if ckind == 'ratio':
+                d_lin = coupling['driver'] in sliders
+                f_lin = coupling['follower'] in sliders
+                if f_lin and not d_lin:
+                    coupling['ratio'] = float(coupling['ratio']) * scale
+                elif d_lin and not f_lin:
+                    coupling['ratio'] = float(coupling['ratio']) / scale
+            elif ckind == 'pin-slot':
+                coupling['anchor'] = placed(coupling['anchor'])
+                coupling['slotAxis'] = rotate_vec(coupling['slotAxis'])
+                if 'slotRange' in coupling and coupling['slotRange'] is not None:
+                    coupling['slotRange'] = [float(v) * scale for v in coupling['slotRange']]
+            elif ckind == 'connect':
+                coupling['anchor'] = placed(coupling['anchor'])
         for step in assembly_out['manufacturing'].get('steps', []):
             if 'path' in step:
                 step['path'] = [rotate_vec(point, scale) for point in step['path']]

@@ -147,3 +147,41 @@ it('preserves saved-value origins and rejects invalid canonical intervals', () =
       rumiMotionRanges: [{ key: 'openDoor', range: [-30, 60], origin }] })).assembly).toBeNull()
   }
 })
+
+it('validates ratio, pin-slot, and connect couplings and rejects cycles or duplicate followers', () => {
+  const nodes = [{ name: 'Frame', mesh: 0 }, { name: 'Wheel', mesh: 1 }, { name: 'Rack', mesh: 2 }, { name: 'Knuckle', mesh: 3 }]
+  const coupled = {
+    version: 1,
+    root: 'frame',
+    parts: [
+      { id: 'frame', mesh: 'Frame' },
+      { id: 'wheel', mesh: 'Wheel' },
+      { id: 'rack', mesh: 'Rack' },
+      { id: 'knuckle', mesh: 'Knuckle' },
+    ],
+    connections: [
+      { id: 'steer', parent: 'frame', child: 'wheel', kind: 'revolute', pivot: [0, 0, 0], axis: [0, 0, 1], range: [-30, 30] },
+      { id: 'slide', parent: 'frame', child: 'rack', kind: 'prismatic', pivot: [0, 10, 0], axis: [1, 0, 0], range: [-5, 5] },
+      { id: 'turn', parent: 'frame', child: 'knuckle', kind: 'revolute', pivot: [-20, 10, 0], axis: [0, 0, 1], range: [-30, 30] },
+    ],
+    manufacturing: { mode: 'separate' },
+    couplings: [
+      { id: 'drive', kind: 'ratio', driver: 'steer', follower: 'slide', ratio: 0.2 },
+      { id: 'slot', kind: 'pin-slot', driver: 'slide', follower: 'turn', pinPart: 'knuckle', slotPart: 'rack', anchor: [-20, 20, 0], slotAxis: [0, 1, 0], slotRange: [-3, 3] },
+    ],
+  }
+  const ok = mechanismMetadata(manifest({ rumiAssembly: coupled }, nodes))
+  expect(ok.checks).toEqual([])
+  expect(ok.assembly!.couplings).toHaveLength(2)
+
+  for (const badCouplings of [
+    [{ id: 'dup', kind: 'ratio', driver: 'steer', follower: 'slide', ratio: 0.2 }, { id: 'dup', kind: 'ratio', driver: 'slide', follower: 'turn', ratio: 1 }],
+    [{ id: 'self', kind: 'ratio', driver: 'steer', follower: 'steer', ratio: 1 }],
+    [{ id: 'a', kind: 'ratio', driver: 'steer', follower: 'slide', ratio: 0.2 }, { id: 'b', kind: 'ratio', driver: 'turn', follower: 'slide', ratio: 0.2 }],
+    [{ id: 'a', kind: 'ratio', driver: 'steer', follower: 'slide', ratio: 0.2 }, { id: 'b', kind: 'ratio', driver: 'slide', follower: 'steer', ratio: 5 }],
+    [{ id: 'bad', kind: 'pin-slot', driver: 'slide', follower: 'turn', pinPart: 'ghost', slotPart: 'rack', anchor: [0, 0, 0], slotAxis: [0, 1, 0], slotRange: [-1, 1] }],
+  ]) {
+    const res = mechanismMetadata(manifest({ rumiAssembly: { ...coupled, couplings: badCouplings } }, nodes))
+    expect(res.assembly).toBeNull()
+  }
+})

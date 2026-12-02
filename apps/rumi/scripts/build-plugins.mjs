@@ -142,8 +142,24 @@ const BUILDERS = {
       publicPath: 'plugins/@rumi/print-studio',
       assetNames: 'assets/badges/[name]-[hash]',
       loader: { '.css': 'text', '.module.css': 'text', '.webp': 'file' },
+      plugins: [{
+        name: 'emscripten-node-stubs',
+        setup(buildApi) {
+          buildApi.onResolve({ filter: /^module$/ }, () => ({ path: 'module', namespace: 'emscripten-node-stub' }))
+          buildApi.onLoad({ filter: /.*/, namespace: 'emscripten-node-stub' }, () => ({
+            contents: 'export function createRequire() { throw new Error("module unavailable in browser"); }',
+          }))
+        },
+      }],
     })
     await copyFile(join(packageRoot(require.resolve('three')), 'LICENSE'), join(root, 'lib/THREE-LICENSE.txt'))
+    const mujocoRoot = packageRoot(require.resolve('@mujoco/mujoco'))
+    await mkdir(join(root, 'lib/assets'), { recursive: true })
+    await copyFile(join(mujocoRoot, 'mujoco.wasm'), join(root, 'lib/assets/mujoco.wasm'))
+    await writeFileAtomic(
+      join(root, 'lib/MUJOCO-LICENSE.txt'),
+      'MuJoCo WASM bindings (@mujoco/mujoco) — Apache License 2.0, Copyright Google DeepMind.\nhttps://github.com/google-deepmind/mujoco\n',
+    )
   },
 }
 

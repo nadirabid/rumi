@@ -176,6 +176,64 @@ export function validateRobotAssembly(description) {
     }
   }
   if (waypointCount > 256) issue('Assembly sequences exceed the 256-waypoint limit.')
+  const couplings = [], couplingIds = new Set(), followerDrivers = new Map()
+  if (raw.couplings !== undefined) {
+    if (!Array.isArray(raw.couplings) || raw.couplings.length > 64) issue('Assembly couplings must contain at most 64 entries.')
+    else for (const coupling of raw.couplings) {
+      if (!object(coupling) || !name(coupling.id) || couplingIds.has(coupling.id)
+        || !['ratio', 'pin-slot', 'connect'].includes(coupling.kind)
+        || !name(coupling.driver) || !name(coupling.follower) || coupling.driver === coupling.follower) {
+        issue('Each coupling requires a unique id, supported kind (ratio, pin-slot, connect), and distinct driver and follower joints.'); continue
+      }
+      const driver = connections.find(item => item.id === coupling.driver)
+      const follower = connections.find(item => item.id === coupling.follower)
+      if (!driver || driver.kind === 'fixed' || !follower || follower.kind === 'fixed') {
+        issue(`Coupling ${coupling.id} must reference existing movable driver and follower joints.`); continue
+      }
+      if (followerDrivers.has(follower.id)) {
+        issue(`Follower joint ${follower.id} can be driven by at most one coupling.`); continue
+      }
+      couplingIds.add(coupling.id)
+      followerDrivers.set(follower.id, driver.id)
+      if (coupling.kind === 'ratio') {
+        if (!Number.isFinite(coupling.ratio) || Math.abs(coupling.ratio) < 1e-12 || Math.abs(coupling.ratio) > 1e6) {
+          issue(`Ratio coupling ${coupling.id} requires a finite nonzero ratio.`); continue
+        }
+        couplings.push({ id: coupling.id, kind: 'ratio', driver: driver.id, follower: follower.id, ratio: coupling.ratio })
+      } else if (coupling.kind === 'pin-slot') {
+        const axisLen = vector(coupling.slotAxis) ? Math.hypot(...coupling.slotAxis) : NaN
+        const hasRange = coupling.slotRange !== undefined
+        if (!ids.has(coupling.pinPart) || !ids.has(coupling.slotPart) || coupling.pinPart === coupling.slotPart
+          || !vector(coupling.anchor) || !Number.isFinite(axisLen) || axisLen < 1e-6
+          || (hasRange && !range(coupling.slotRange, 1000))) {
+          issue(`Pin-slot coupling ${coupling.id} requires two distinct parts, a finite anchor, nonzero slotAxis, and optional valid slotRange.`); continue
+        }
+        couplings.push({
+          id: coupling.id, kind: 'pin-slot', driver: driver.id, follower: follower.id,
+          pinPart: coupling.pinPart, slotPart: coupling.slotPart,
+          anchor: [...coupling.anchor], slotAxis: coupling.slotAxis.map(v => v / axisLen),
+          ...(hasRange ? { slotRange: [...coupling.slotRange] } : {}),
+        })
+      } else {
+        if (!ids.has(coupling.partA) || !ids.has(coupling.partB) || coupling.partA === coupling.partB || !vector(coupling.anchor)) {
+          issue(`Connect coupling ${coupling.id} requires two distinct parts and a finite anchor.`); continue
+        }
+        couplings.push({
+          id: coupling.id, kind: 'connect', driver: driver.id, follower: follower.id,
+          partA: coupling.partA, partB: coupling.partB, anchor: [...coupling.anchor],
+        })
+      }
+    }
+    for (const start of followerDrivers.keys()) {
+      const seen = new Set([start])
+      let cur = followerDrivers.get(start)
+      while (cur !== undefined) {
+        if (seen.has(cur)) { issue('Coupling driver/follower graph must be acyclic.'); break }
+        seen.add(cur)
+        cur = followerDrivers.get(cur)
+      }
+    }
+  }
   const manufacturing = { mode: raw.manufacturing.mode }
   if (raw.manufacturing.steps !== undefined) {
     const steps = raw.manufacturing.steps, removed = new Set(), normalized = []; let points = 0
@@ -260,7 +318,11 @@ export function validateRobotAssembly(description) {
     if (parts.some(part => part.id !== raw.root && !removed.has(part.id))) issue('Disassembly steps must remove every nonroot physical part.')
     manufacturing.steps = normalized
   }
-  return result(checks.length ? null : { version: 1, root: raw.root, parts, connections, sequences, manufacturing })
+  return result(checks.length ? null : {
+    version: 1, root: raw.root, parts, connections, sequences,
+    ...(couplings.length ? { couplings } : {}),
+    manufacturing,
+  })
 }
 
 /**

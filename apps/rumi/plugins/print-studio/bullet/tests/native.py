@@ -408,5 +408,28 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(code, 2, result)
         self.assertEqual(result['error']['code'], 'invalid_request')
 
+    def test_couplings_require_physical_contact_and_reject_invalid_specs(self):
+        # Two non-touching wheels declared as ratio-coupled must fail with coupling_not_driven.
+        disconnected = two_wheels()
+        conns = disconnected['assembly']['connections']
+        disconnected['assembly']['couplings'] = [
+            dict(id='fake_mesh', kind='ratio', driver=conns[0]['id'], follower=conns[1]['id'], ratio=-1.0),
+        ]
+        code, result = run(disconnected)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result['status'], 'needs_repair', result)
+        self.assertIn('coupling_not_driven', [c['code'] for c in result['checks']])
+        self.assertFalse(result['assemblyVerified'])
+
+        # Cycle in couplings fails loud as invalid_request.
+        cyclic = two_wheels()
+        cyclic['assembly']['couplings'] = [
+            dict(id='a', kind='ratio', driver=conns[0]['id'], follower=conns[1]['id'], ratio=1.0),
+            dict(id='b', kind='ratio', driver=conns[1]['id'], follower=conns[0]['id'], ratio=1.0),
+        ]
+        code, result = run(cyclic)
+        self.assertEqual(code, 2, result)
+        self.assertEqual(result['error']['code'], 'invalid_request')
+
 
 if __name__=='__main__':unittest.main(argv=['native.py',*remaining],verbosity=2)

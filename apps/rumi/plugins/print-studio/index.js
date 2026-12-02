@@ -9,6 +9,7 @@
  * @module @rumi/print-studio
  */
 
+import { readFile } from 'node:fs/promises'
 import { join, sep } from 'node:path'
 import { homedir } from 'node:os'
 import z from '@deepseek-ai/schemastery'
@@ -313,6 +314,19 @@ export async function apply(ctx, config) {
 
   const setup = createAppSetup({ downloadTimeoutSeconds: config.appDownloadTimeoutSeconds, downloadRetries: config.appDownloadRetries })
   ctx.effect(() => () => setup.dispose(), 'print-studio: Bambu Studio setup')
+  register('/assets/mujoco.wasm', ['GET'], async () => {
+    try {
+      const bytes = await readFile(join(import.meta.dirname, 'lib', 'assets', 'mujoco.wasm'))
+      return new Response(bytes, {
+        headers: {
+          'content-type': 'application/wasm',
+          'cache-control': 'public, max-age=31536000, immutable',
+        },
+      })
+    } catch (_missing) {
+      return new Response('MuJoCo WASM asset not found', { status: 404 })
+    }
+  })
   register('/studio/status', ['GET'], async () => json(setup.status()))
   register('/studio/install', ['POST'], async () => {
     setup.start()

@@ -64,6 +64,16 @@ On `fixed` joints, set optional `retainer` (`rumi:retainer` in USD) to describe 
 - `'bayonet'` or `'threaded'`: requires a nonzero lock `axis` (and optional `pivot`). Runs full axial pull-out, radial shear, and off-axis tilt retention probes while skipping pure unscrewing torque about `axis`.
 - `'friction'`: emits `retainer_unverified_friction` warning (does not falsely certify rigid mechanical retention).
 
+## Coupled mechanisms (`rumi:couplings`)
+
+When moving parts drive one another through gears, racks, pin-in-slot arms, or linkages, declare `assembly["couplings"]` (serialized as `string rumi:couplings` JSON on `/Model`; auto-emitted by `K.gear_pair` and `K.rack_pinion`, or added via `K.coupling_ratio`, `K.coupling_pin_slot`, and `K.coupling_connect`):
+
+- `{"id": "...", "kind": "ratio", "driver": "JointA", "follower": "JointB", "ratio": k}`: linear kinematic ratio `follower = k * driver` in assembly units (`deg/deg`, `mm/deg`, `deg/mm`, or `mm/mm`).
+- `{"id": "...", "kind": "pin-slot", "driver": "JointA", "follower": "JointB", "pinPart": "PartA", "slotPart": "PartB", "anchor": [x, y, z], "slotAxis": [ax, ay, az], "slotRange": [lo, hi]}`: pin at rest-world `anchor` (mm) on `pinPart` constrained to slide along `slotAxis` within `slotRange` (mm) on `slotPart`.
+- `{"id": "...", "kind": "connect", "driver": "JointA", "follower": "JointB", "partA": "PartA", "partB": "PartB", "anchor": [x, y, z]}`: point-to-point closed-loop linkage at rest-world `anchor` (mm).
+
+Couplings must be acyclic with at most one coupling per follower joint. In the 3D viewer, MuJoCo simulates coupled assemblies so dragging the root driver moves all followers together and hides redundant follower sliders. In Bullet validation, Bullet still adds zero fake constraints: it actuates only the root driver and asserts that every coupled follower tracks through real rigid contact.
+
 ## Disassembly steps
 
 Every nonroot part in a `separate` assembly requires a disassembly entry in `manufacturing["steps"]` (written as `rumi:disassembly` JSON on `/Model`). Each step names `"part"` and supplies either `actions` (v2, recommended) or legacy `path` (`[[0,0,0], [dx,dy,dz], ...]`). Each action in `actions` is one of:

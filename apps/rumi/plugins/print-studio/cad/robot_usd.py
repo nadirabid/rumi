@@ -296,6 +296,39 @@ def _compute_face_varying_normals(
     return out
 
 
+def _compute_mesh_mass_props(
+    points: np.ndarray,
+    triangles: np.ndarray,
+    density_kg_m3: float = 1250.0,
+) -> tuple[float, np.ndarray, np.ndarray] | None:
+    """Compute mass (kg), center of mass (m), and diagonal inertia (kg*m^2) for a closed mesh."""
+    if len(triangles) < 4 or len(points) < 4:
+        return None
+    ref = points[0]
+    a = points[triangles[:, 0]] - ref
+    c = points[triangles[:, 1]] - ref
+    d = points[triangles[:, 2]] - ref
+    v = np.einsum('ij,ij->i', a, np.cross(c, d)) / 6.0
+    vol = float(v.sum())
+    if not math.isfinite(vol) or vol <= 1e-15:
+        return None
+    local_com = ((a + c + d) * (v / 4.0)[:, None]).sum(axis=0) / vol
+    com = ref + local_com
+    mass = vol * density_kg_m3
+    s = np.zeros((3, 3), dtype=np.float64)
+    s_sum = a + c + d
+    for i in range(3):
+        for j in range(3):
+            s[i, j] = float((v / 20.0 * (s_sum[:, i] * s_sum[:, j] + a[:, i] * a[:, j] + c[:, i] * c[:, j] + d[:, i] * d[:, j])).sum())
+    trace = float(np.trace(s))
+    inertia = density_kg_m3 * (trace * np.eye(3) - s) - mass * (float(np.dot(local_com, local_com)) * np.eye(3) - np.outer(local_com, local_com))
+    eigvals = np.linalg.eigvalsh(inertia)
+    diag = np.maximum(eigvals, 1e-12)
+    if not (math.isfinite(mass) and mass > 0 and np.isfinite(com).all() and np.isfinite(diag).all()):
+        return None
+    return mass, com, diag
+
+
 def _format_rel(name: str, targets: list[str], indent: str = '    ') -> str:
     """Format a USD relationship declaration."""
     if not targets:
@@ -538,6 +571,46 @@ def write_robot_usd(
         seq_json = json.dumps(normalized_sequences, allow_nan=False, separators=(',', ':'))
         lines.append(f'    string rumi:sequences = {_quote_usd_string(seq_json)}')
 
+    couplings = assembly.get('couplings', [])
+    if couplings:
+        normalized_couplings = []
+        for item in couplings:
+            cid = make_valid_identifier(item['id'])
+            ckind = item['kind']
+            driver_id = renamed_joints.get(item['driver'], make_valid_identifier(item['driver']))
+            follower_id = renamed_joints.get(item['follower'], make_valid_identifier(item['follower']))
+            entry: dict[str, Any] = {
+                'id': cid,
+                'kind': ckind,
+                'driver': driver_id,
+                'follower': follower_id,
+            }
+            if ckind == 'ratio':
+                ratio = float(item['ratio'])
+                if not math.isfinite(ratio) or abs(ratio) < 1e-12:
+                    raise ValueError(f'Ratio coupling {cid} requires a finite nonzero ratio')
+                entry['ratio'] = ratio
+            elif ckind == 'pin-slot':
+                entry['pinPart'] = make_valid_identifier(item['pinPart'])
+                entry['slotPart'] = make_valid_identifier(item['slotPart'])
+                entry['anchor'] = [float(v) for v in item['anchor']]
+                axis_vec = np.asarray(item['slotAxis'], dtype=np.float64)
+                axis_len = float(np.linalg.norm(axis_vec))
+                if axis_vec.shape != (3,) or not np.isfinite(axis_vec).all() or axis_len < 1e-9:
+                    raise ValueError(f'Pin-slot coupling {cid} requires a finite nonzero slotAxis')
+                entry['slotAxis'] = [float(v) for v in (axis_vec / axis_len)]
+                if item.get('slotRange') is not None:
+                    entry['slotRange'] = [float(v) for v in item['slotRange']]
+            elif ckind == 'connect':
+                entry['partA'] = make_valid_identifier(item['partA'])
+                entry['partB'] = make_valid_identifier(item['partB'])
+                entry['anchor'] = [float(v) for v in item['anchor']]
+            else:
+                raise ValueError(f'Unsupported coupling kind: {ckind}')
+            normalized_couplings.append(entry)
+        coup_json = json.dumps(normalized_couplings, allow_nan=False, separators=(',', ':'))
+        lines.append(f'    string rumi:couplings = {_quote_usd_string(coup_json)}')
+
     # Emit Materials scope if any mesh has a color.
     if materials:
         lines.append('')
@@ -575,7 +648,10 @@ def write_robot_usd(
             normals = np.asarray(normals, dtype=np.float64)
         low = pts.min(axis=0)
         high = pts.max(axis=0)
+        mass_props = _compute_mesh_mass_props(pts, tris)
         schemas = ['IsaacLinkAPI', 'PhysicsRigidBodyAPI', 'PhysicsCollisionAPI']
+        if mass_props is not None:
+            schemas.append('PhysicsMassAPI')
         if pid in mesh_materials:
             schemas.append('MaterialBindingAPI')
         schemas_str = ', '.join(f'"{s}"' for s in schemas)
@@ -593,6 +669,13 @@ def write_robot_usd(
             f'        int[] faceVertexCounts = {face_counts}',
             f'        int[] faceVertexIndices = {face_indices}',
         ])
+        if mass_props is not None:
+            mass_kg, com_m, diag_i = mass_props
+            lines.extend([
+                f'        point3f physics:centerOfMass = ({_fmt_float(com_m[0])}, {_fmt_float(com_m[1])}, {_fmt_float(com_m[2])})',
+                f'        float3 physics:diagonalInertia = ({_fmt_float(diag_i[0])}, {_fmt_float(diag_i[1])}, {_fmt_float(diag_i[2])})',
+                f'        float physics:mass = {_fmt_float(mass_kg)}',
+            ])
         if pid in mesh_materials:
             lines.append(f'        rel material:binding = <{mesh_materials[pid]}>')
             if pid not in mesh_subsets and mesh['color'] is not None:
@@ -1430,6 +1513,9 @@ def read_robot(source: str | Path | dict[str, Any]) -> dict[str, Any]:
     sequences_raw = attr_value(root, 'rumi:sequences', '[]')
     sequences = json.loads(sequences_raw) if isinstance(sequences_raw, str) else sequences_raw
 
+    couplings_raw = attr_value(root, 'rumi:couplings')
+    couplings = json.loads(couplings_raw) if isinstance(couplings_raw, str) else (couplings_raw or [])
+
     controls_raw = attr_value(root, 'rumi:motionControls')
     controls = json.loads(controls_raw) if isinstance(controls_raw, str) else None
 
@@ -1452,6 +1538,8 @@ def read_robot(source: str | Path | dict[str, Any]) -> dict[str, Any]:
         'sequences': sequences,
         'manufacturing': manufacturing,
     }
+    if couplings:
+        assembly['couplings'] = couplings
     nodes = [{'name': prim['name'], 'mesh': idx} for idx, prim in enumerate(mesh_prims)]
     result: dict[str, Any] = {'assembly': assembly, 'nodes': nodes, 'meshes': meshes_out}
     if controls is not None:

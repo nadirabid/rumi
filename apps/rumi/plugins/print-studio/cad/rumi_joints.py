@@ -1260,14 +1260,67 @@ def step_snap(part_ref, snap_delta, max_interference_mm: float = 1.4, pull=None,
     return dict(part=name, actions=actions)
 
 
+def coupling_ratio(name: str, driver: str, follower: str, ratio: float) -> dict:
+    """Declare a linear mechanical ratio coupling (`q_follower = ratio * q_driver` in assembly units: deg or mm)."""
+    r = float(ratio)
+    if not math.isfinite(r) or abs(r) < 1e-12:
+        raise ValueError(f'coupling_ratio: ratio must be finite and nonzero, got {ratio!r}')
+    return dict(id=str(name), kind='ratio', driver=str(driver), follower=str(follower), ratio=r)
+
+
+def coupling_pin_slot(
+    name: str,
+    driver: str,
+    follower: str,
+    pin_part,
+    slot_part,
+    anchor,
+    slot_axis,
+    slot_range=None,
+) -> dict:
+    """Declare a closed-loop pin-in-slot coupling between a pin on `pin_part` and a linear slot on `slot_part` (mm, Z up)."""
+    p = Vec3(anchor)
+    ax = direction(slot_axis)
+    rec: dict = dict(
+        id=str(name),
+        kind='pin-slot',
+        driver=str(driver),
+        follower=str(follower),
+        pinPart=_part_name(pin_part),
+        slotPart=_part_name(slot_part),
+        anchor=[p.x, p.y, p.z],
+        slotAxis=[ax.x, ax.y, ax.z],
+    )
+    if slot_range is not None:
+        lo, hi = float(slot_range[0]), float(slot_range[1])
+        if not (math.isfinite(lo) and math.isfinite(hi) and lo <= 0.0 <= hi and lo < hi):
+            raise ValueError(f'coupling_pin_slot: slot_range must contain 0 with lo < hi, got {slot_range!r}')
+        rec['slotRange'] = [lo, hi]
+    return rec
+
+
+def coupling_connect(name: str, driver: str, follower: str, part_a, part_b, anchor) -> dict:
+    """Declare a closed-loop point-to-point ball/pin coupling between `part_a` and `part_b` at `anchor` (mm, Z up)."""
+    p = Vec3(anchor)
+    return dict(
+        id=str(name),
+        kind='connect',
+        driver=str(driver),
+        follower=str(follower),
+        partA=_part_name(part_a),
+        partB=_part_name(part_b),
+        anchor=[p.x, p.y, p.z],
+    )
+
+
 class RecipeResult(list):
-    """Joint list returned by a separate-print recipe, carrying created parts, disassembly steps, snap flexures, and badge features.
+    """Joint list returned by a separate-print recipe, carrying created parts, disassembly steps, snap flexures, couplings, and badge features.
 
     Acts as a plain list of joint dicts (so `joints=[res1, res2]` flattens naturally) while exposing
-    `.parts`, `.joints`, `.steps`, `.snap_flexures`, `.features`, and named part shortcuts (e.g. `.cap`, `.pin`, `.stop`).
+    `.parts`, `.joints`, `.steps`, `.snap_flexures`, `.couplings`, `.features`, and named part shortcuts (e.g. `.cap`, `.pin`, `.stop`).
     """
 
-    def __init__(self, joints=(), parts=(), steps=(), features=(), snap_flexures=(), **named_parts):
+    def __init__(self, joints=(), parts=(), steps=(), features=(), snap_flexures=(), couplings=(), **named_parts):
         flat_joints = list(joints)
         super().__init__(flat_joints)
         self.joints: list[dict] = flat_joints
@@ -1275,6 +1328,7 @@ class RecipeResult(list):
         self.steps: list[dict] = list(steps)
         self.features: list[dict] = list(features)
         self.snap_flexures: list[dict] = list(snap_flexures)
+        self.couplings: list[dict] = list(couplings)
         self._named = dict(named_parts)
         for key, val in named_parts.items():
             setattr(self, key, val)
@@ -1304,12 +1358,13 @@ def _record_badge_feature(kind: str, part_objs: Iterable[CadPart], joint_records
 
 
 def _flatten_inputs(joints_input):
-    """Collect joint dicts, recipe-created parts, recipe disassembly steps, snap flexures, and badge features."""
+    """Collect joint dicts, recipe-created parts, recipe disassembly steps, snap flexures, couplings, and badge features."""
     flat_joints: list[dict] = []
     extra_parts: list[CadPart] = []
     collected_steps: list[dict] = []
     collected_features: list[dict] = []
     collected_flexures: list[dict] = []
+    collected_couplings: list[dict] = []
 
     def walk(item):
         if item is None:
@@ -1320,6 +1375,7 @@ def _flatten_inputs(joints_input):
             collected_steps.extend(item.steps)
             collected_features.extend(item.features)
             collected_flexures.extend(item.snap_flexures)
+            collected_couplings.extend(item.couplings)
         elif isinstance(item, dict):
             flat_joints.append(item)
         elif isinstance(item, (list, tuple)):
@@ -1329,7 +1385,7 @@ def _flatten_inputs(joints_input):
             raise TypeError(f'Unsupported joint entry type: {type(item).__name__}')
 
     walk(joints_input)
-    return flat_joints, extra_parts, collected_steps, collected_features, collected_flexures
+    return flat_joints, extra_parts, collected_steps, collected_features, collected_flexures, collected_couplings
 
 
 def _order_disassembly_steps(steps: list[dict], root_name: str, connections: list[dict]) -> list[dict]:
@@ -1371,9 +1427,10 @@ def assembly(
     sequences=(),
     steps=None,
     controls=None,
+    couplings=(),
 ) -> tuple[list[CadPart], dict, list[dict]]:
     """Build the normalized `(parts, assembly_dict, badge_features)` bundle from kit parts and recipe returns."""
-    flat_joints, extra_parts, recipe_steps, recipe_features, recipe_flexures = _flatten_inputs(joints)
+    flat_joints, extra_parts, recipe_steps, recipe_features, recipe_flexures, recipe_couplings = _flatten_inputs(joints)
 
     resolved_parts: list[CadPart] = []
     seen_names: set[str] = set()
@@ -1457,6 +1514,10 @@ def assembly(
     if recipe_flexures:
         asm['manufacturing']['snapFlexures'] = [dict(f) for f in recipe_flexures]
 
+    all_couplings = [dict(c) for c in recipe_couplings] + [dict(c) for c in (couplings or ())]
+    if all_couplings:
+        asm['couplings'] = all_couplings
+
     if controls is not None:
         asm['controls'] = controls
 
@@ -1472,9 +1533,10 @@ def publish(
     sequences=(),
     steps=None,
     controls=None,
+    couplings=(),
     check: bool = True,
 ):
-    """Publish parts as `directory/model.usda` + `model.step`, auto-collecting joints, steps, and badge features.
+    """Publish parts as `directory/model.usda` + `model.step`, auto-collecting joints, steps, couplings, and badge features.
 
     `parts` may be a list of `CadPart`/build123d shapes (recipe-created parts from `joints` are
     automatically included) or `None` to publish all active parts from `K.start()`.
@@ -1485,7 +1547,7 @@ def publish(
         parts = None
 
     ordered_parts, asm, features = assembly(
-        parts, root, joints=joints, mode=mode, sequences=sequences, steps=steps, controls=controls
+        parts, root, joints=joints, mode=mode, sequences=sequences, steps=steps, controls=controls, couplings=couplings
     )
     b3d_parts = [p.to_build123d() for p in ordered_parts]
     cad_mod = _load_core_module('rumi_cad.py')

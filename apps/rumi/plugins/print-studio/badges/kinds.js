@@ -6,7 +6,7 @@ export const PRINT_BADGE_KINDS = Object.freeze([
 
 /** Project-level maker habit badge identities evaluated across session turns. */
 export const HABIT_BADGE_KINDS = Object.freeze([
-  'language', 'patience', 'persistence',
+  'language', 'inspection', 'curiosity', 'planning', 'persistence',
 ])
 
 /** All Rumi badge identities displayed in the global collection and reveal feed. */
@@ -23,7 +23,9 @@ export const BADGE_LABELS = Object.freeze({
   'gear-pair': 'Gear pair',
   'rack-and-pinion': 'Rack and pinion',
   language: 'Language',
-  patience: 'Patience',
+  inspection: 'Inspection',
+  curiosity: 'Curiosity',
+  planning: 'Planning',
   persistence: 'Persistence',
 })
 

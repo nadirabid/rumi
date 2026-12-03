@@ -157,10 +157,20 @@
   --badge-tint-soft: color-mix(in srgb, var(--dsw-static-blue-300) 56%, var(--dsw-static-green-400));
   --badge-ink: color-mix(in srgb, var(--dsw-static-blue-600) 56%, var(--dsw-static-green-500));
 }
-[data-kind='patience'] {
-  --badge-tint: color-mix(in srgb, var(--dsw-static-deepseek-500) 54%, var(--dsw-static-violet-600));
-  --badge-tint-soft: color-mix(in srgb, var(--dsw-static-deepseek-300) 54%, var(--dsw-static-violet-400));
-  --badge-ink: color-mix(in srgb, var(--dsw-static-deepseek-600) 54%, var(--dsw-static-violet-600));
+[data-kind='inspection'] {
+  --badge-tint: color-mix(in srgb, var(--dsw-static-green-500) 74%, var(--dsw-static-amber-400));
+  --badge-tint-soft: color-mix(in srgb, var(--dsw-static-green-400) 74%, var(--dsw-static-amber-400));
+  --badge-ink: color-mix(in srgb, var(--dsw-static-green-500) 68%, var(--dsw-static-amber-600));
+}
+[data-kind='curiosity'] {
+  --badge-tint: color-mix(in srgb, var(--dsw-static-amber-500) 68%, var(--dsw-static-red-400));
+  --badge-tint-soft: color-mix(in srgb, var(--dsw-static-amber-400) 68%, var(--dsw-static-red-400));
+  --badge-ink: color-mix(in srgb, var(--dsw-static-amber-600) 64%, var(--dsw-static-red-500));
+}
+[data-kind='planning'] {
+  --badge-tint: color-mix(in srgb, var(--dsw-static-deepseek-500) 58%, var(--dsw-static-violet-600));
+  --badge-tint-soft: color-mix(in srgb, var(--dsw-static-deepseek-300) 58%, var(--dsw-static-violet-400));
+  --badge-ink: color-mix(in srgb, var(--dsw-static-deepseek-600) 58%, var(--dsw-static-violet-600));
 }
 [data-kind='persistence'] {
   --badge-tint: color-mix(in srgb, var(--dsw-static-red-500) 58%, var(--dsw-static-violet-600));
@@ -179,8 +189,14 @@
 [data-ds-dark-theme] [data-kind='language'] {
   --badge-ink: color-mix(in srgb, var(--dsw-static-blue-300) 56%, var(--dsw-static-green-400));
 }
-[data-ds-dark-theme] [data-kind='patience'] {
-  --badge-ink: color-mix(in srgb, var(--dsw-static-deepseek-300) 54%, var(--dsw-static-violet-400));
+[data-ds-dark-theme] [data-kind='inspection'] {
+  --badge-ink: color-mix(in srgb, var(--dsw-static-green-400) 70%, var(--dsw-static-amber-400));
+}
+[data-ds-dark-theme] [data-kind='curiosity'] {
+  --badge-ink: color-mix(in srgb, var(--dsw-static-amber-400) 68%, var(--dsw-static-red-400));
+}
+[data-ds-dark-theme] [data-kind='planning'] {
+  --badge-ink: color-mix(in srgb, var(--dsw-static-deepseek-300) 58%, var(--dsw-static-violet-400));
 }
 [data-ds-dark-theme] [data-kind='persistence'] {
   --badge-ink: color-mix(in srgb, var(--dsw-static-red-400) 58%, var(--dsw-static-violet-400));

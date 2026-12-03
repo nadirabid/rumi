@@ -201,6 +201,7 @@ export function createBadgeHost(ctx, { databasePath, config, capture, review, re
     }
     const awards = []
     for (const award of store.awards()) {
+      if (badgeCategory(award.kind) === null) continue
       const owner = project(award.projectId)
       if (owner?.sessionIds.includes(award.sessionId)) awards.push({ ...award, projectName: owner.name })
     }

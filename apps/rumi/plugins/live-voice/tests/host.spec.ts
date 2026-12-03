@@ -224,10 +224,10 @@ it('shares new badge awards as silent context only with active voice for the own
   expect(note.content).toContain('your next relevant reply')
   expect(note.content).not.toContain('project title')
 
-  await award(f.projectPath, 'habit-award', 'patience', 'growth')
+  await award(f.projectPath, 'habit-award', 'inspection', 'growth')
   await expect.poll(() => f.frames.length).toBe(2)
   const habitNote = f.frames[1]!
-  expect(habitNote.content).toContain('The user just earned a Patience badge for improving in this project.')
+  expect(habitNote.content).toContain('The user just earned an Inspection badge for improving in this project.')
   expect(habitNote.content).not.toContain('Print readiness requires a separate check.')
 
   const acknowledgment = f.holdProviderClose()

@@ -50,11 +50,12 @@ export function formatBadgeNote(awards) {
   const named = awards.map(normalizeAward).filter(Boolean);
   if (named.length === 0) return null;
   const single = named.length === 1 ? named[0] : null;
+  const article = single && /^[aeiou]/iu.test(single.name) ? 'an' : 'a';
   const awardNote = single
     ? single.isHabit
       ? (single.award.path === 'growth'
-        ? `The user just earned a ${single.name} badge for improving in this project.`
-        : `The user just earned a ${single.name} badge in this project.`)
+        ? `The user just earned ${article} ${single.name} badge for improving in this project.`
+        : `The user just earned ${article} ${single.name} badge in this project.`)
       : `The user just earned the ${single.name} badge in this project.`
     : `The user just earned these badges in this project. ${named.map(entry => entry.name).join(', ')}.`;
   const hasMechanical = named.some(entry => !entry.isHabit);

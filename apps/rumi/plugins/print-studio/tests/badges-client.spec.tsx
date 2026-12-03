@@ -81,11 +81,11 @@ it('updates the empty collection with earned badges and shows all contributing p
   await act(async () => {})
   expect(screen.getByText('Build mechanisms and grow your maker habits in a project to earn badges.')).toBeTruthy()
   const cards = screen.getAllByRole('article')
-  expect(cards).toHaveLength(9)
+  expect(cards).toHaveLength(11)
   expect(within(cards[0]!).getByRole('heading', { name: 'Barrel hinge' })).toBeTruthy()
   expect(document.querySelector('.rumi-badges-earned')).toBeNull()
   expect(document.querySelector('.rumi-badges-divider')).toBeNull()
-  expect(document.querySelectorAll('.rumi-badges-unearned article')).toHaveLength(9)
+  expect(document.querySelectorAll('.rumi-badges-unearned article')).toHaveLength(11)
   expect(screen.getByText('Mechanical')).toBeTruthy()
   expect(screen.getByText('Maker habits')).toBeTruthy()
   const artwork = new Set<string>()
@@ -105,7 +105,7 @@ it('updates the empty collection with earned badges and shows all contributing p
   const unearnedGroups = document.querySelector('.rumi-badges-unearned-groups')!
   expect(document.querySelector('.rumi-badges-divider')).toBeTruthy()
   expect(within(earnedGroup).getAllByRole('article')).toHaveLength(1)
-  expect(within(unearnedGroups).getAllByRole('article')).toHaveLength(8)
+  expect(within(unearnedGroups).getAllByRole('article')).toHaveLength(10)
   const card = screen.getByRole('heading', { name: 'Wheel and axle' }).closest('article')!
   expect(earnedGroup.contains(card)).toBe(true)
   expect(within(card).queryByText('Badge earned')).toBeNull()
@@ -121,7 +121,9 @@ it.each([
   { kind: 'living-hinge', name: '柔性铰链', working: true, individual: false, path: undefined },
   { kind: 'wheel-and-axle', name: '车轮与轮轴', working: true, individual: false, path: undefined },
   { kind: 'language', name: '清晰表达', working: false, individual: true, path: 'practice' as const },
-  { kind: 'patience', name: '耐心等待', working: false, individual: true, path: 'growth' as const },
+  { kind: 'inspection', name: '细致检查', working: false, individual: true, path: 'growth' as const },
+  { kind: 'curiosity', name: '好奇探索', working: false, individual: true, path: 'practice' as const },
+  { kind: 'planning', name: '提前规划', working: false, individual: true, path: 'growth' as const },
   { kind: 'persistence', name: '坚持不懈', working: false, individual: true, path: 'practice' as const },
 ])('displays the earned $kind face identically in the collection and the celebration', async ({ kind, name, working, individual, path }) => {
   const { page, reveal, service, stream } = fixture('zh')
@@ -151,9 +153,9 @@ it('renders every earned habit demonstration and improvement as its own growing 
   service.mockResolvedValueOnce(Response.json({
     ...empty,
     awards: [
-      { ...award, id: 'p2', kind: 'patience', path: 'growth', earnedAt: '2026-11-24T12:00:00.000Z', projectName: 'Rocket', evidence: 'Settled down and waited for the fins to finish.' },
+      { ...award, id: 'i2', kind: 'inspection', path: 'growth', earnedAt: '2026-11-24T12:00:00.000Z', projectName: 'Rocket', evidence: 'Spotted that the fin root was floating and attached it flush.' },
       { ...award, id: 'l1', kind: 'language', path: 'practice', earnedAt: '2026-11-23T12:00:00.000Z', projectName: 'Rocket', evidence: 'Specified exact fin counts and wall thickness.' },
-      { ...award, id: 'p1', kind: 'patience', path: 'practice', earnedAt: '2026-11-22T12:00:00.000Z', projectName: 'Cart', evidence: 'Waited through three builds before changing the wheels.' },
+      { ...award, id: 'i1', kind: 'inspection', path: 'practice', earnedAt: '2026-11-22T12:00:00.000Z', projectName: 'Cart', evidence: 'Noticed the snap clip was too thick to flex when printed.' },
     ],
   }))
   render(page)
@@ -163,15 +165,17 @@ it('renders every earned habit demonstration and improvement as its own growing 
   const earnedCards = within(earnedGroup).getAllByRole('article')
   expect(earnedCards).toHaveLength(3)
   expect(earnedCards.map(c => within(c).getByRole('heading', { level: 2 }).textContent)).toEqual([
-    'Patience', 'Language', 'Patience',
+    'Inspection', 'Language', 'Inspection',
   ])
   expect(within(earnedCards[0]!).queryByText('Improved')).toBeNull()
   expect(within(earnedCards[2]!).getByText('Improved')).toBeTruthy()
   fireEvent.click(within(earnedCards[2]!).getByText('See why'))
-  expect(within(earnedCards[2]!).getByText('Settled down and waited for the fins to finish.')).toBeTruthy()
-  // Only Persistence remains in unearned Maker habits once Patience and Language are earned.
+  expect(within(earnedCards[2]!).getByText('Spotted that the fin root was floating and attached it flush.')).toBeTruthy()
+  // Curiosity, Planning, and Persistence remain in unearned Maker habits once Inspection and Language are earned.
   const habitsSection = document.querySelector('[data-category="habits"]')!
-  expect(within(habitsSection).getAllByRole('heading', { level: 2 }).map(h => h.textContent)).toEqual(['Persistence'])
+  expect(within(habitsSection).getAllByRole('heading', { level: 2 }).map(h => h.textContent)).toEqual([
+    'Curiosity', 'Planning', 'Persistence',
+  ])
 })
 
 it('lists earned mechanical and habit badges together by first award before categorized unearned groups', async () => {
@@ -180,7 +184,7 @@ it('lists earned mechanical and habit badges together by first award before cate
     ...empty,
     awards: [
       { ...award, id: 'four', earnedAt: '2026-11-24T12:00:00.000Z', projectName: 'Second cart' },
-      { ...award, id: 'five', kind: 'patience', earnedAt: '2026-11-22T18:00:00.000Z', evidence: 'Waited through builds.' },
+      { ...award, id: 'five', kind: 'curiosity', earnedAt: '2026-11-22T18:00:00.000Z', evidence: 'Asked how steering links turn both wheels.' },
       { ...award, id: 'three', kind: 'barrel-hinge', earnedAt: '2026-11-23T12:00:00.000Z' },
       { ...award, id: 'two', kind: 'dovetail-slide', earnedAt: '2026-11-23T12:00:00.000Z' },
       award,
@@ -189,9 +193,9 @@ it('lists earned mechanical and habit badges together by first award before cate
   render(page)
   await act(async () => {})
   expect(screen.getAllByRole('heading', { level: 2 }).map(heading => heading.textContent)).toEqual([
-    'Wheel and axle', 'Patience', 'Barrel hinge', 'Dovetail slide',
+    'Wheel and axle', 'Curiosity', 'Barrel hinge', 'Dovetail slide',
     'Living hinge', 'Gear pair', 'Rack and pinion',
-    'Language', 'Persistence',
+    'Language', 'Inspection', 'Planning', 'Persistence',
   ])
   const mechanicalSection = document.querySelector('[data-category="mechanical"]')!
   const habitsSection = document.querySelector('[data-category="habits"]')!
@@ -199,7 +203,7 @@ it('lists earned mechanical and habit badges together by first award before cate
     'Living hinge', 'Gear pair', 'Rack and pinion',
   ])
   expect(within(habitsSection).getAllByRole('heading', { level: 2 }).map(h => h.textContent)).toEqual([
-    'Language', 'Persistence',
+    'Language', 'Inspection', 'Planning', 'Persistence',
   ])
 })
 
@@ -209,8 +213,10 @@ it('omits an unearned category section once every badge in that category is earn
     ...empty,
     awards: [
       { ...award, id: 'h1', kind: 'language', earnedAt: '2026-11-22T10:00:00.000Z' },
-      { ...award, id: 'h2', kind: 'patience', earnedAt: '2026-11-22T11:00:00.000Z' },
-      { ...award, id: 'h3', kind: 'persistence', earnedAt: '2026-11-22T12:00:00.000Z' },
+      { ...award, id: 'h2', kind: 'inspection', earnedAt: '2026-11-22T11:00:00.000Z' },
+      { ...award, id: 'h3', kind: 'curiosity', earnedAt: '2026-11-22T11:30:00.000Z' },
+      { ...award, id: 'h4', kind: 'planning', earnedAt: '2026-11-22T11:45:00.000Z' },
+      { ...award, id: 'h5', kind: 'persistence', earnedAt: '2026-11-22T12:00:00.000Z' },
     ],
   }))
   render(page)

@@ -1096,3 +1096,194 @@ it('refines zoomed leaf named regions into clipped sub-cells, supports Shift-cli
     expect(viewport.highlightBlockedBy()).toBe('region_unavailable')
   } finally { viewport.dispose() }
 })
+
+it('highlights colliding bodies in red, X-ray ghosts unrelated bodies, projects contact beacons, and excludes diagnostics from covers', async () => {
+  const viewport = createViewport(container(), vi.fn())
+  const beaconDraw = vi.fn()
+  const unsubscribeBeacon = viewport.observeDiagnosticBeacon(beaconDraw)
+  try {
+    const fetch = vi.fn().mockResolvedValueOnce(new Response(robotUsd()))
+    vi.stubGlobal('fetch', fetch)
+    await viewport.applyDesign({ format: 'usd', url: '/robot-diag.usda', transform: {} }, null)
+    state.resize()
+    const body = rendered().getObjectByName('Body')
+    const door = rendered().getObjectByName('Door')
+    const center = new THREE.Box3().setFromObject(door).getCenter(new THREE.Vector3())
+    const camera = state.renderer.render.mock.calls.at(-1)[1]
+    camera.position.copy(center).add(new THREE.Vector3(40, -40, 30))
+    camera.lookAt(center)
+    camera.updateMatrixWorld(true)
+    const bodyShader = { uniforms: {}, vertexShader: '#include <project_vertex>', fragmentShader: '#include <opaque_fragment>' }
+    const doorShader = { uniforms: {}, vertexShader: '#include <project_vertex>', fragmentShader: '#include <opaque_fragment>' }
+    body.material.onBeforeCompile(bodyShader, state.renderer)
+    door.material.onBeforeCompile(doorShader, state.renderer)
+    const originalBodyGeom = body.geometry, originalDoorGeom = door.geometry
+    const initialBodyVersion = body.material.version
+    const initialDoorVersion = door.material.version
+
+    viewport.setDiagnostic({
+      mode: 'finding',
+      tone: 'error',
+      redParts: ['Door'],
+      amberParts: [],
+      probeParts: [],
+      xray: true,
+      contactMm: center.toArray(),
+      beaconLabel: '0.51 mm overlap',
+    })
+    expect(body.geometry).toBe(originalBodyGeom)
+    expect(door.geometry).toBe(originalDoorGeom)
+    expect(doorShader.uniforms.rumiDiagRole.value).toBe(1)
+    expect(bodyShader.uniforms.rumiDiagRole.value).toBe(5)
+    expect(body.material.transparent).toBe(true)
+    expect(body.material.depthWrite).toBe(false)
+    // Flipping `transparent` / `side` must bump `material.version` so Three.js recompiles without `#define OPAQUE`.
+    expect(body.material.version).toBeGreaterThan(initialBodyVersion)
+    expect(door.material.transparent).toBe(false)
+    expect(door.material.version).toBe(initialDoorVersion)
+    expect(beaconDraw.mock.lastCall?.[0]).toMatchObject({ tone: 'error', label: '0.51 mm overlap' })
+
+    // Repeating an X-ray update on unchanged ghost materials must not redundantly re-trigger recompilation.
+    const xrayBodyVersion = body.material.version
+    viewport.setDiagnostic({
+      mode: 'finding',
+      tone: 'error',
+      redParts: ['Door'],
+      amberParts: [],
+      probeParts: [],
+      xray: true,
+      contactMm: [15, 0, 5],
+      beaconLabel: '0.51 mm overlap',
+    })
+    expect(body.material.version).toBe(xrayBodyVersion)
+
+    // Switching X-ray off restores opaque material state and bumps version again so `#define OPAQUE` returns.
+    viewport.setDiagnostic({
+      mode: 'finding',
+      tone: 'error',
+      redParts: ['Door'],
+      amberParts: [],
+      probeParts: [],
+      xray: false,
+      contactMm: [15, 0, 5],
+      beaconLabel: '0.51 mm overlap',
+    })
+    expect(bodyShader.uniforms.rumiDiagRole.value).toBe(6)
+    expect(body.material.transparent).toBe(false)
+    expect(body.material.depthWrite).toBe(true)
+    expect(body.material.version).toBeGreaterThan(xrayBodyVersion)
+
+    // Cover thumbnails suppress diagnostic tinting and X-ray, then restore afterward.
+    viewport.setDiagnostic({
+      mode: 'finding',
+      tone: 'error',
+      redParts: ['Door'],
+      amberParts: [],
+      probeParts: [],
+      xray: true,
+      contactMm: [15, 0, 5],
+      disassembly: { part: 'Door', kind: 'translate', offsetMm: [0, 12, 0], degrees: null },
+    })
+    expect(rendered().getObjectByName('Rumi diagnostic disassembly ghost')).toBeTruthy()
+    const enabledDuringCover: number[] = []
+    state.renderer.render.mockImplementation(() => enabledDuringCover.push(doorShader.uniforms.rumiDiagEnabled.value))
+    viewport.thumbnail()
+    expect(enabledDuringCover).toEqual([0, 1])
+    expect(body.material.transparent).toBe(true)
+
+    // Clearing diagnostics restores normal materials, removes the removal ghost, and hides the beacon.
+    viewport.setDiagnostic(null)
+    expect(doorShader.uniforms.rumiDiagEnabled.value).toBe(0)
+    expect(bodyShader.uniforms.rumiDiagRole.value).toBe(0)
+    expect(body.material.transparent).toBe(false)
+    expect(rendered().getObjectByName('Rumi diagnostic disassembly ghost')).toBeUndefined()
+    expect(beaconDraw.mock.lastCall?.[0]).toBeNull()
+  } finally {
+    unsubscribeBeacon()
+    await viewport.dispose()
+  }
+})
+
+it('localizes collision highlights and Focus framing on large bodies instead of flooding the entire cage red', async () => {
+  const viewport = createViewport(container(), vi.fn())
+  try {
+    const raw = new TextDecoder().decode(robotUsd())
+    const bodyMarker = 'def Mesh "Body"'
+    const bodyStart = raw.indexOf(bodyMarker)
+    const largeBodyUsd = raw.slice(0, bodyStart) + raw.slice(bodyStart)
+      .replaceAll('-0.01', '-0.08')
+      .replaceAll('0.01,', '0.08,')
+      .replaceAll('0.01)', '0.08)')
+    const fetch = vi.fn().mockResolvedValueOnce(new Response(new TextEncoder().encode(largeBodyUsd)))
+    vi.stubGlobal('fetch', fetch)
+    await viewport.applyDesign({ format: 'usd', url: '/robot-large-diag.usda', transform: {} }, null)
+    state.resize()
+    const body = rendered().getObjectByName('Body')
+    const door = rendered().getObjectByName('Door')
+    const bodyShader = { uniforms: {}, vertexShader: '#include <project_vertex>', fragmentShader: '#include <opaque_fragment>' }
+    const doorShader = { uniforms: {}, vertexShader: '#include <project_vertex>', fragmentShader: '#include <opaque_fragment>' }
+    body.material.onBeforeCompile(bodyShader, state.renderer)
+    door.material.onBeforeCompile(doorShader, state.renderer)
+    const contactWorld = new THREE.Box3().setFromObject(door).getCenter(new THREE.Vector3())
+
+    viewport.setDiagnostic({
+      mode: 'finding',
+      tone: 'error',
+      redParts: ['Body', 'Door'],
+      amberParts: [],
+      probeParts: [],
+      xray: true,
+      contactMm: contactWorld.toArray(),
+      beaconLabel: '0.42 mm overlap',
+    })
+    // Small mating part stays compact solid red; large enclosing Body localizes red to the contact zone and X-rays the rest.
+    expect(doorShader.uniforms.rumiDiagRole.value).toBe(1)
+    expect(door.material.transparent).toBe(false)
+    expect(bodyShader.uniforms.rumiDiagRole.value).toBe(7)
+    expect(bodyShader.uniforms.rumiDiagXray.value).toBe(1)
+    expect(bodyShader.uniforms.rumiDiagRadius.value).toBeGreaterThanOrEqual(8)
+    expect(bodyShader.uniforms.rumiDiagRadius.value).toBeLessThanOrEqual(18)
+    expect(bodyShader.uniforms.rumiDiagHasOtherBox.value).toBe(1)
+    expect(body.material.transparent).toBe(true)
+    expect(body.material.depthWrite).toBe(false)
+    expect(body.renderOrder).toBe(2)
+
+    // Focus frames tightly around the small cap and contact point rather than zooming out to the giant 160 mm Body.
+    const camera = state.renderer.render.mock.calls.at(-1)[1]
+    viewport.focusDiagnostic()
+    const focusDistance = camera.position.distanceTo(state.controls.target)
+    expect(state.controls.target.distanceTo(contactWorld)).toBeLessThan(15)
+    expect(focusDistance).toBeLessThan(200)
+
+    // Toggling X-ray off keeps Body localized (role 7) with dimmed opaque surroundings instead of glass.
+    viewport.setDiagnostic({
+      mode: 'finding',
+      tone: 'error',
+      redParts: ['Body', 'Door'],
+      amberParts: [],
+      probeParts: [],
+      xray: false,
+      contactMm: contactWorld.toArray(),
+    })
+    expect(bodyShader.uniforms.rumiDiagRole.value).toBe(7)
+    expect(bodyShader.uniforms.rumiDiagXray.value).toBe(0)
+    expect(body.material.transparent).toBe(false)
+
+    // Non-localized multi-part geometry checks (localize: false, contactMm: null) never invent a fake pairwise hotspot.
+    viewport.setDiagnostic({
+      mode: 'finding',
+      tone: 'warn',
+      redParts: [],
+      amberParts: ['Body', 'Door'],
+      probeParts: [],
+      xray: true,
+      localize: false,
+      contactMm: null,
+    })
+    expect(bodyShader.uniforms.rumiDiagRole.value).toBe(2)
+    expect(bodyShader.uniforms.rumiDiagHasOtherBox.value).toBe(0)
+    expect(body.material.transparent).toBe(false)
+  } finally {
+    await viewport.dispose()
+  }
+})

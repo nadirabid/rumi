@@ -61,6 +61,10 @@ describe('classifyToolCall', () => {
     expect(classifyToolCall('bash', { command: '/app/runtime/cad/cad-python source/hinge_sweep.py' })).toBe('mechanics')
     expect(classifyToolCall('bash', { command: '/app/runtime/cad/cad-python source/map_regions.py' })).toBe('regions')
     expect(classifyToolCall('bash', { command: '/app/runtime/cad/cad-python source/nose_field_controls.py' })).toBe('controls')
+    // Quoted cad-python chained with a region-naming post-step must still classify as sculpt (not regions).
+    expect(classifyToolCall('bash', {
+      command: '"$HOME/Applications/Rumi.app/Contents/Resources/runtime/cad/cad-python" source/build_box_kart_cad.py > .rumi/build.log 2>&1 && python3 source/name_box_kart_regions.py "$(shasum -a 256 models/box_kart/model.usda)"',
+    })).toBe('sculpt')
     expect(classifyToolCall('bash', { command: 'ls -la models/ && pwd' })).toBeNull()
     expect(classifyToolCall('bash', { command: 'mkdir -p .rumi/tmp && cp a b' })).toBeNull()
     expect(classifyToolCall('cad_status', {})).toBeNull()

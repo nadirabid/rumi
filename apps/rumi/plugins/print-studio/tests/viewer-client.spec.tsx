@@ -18,14 +18,17 @@ const observeMotionAnchors = vi.hoisted(() => vi.fn(
   (_id: string, draw: (points: JointProjection[], width: number) => void, _onCanvasClick?: () => void) =>
     draw([{ x: 40, y: 48 }, null], 750),
 ))
-const viewport = vi.hoisted(() => ({ setActivity: vi.fn(), openPrintLayout: vi.fn(), closePrintLayout: vi.fn(), motionControls: vi.fn(), updateMotion: vi.fn(), modelParameters: vi.fn(() => ({ width: 12 })), regionResolution: vi.fn(), renderedHighlight: vi.fn(), captureCursor: vi.fn(), setCursorMode: vi.fn(), setHighlightVisible: vi.fn(), apply: vi.fn(), dispose: vi.fn(), create: vi.fn(), applyDesign: vi.fn(), thumbnail: vi.fn(() => 'data:image/png;base64,cG5n') }))
+const viewport = vi.hoisted(() => ({ setActivity: vi.fn(), setDiagnostic: vi.fn(), focusDiagnostic: vi.fn(), observeDiagnosticBeacon: vi.fn(() => () => {}), openPrintLayout: vi.fn(), closePrintLayout: vi.fn(), selectPrintPart: vi.fn(), motionControls: vi.fn(), updateMotion: vi.fn(), assemblyMetadata: vi.fn(() => null), modelParameters: vi.fn(() => ({ width: 12 })), regionResolution: vi.fn(), renderedHighlight: vi.fn(), captureCursor: vi.fn(), setCursorMode: vi.fn(), setHighlightVisible: vi.fn(), apply: vi.fn(), dispose: vi.fn(), create: vi.fn(), applyDesign: vi.fn(), thumbnail: vi.fn(() => 'data:image/png;base64,cG5n') }))
 vi.mock('../viewer/viewport/index.js', () => ({
   createViewport: (...args: unknown[]) => {
     viewport.create(...args)
     return {
-      setActivity: viewport.setActivity, closePrintLayout: viewport.closePrintLayout,
-      openPrintLayout: viewport.openPrintLayout, printLayoutState: () => ({ layout: null }),
+      setActivity: viewport.setActivity, setDiagnostic: viewport.setDiagnostic, focusDiagnostic: viewport.focusDiagnostic,
+      observeDiagnosticBeacon: viewport.observeDiagnosticBeacon,
+      closePrintLayout: viewport.closePrintLayout,
+      openPrintLayout: viewport.openPrintLayout, selectPrintPart: viewport.selectPrintPart, printLayoutState: () => ({ layout: null }),
       motionControls: viewport.motionControls, updateMotion: viewport.updateMotion,
+      assemblyMetadata: viewport.assemblyMetadata,
       observeMotionAnchors,
       motionUnit: () => 'degree',
       modelParameters: viewport.modelParameters, regionResolution: viewport.regionResolution, renderedHighlight: viewport.renderedHighlight,
@@ -55,7 +58,12 @@ beforeEach(() => {
   viewport.renderedHighlight.mockReset().mockReturnValue(null)
   viewport.openPrintLayout.mockReset()
   viewport.closePrintLayout.mockReset()
+  viewport.selectPrintPart.mockReset()
+  viewport.assemblyMetadata.mockReset().mockReturnValue(null)
   viewport.setActivity.mockReset()
+  viewport.setDiagnostic.mockReset()
+  viewport.focusDiagnostic.mockReset()
+  viewport.observeDiagnosticBeacon.mockReset().mockReturnValue(() => {})
   viewport.create.mockReset()
   viewport.apply.mockClear()
   viewport.dispose.mockReset()
@@ -804,4 +812,221 @@ it('acknowledges an explicit reload without a new source URL', async () => {
   expect(viewport.applyDesign.mock.calls.length).toBeGreaterThan(applications)
   const feedback = view.fetch.mock.calls.filter(([url]) => String(url).includes('/feedback?')).map(([, init]) => JSON.parse(String(init?.body)))
   expect(feedback.at(-1)).toMatchObject({ url: design.url, revision: 1, renderRequest: 'reload-request', loadStatus: 'ready', regionResolution })
+})
+
+it('shows an expandable Liquid Glass finding pill with X-ray defaults and streams live Bullet probes', async () => {
+  const path = 'models/kart/model.usda'
+  const report = {
+    status: 'needs_repair',
+    checks: [
+      {
+        code: 'excessive_penetration', count: 1, severity: 'error',
+        details: {
+          kind: 'movement', actual: { FrontSteering: -14.1 }, maxPenetrationMm: 0.51,
+          collision: { parts: ['SteeringAxle', 'SteeringHubCap'], positionMm: [3.5, -26.1, 54.7] },
+        },
+      },
+      {
+        code: 'unretained_part', connection: 'FrontSteering', count: 1, severity: 'error',
+        details: { maxPivotDriftMm: 2.01 },
+      },
+    ],
+  }
+  const base = {
+    ...scene([]),
+    selectedModel: path,
+    design: { url: '/kart/model.usda', contentHash: 'rev-1', revision: 1 },
+    validation: { error: null, models: [{ path, sourceHash: 'rev-1', status: 'needs_repair', report }] },
+  }
+  const view = fixture({ scene: base })
+  render(view.view('sidebar.right.pane.tab'))
+  await settle()
+
+  const pill = screen.getByTestId('diagnostic-pill')
+  expect(pill.textContent).toContain('SteeringAxle ↔ SteeringHubCap · 0.51 mm')
+  expect(pill.textContent).toContain('1/2')
+  expect(viewport.setDiagnostic).toHaveBeenLastCalledWith(expect.objectContaining({
+    mode: 'finding',
+    redParts: ['SteeringAxle', 'SteeringHubCap'],
+    xray: true,
+    pose: { FrontSteering: -14.1 },
+    contactMm: [3.5, -26.1, 54.7],
+  }))
+
+  // Click expands the Liquid Glass detail card with Focus, X-ray, Pose, cycling, and Hide controls.
+  fireEvent.click(pill)
+  expect(screen.getByTestId('diagnostic-card')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: en.diagFocus }))
+  expect(viewport.focusDiagnostic).toHaveBeenCalledOnce()
+
+  fireEvent.click(screen.getByRole('button', { name: en.diagXray }))
+  expect(viewport.setDiagnostic).toHaveBeenLastCalledWith(expect.objectContaining({ xray: false }))
+
+  fireEvent.click(screen.getByRole('button', { name: en.diagPose }))
+  expect(viewport.setDiagnostic).toHaveBeenLastCalledWith(expect.objectContaining({ pose: null }))
+
+  fireEvent.click(screen.getByRole('button', { name: en.diagNext }))
+  expect(viewport.setDiagnostic).toHaveBeenLastCalledWith(expect.objectContaining({ connection: 'FrontSteering', tone: 'warn' }))
+
+  fireEvent.click(screen.getByRole('button', { name: en.diagHide }))
+  expect(viewport.setDiagnostic).toHaveBeenLastCalledWith(null)
+
+  // Escape collapses the detail card back to the compact pill.
+  fireEvent.keyDown(document, { key: 'Escape' })
+  expect(screen.queryByTestId('diagnostic-card')).toBeNull()
+  expect(screen.getByTestId('diagnostic-pill').getAttribute('data-overlay-hidden')).toBe('true')
+
+  // Live Bullet telemetry updates the pill and viewport probe overlay while checking.
+  view.setScene({
+    ...base,
+    agentRunning: true,
+    workingModels: [path],
+    design: { url: '/kart/model.usda', contentHash: 'rev-2', revision: 2 },
+    validation: {
+      error: null,
+      models: [{
+        path, sourceHash: 'rev-2', status: 'checking', activeStage: 'mechanics',
+        liveProbe: { phase: 'movement', connection: 'FrontSteering', parts: ['Frame', 'SteeringAxle'], actual: { FrontSteering: -10 } },
+        previousReport: report,
+      }],
+    },
+  })
+  await settle(2000)
+  expect(screen.getByTestId('diagnostic-pill').textContent).toContain('Testing FrontSteering…')
+  expect(viewport.setDiagnostic).toHaveBeenLastCalledWith(expect.objectContaining({
+    mode: 'probe',
+    probeParts: ['Frame', 'SteeringAxle'],
+    connection: 'FrontSteering',
+  }))
+
+  // Multi-part geometry findings format as a part count list rather than a misleading A ↔ B collision pair.
+  const multiPartReport = {
+    status: 'needs_repair',
+    checks: [
+      {
+        code: 'invalid_brep_solid', count: 5, severity: 'error',
+        details: { parts: [{ part: 'Frame' }, { part: 'FrontKnuckleL' }, { part: 'FrontKnuckleR' }, { part: 'SteeringRack' }, { part: 'SteeringWheel' }] },
+      },
+    ],
+  }
+  view.setScene({
+    ...base,
+    agentRunning: false,
+    workingModels: [],
+    design: { url: '/kart/model.usda', contentHash: 'rev-3', revision: 3 },
+    validation: { error: null, models: [{ path, sourceHash: 'rev-3', status: 'needs_repair', report: multiPartReport }] },
+  })
+  await settle(2000)
+  const multiPill = screen.getByTestId('diagnostic-pill')
+  expect(multiPill.textContent).toContain('Frame (+4 more)')
+  expect(multiPill.textContent).not.toContain('↔')
+})
+
+it('highlights both coupled bodies in error red in assembled view and shows print-bed advisories only in print layout', async () => {
+  const path = 'models/kart/model.usda'
+  const design = { url: '/kart/model.usda', contentHash: 'rev-coupling', revision: 1 }
+  viewport.applyDesign.mockResolvedValue({ status: 'ok', dimensions: { x: 160, y: 170, z: 75 }, checks: [] })
+  viewport.assemblyMetadata.mockReturnValue({
+    root: 'Frame',
+    connections: [
+      { id: 'FrontSteering', parent: 'Frame', child: 'SteeringAxle', kind: 'revolute' },
+      { id: 'SteeringRackSlide', parent: 'Frame', child: 'SteeringRack', kind: 'prismatic' },
+    ],
+    couplings: [
+      { id: 'RackPinionDrive', kind: 'ratio', driver: 'FrontSteering', follower: 'SteeringRackSlide' },
+    ],
+  })
+  const report = {
+    status: 'needs_repair',
+    checks: [
+      { code: 'overhangs', count: 500, severity: 'warning', details: { parts: [{ part: 'Frame' }, { part: 'SteeringAxle' }] } },
+      { code: 'floating_islands', count: 10, severity: 'warning', details: { parts: [{ part: 'SteeringRack' }] } },
+      {
+        code: 'coupling_not_driven',
+        connection: 'SteeringRackSlide',
+        count: 1,
+        severity: 'error',
+        details: {
+          actual: { FrontSteering: -23.91, SteeringRackSlide: -2.21 },
+          coupling: {
+            id: 'RackPinionDrive', kind: 'ratio', driver: 'FrontSteering', follower: 'SteeringRackSlide',
+            expected: -4.38, actual: -2.21, error: 2.18,
+          },
+        },
+      },
+    ],
+  }
+  const view = fixture({
+    scene: {
+      ...scene([]),
+      selectedModel: path,
+      design,
+      validation: { error: null, models: [{ path, sourceHash: 'rev-coupling', status: 'needs_repair', report }] },
+    },
+  })
+  render(view.view('sidebar.right.pane.tab'))
+  await settle()
+
+  // Assembled view shows only the coupling error (no print-bed advisories inflating the count) with both parts in error red.
+  expect(viewport.observeDiagnosticBeacon).toHaveBeenCalled()
+  const pill = screen.getByTestId('diagnostic-pill')
+  expect(pill.textContent).toBe('SteeringAxle ↔ SteeringRack · -2.21 / -4.38 mm')
+  expect(pill.getAttribute('data-tone')).toBe('error')
+  expect(viewport.setDiagnostic).toHaveBeenLastCalledWith(expect.objectContaining({
+    mode: 'finding',
+    tone: 'error',
+    role: 'collision',
+    redParts: ['SteeringAxle', 'SteeringRack'],
+    amberParts: [],
+    localize: false,
+    beaconLabel: '-2.21 / -4.38 mm',
+  }))
+
+  fireEvent.click(pill)
+  const card = screen.getByTestId('diagnostic-card')
+  expect(card.textContent).toContain(en.diagCouplingTitle)
+  expect(card.textContent).toContain('-23.91°')
+  expect(card.textContent).toContain('-2.21 mm')
+  expect(card.textContent).toContain('-4.38 mm')
+
+  // Switching to disassembled print layout shows only print-plate advisories in the top-end glass pill.
+  const onPrintLayout = viewport.create.mock.calls.at(-1)?.[4] as ((state: Record<string, unknown>) => void) | undefined
+  expect(typeof onPrintLayout).toBe('function')
+  const layout = {
+    version: 1,
+    identity: printLayoutIdentity(design, { x: 256, y: 256, z: 256 }),
+    volume: { x: 256, y: 256, z: 256 },
+    gap: 6,
+    parts: [
+      { id: 'Frame', plate: 0, rotation: [0, 0, 0], position: [0, 0] },
+      { id: 'SteeringAxle', plate: 0, rotation: [0, 0, 0], position: [40, 0] },
+      { id: 'SteeringRack', plate: 0, rotation: [0, 0, 0], position: [80, 0] },
+    ],
+  }
+  act(() => {
+    onPrintLayout!({
+      active: true,
+      manufacturingMode: 'separate',
+      layout,
+      plate: 0,
+      selected: 'SteeringRack',
+      parts: layout.parts.map(item => ({ id: item.id, name: item.id })),
+      issues: [],
+      canUndo: false,
+    })
+  })
+  await settle()
+
+  const printPill = screen.getByTestId('diagnostic-pill')
+  expect(printPill.closest('.pv-diagnostic-host')?.getAttribute('data-placement')).toBe('top-end')
+  expect(printPill.getAttribute('data-tone')).toBe('warn')
+  expect(printPill.textContent).toContain('Overhangs · Frame (+1 more)')
+  expect(printPill.textContent).toContain('1/2')
+  expect(viewport.setDiagnostic).toHaveBeenLastCalledWith(null)
+
+  fireEvent.click(printPill)
+  expect(screen.queryByRole('button', { name: en.diagXray })).toBeNull()
+  expect(screen.queryByRole('button', { name: en.diagPose })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: en.diagSelectPart }))
+  expect(viewport.selectPrintPart).toHaveBeenCalledWith('Frame')
 })

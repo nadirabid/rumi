@@ -32,6 +32,7 @@ import { createPrintController } from './print-controller.js'
 import { createShapeController } from './shape-controller.js'
 import { buildRibbonPieceGroup } from '../ribbon/geometry.js'
 import { VIEWER_PALETTE } from '../palette.js'
+import { resolveFindingParts } from '../diagnostics-overlay.js'
 import { createRibbonMountVisuals } from './ribbon-mounts.js'
 import { extractMountingSurfaces } from './mounting-surfaces.js'
 
@@ -76,6 +77,8 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
   const poses = new Map()
   let highlightOverlay = null, highlightId = null, highlightVisible = true
   let surfaceOverlay = null, surfaceMaterial = null
+  let diagnosticSpec = null, diagnosticResolved = null, diagnosticPoseValues = null
+  let diagnosticGhost = null, diagnosticGhostMaterial = null, diagnosticBeaconOverlay = null
   let ribbonGhost = null, ribbonGhostMirror = null, ribbonMount = null
   let ribbonMountsList = [], ribbonSelectedMountId = null
   let ribbonMountLabelOverlay = null, ribbonMountHandlers = null, pendingRibbonClick = false
@@ -113,26 +116,29 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
   let markerRadius = 0.15
 
   function clearMotion() { if (motionPreview) clearHighlight(); motionPreview?.dispose(); motionPreview = null }
+  function activeMotionValues() { return diagnosticPoseValues ?? motion?.values ?? null }
   function showMotion() {
     if (!motion || !design || shapeController.active || printController.active) return
-    if (Object.entries(motion.values).every(([key, value]) => design.parameters[key] === value)) { clearMotion(); return }
+    const values = activeMotionValues()
+    if (!values || Object.entries(values).every(([key, value]) => design.parameters[key] === value)) { clearMotion(); return }
     if (!motionPreview) {
       clearHighlight()
       motionPreview = design.createMotionPreview(designRoot)
     }
-    motionPreview.update(motion.values)
+    motionPreview.update(values)
     if (surfaceOverlay) surfaceOverlay.matrixWorldNeedsUpdate = true
   }
 
   function drawMotionOverlay() {
     if (!motionOverlay || motionOverlay.id !== designUrl || !motion || !design || shapeController.active || printController.active) return
     const owner = motionPreview ?? design
-    const posed = motionProjection.owner !== owner || motionProjection.values !== motion.values ||
+    const currentValues = activeMotionValues()
+    const posed = motionProjection.owner !== owner || motionProjection.values !== currentValues ||
       !motionProjection.placement.equals(designRoot.matrixWorld)
     if (posed || !motionProjection.camera.equals(camera.matrixWorldInverse) || !motionProjection.projection.equals(camera.projectionMatrix)) {
       if (posed) owner.motionOcclusion.update()
       motionProjection.owner = owner
-      motionProjection.values = motion.values
+      motionProjection.values = currentValues
       motionProjection.camera.copy(camera.matrixWorldInverse)
       motionProjection.projection.copy(camera.projectionMatrix)
       motionProjection.placement.copy(designRoot.matrixWorld)
@@ -268,6 +274,212 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     ribbonMountLabelOverlay.draw(ready ? (ribbonMountVisuals?.projectedHoverLabel() ?? null) : null)
   }
 
+  function clearDiagnosticGhost() {
+    if (diagnosticGhost) {
+      diagnosticGhost.removeFromParent()
+      diagnosticGhost = null
+    }
+    if (diagnosticGhostMaterial) {
+      diagnosticGhostMaterial.dispose()
+      diagnosticGhostMaterial = null
+    }
+  }
+
+  function resolveDiagnosticPose(spec) {
+    if (!spec?.pose || !motion || !design) return null
+    const connections = design.robot?.assembly?.connections ?? []
+    const next = { ...motion.values }
+    let matched = false
+    for (const [connId, delta] of Object.entries(spec.pose)) {
+      if (!Number.isFinite(delta)) continue
+      const conn = connections.find(item => item.id === connId)
+      const boundKey = design.jointControlKeys?.[connId]
+      const key = boundKey && Object.hasOwn(next, boundKey)
+        ? boundKey
+        : (conn?.control && Object.hasOwn(next, conn.control)
+            ? conn.control
+            : (Object.hasOwn(next, connId) ? connId : null))
+      if (!key) continue
+      const origin = design.parameters?.[key] ?? 0
+      next[key] = origin + delta
+      matched = true
+    }
+    return matched ? controlValues(motion, next) : null
+  }
+
+  function partOverlapWorldCenter(rootNode, partNames) {
+    if (!rootNode || partNames.length < 2) return null
+    const boxes = new Map()
+    const wanted = new Set(partNames)
+    rootNode.traverse(node => {
+      if (!node.isMesh || !wanted.has(node.name)) return
+      const box = new THREE.Box3().setFromObject(node)
+      if (box.isEmpty()) return
+      const existing = boxes.get(node.name)
+      if (existing) existing.union(box)
+      else boxes.set(node.name, box)
+    })
+    const boxA = boxes.get(partNames[0])
+    const boxB = boxes.get(partNames[1])
+    if (!boxA || !boxB) return null
+    const center = new THREE.Vector3()
+    for (const axis of ['x', 'y', 'z']) {
+      const lo = Math.max(boxA.min[axis], boxB.min[axis])
+      const hi = Math.min(boxA.max[axis], boxB.max[axis])
+      if (lo <= hi) center[axis] = (lo + hi) * 0.5
+      else center[axis] = boxA.max[axis] < boxB.min[axis]
+        ? (boxA.max[axis] + boxB.min[axis]) * 0.5
+        : (boxB.max[axis] + boxA.min[axis]) * 0.5
+    }
+    return center
+  }
+
+  function resolveDiagnostic() {
+    if (!diagnosticSpec || !design || printController.active || shapeController.active) return null
+    designRoot.updateWorldMatrix(true, true)
+    const invDesign = designRoot.matrixWorld.clone().invert()
+    const assembly = design.robot?.assembly ?? null
+    const connections = assembly?.connections ?? []
+    const conn = diagnosticSpec.connection ? connections.find(item => item.id === diagnosticSpec.connection) : null
+    const redParts = new Set(diagnosticSpec.redParts ?? [])
+    const amberParts = new Set(diagnosticSpec.amberParts ?? [])
+    const probeParts = new Set(diagnosticSpec.probeParts ?? [])
+    if (redParts.size === 0 && amberParts.size === 0 && probeParts.size === 0) {
+      if (diagnosticSpec.mode === 'probe' && conn) {
+        if (conn.parent) probeParts.add(conn.parent)
+        if (conn.child) probeParts.add(conn.child)
+      } else {
+        const resolvedParts = resolveFindingParts(
+          diagnosticSpec.finding ?? {
+            code: diagnosticSpec.coupling ? 'coupling_not_driven' : null,
+            connection: diagnosticSpec.connection,
+            coupling: diagnosticSpec.coupling,
+            parts: [],
+          },
+          assembly,
+        )
+        const targetSet = diagnosticSpec.role === 'collision' || diagnosticSpec.tone === 'error'
+          ? redParts
+          : amberParts
+        for (const name of resolvedParts) targetSet.add(name)
+        if (targetSet.size === 0 && conn?.child) targetSet.add(conn.child)
+      }
+    }
+    let contactLocalMm = null
+    let contactWorldMm = null
+    if (Array.isArray(diagnosticSpec.contactMm) && diagnosticSpec.contactMm.length === 3) {
+      contactWorldMm = new THREE.Vector3(...diagnosticSpec.contactMm)
+      contactLocalMm = contactWorldMm.clone().applyMatrix4(invDesign).toArray()
+    } else if (diagnosticSpec.coupling) {
+      const declared = (assembly?.couplings ?? []).find(item => (
+        (diagnosticSpec.coupling.id && item.id === diagnosticSpec.coupling.id)
+        || (diagnosticSpec.coupling.driver && item.driver === diagnosticSpec.coupling.driver
+          && item.follower === (diagnosticSpec.coupling.follower ?? diagnosticSpec.connection))
+      ))
+      if (Array.isArray(declared?.anchor) && declared.anchor.length === 3) {
+        contactLocalMm = [...declared.anchor]
+        contactWorldMm = new THREE.Vector3(...declared.anchor).applyMatrix4(designRoot.matrixWorld)
+      } else {
+        const involved = [...redParts, ...amberParts]
+        const overlapWorld = partOverlapWorldCenter(motionPreview?.root ?? design.root, involved)
+        if (overlapWorld) {
+          contactWorldMm = overlapWorld
+          contactLocalMm = overlapWorld.clone().applyMatrix4(invDesign).toArray()
+        }
+      }
+    }
+    if (!contactLocalMm && Array.isArray(conn?.pivot) && conn.pivot.length === 3) {
+      contactLocalMm = [...conn.pivot]
+      contactWorldMm = new THREE.Vector3(...conn.pivot).applyMatrix4(designRoot.matrixWorld)
+    }
+    const disassembly = diagnosticSpec.disassembly?.part ? diagnosticSpec.disassembly : null
+    const hasOffset = Boolean(disassembly?.offsetMm && disassembly.offsetMm.some(value => Math.abs(value) > 0.01))
+    const hasDegrees = Boolean(disassembly && Number.isFinite(disassembly.degrees) && Math.abs(disassembly.degrees) > 0.1)
+    const fadePart = disassembly && (hasOffset || hasDegrees) ? disassembly.part : null
+    let fadeOffsetLocalMm = null
+    if (fadePart && Array.isArray(disassembly?.offsetMm) && disassembly.offsetMm.length === 3) {
+      const originLocal = new THREE.Vector3(0, 0, 0).applyMatrix4(invDesign)
+      fadeOffsetLocalMm = new THREE.Vector3(...disassembly.offsetMm).applyMatrix4(invDesign).sub(originLocal).toArray()
+    }
+    return {
+      mode: diagnosticSpec.mode,
+      tone: diagnosticSpec.tone ?? 'error',
+      beaconLabel: diagnosticSpec.beaconLabel ?? null,
+      redParts,
+      amberParts,
+      probeParts,
+      dimRest: diagnosticSpec.xray === false ? 'dim' : 'xray',
+      localize: diagnosticSpec.localize !== false,
+      repairing: diagnosticSpec.mode === 'repair',
+      contactLocalMm,
+      contactWorldMm,
+      disassembly: fadePart ? disassembly : null,
+      fadePart,
+      fadeOffsetLocalMm,
+    }
+  }
+
+  function syncDiagnosticGhost() {
+    clearDiagnosticGhost()
+    if (!diagnosticResolved?.disassembly || !design || printController.active || shapeController.active) return
+    const { part, offsetMm } = diagnosticResolved.disassembly
+    const activeRoot = motionPreview?.root ?? design.root
+    let sourceNode = null
+    activeRoot.traverse(node => { if (!sourceNode && node.isMesh && node.name === part) sourceNode = node })
+    if (!sourceNode?.geometry) return
+    designRoot.updateWorldMatrix(true, true)
+    const invDesign = designRoot.matrixWorld.clone().invert()
+    const localMat = invDesign.clone().multiply(sourceNode.matrixWorld)
+    const deltaMat = new THREE.Matrix4()
+    if (Array.isArray(offsetMm) && offsetMm.length === 3) {
+      const originLocal = new THREE.Vector3(0, 0, 0).applyMatrix4(invDesign)
+      const shiftedLocal = new THREE.Vector3(...offsetMm).applyMatrix4(invDesign).sub(originLocal)
+      deltaMat.makeTranslation(shiftedLocal.x, shiftedLocal.y, shiftedLocal.z)
+    }
+    diagnosticGhostMaterial = new THREE.MeshStandardMaterial({
+      color: diagnosticResolved.mode === 'probe' ? VIEWER_PALETTE.agent : VIEWER_PALETTE.blocked,
+      transparent: true,
+      opacity: 0.62,
+      roughness: 0.45,
+      metalness: 0.05,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    })
+    diagnosticGhost = new THREE.Mesh(sourceNode.geometry, diagnosticGhostMaterial)
+    diagnosticGhost.name = 'Rumi diagnostic disassembly ghost'
+    diagnosticGhost.matrixAutoUpdate = false
+    diagnosticGhost.matrix.copy(deltaMat).multiply(localMat)
+    diagnosticGhost.renderOrder = 3
+    diagnosticGhost.visible = highlightVisible
+    designRoot.add(diagnosticGhost)
+    diagnosticGhost.updateMatrixWorld(true)
+  }
+
+  function syncDiagnosticVisuals() {
+    diagnosticResolved = resolveDiagnostic()
+    highlightOverlay?.setDiagnostic?.(diagnosticResolved)
+    highlightOverlay?.setDiagnosticSuppressed?.(!highlightVisible || printController.active || shapeController.active)
+    syncDiagnosticGhost()
+  }
+
+  function drawDiagnosticBeacon() {
+    if (!diagnosticBeaconOverlay) return
+    const ready = Boolean(diagnosticResolved?.contactWorldMm)
+      && !printController.active && !shapeController.active && highlightVisible
+    if (!ready) {
+      diagnosticBeaconOverlay.draw(null)
+      return
+    }
+    projected.copy(diagnosticResolved.contactWorldMm).project(camera)
+    const visible = Math.abs(projected.x) <= 1 && Math.abs(projected.y) <= 1 && Math.abs(projected.z) <= 1
+    diagnosticBeaconOverlay.draw(visible ? {
+      x: (projected.x + 1) * 50,
+      y: (1 - projected.y) * 50,
+      tone: diagnosticResolved.tone,
+      label: diagnosticResolved.beaconLabel,
+    } : null)
+  }
+
   const render = () => {
     if (closed) return
     if (motionFrame !== null) { cancelAnimationFrame(motionFrame); motionFrame = null }
@@ -276,6 +488,7 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     renderer.render(scene, camera)
     drawMotionOverlay()
     drawRibbonMountLabel()
+    drawDiagnosticBeacon()
     const highlight = marker && surfaceOverlay.visible ? marker.hit ?? (regionFocused ? marker.anchor : null) : null
     const named = namedAgent?.entry.region
     const namedFocus = namedAgent?.root.visible && regionFocused ? {
@@ -762,6 +975,8 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
   }
   function showOverlay(visible) {
     highlightOverlay?.setVisible(visible)
+    highlightOverlay?.setDiagnosticSuppressed?.(!visible || printController.active || shapeController.active)
+    if (diagnosticGhost) diagnosticGhost.visible = visible && !printController.active && !shapeController.active
     if (surfaceOverlay) surfaceOverlay.visible = visible && !printController.active
     if (namedAgent) namedAgent.root.visible = visible && !printController.active && !shapeController.active
     ribbonMountVisuals?.setVisible(visible && !printController.active && !shapeController.active && Boolean(ribbonGhost))
@@ -775,6 +990,7 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
   }
 
   function clearHighlight() {
+    clearDiagnosticGhost()
     clearSurfaceOverlay()
     namedAgent?.dispose(); namedAgent = null
     if (highlightOverlay) highlightOverlay.dispose()
@@ -840,6 +1056,7 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     }
     if (highlightOverlay) highlightOverlay.update(highlight?.blobs ? highlight : { blobs: [] })
     else highlightOverlay = createHighlight(motionPreview?.root ?? design.root, highlight?.blobs ? highlight : { blobs: [] }, hover, activity.uniform, editPicker.active)
+    syncDiagnosticVisuals()
     showOverlay(highlightVisible)
     highlightId = highlight?.regionId && !namedAgent ? null : highlight?.id ?? null
   }
@@ -938,9 +1155,86 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
       if (mode !== 'idle') printController.cancelDrag()
       activity.setMode(mode)
     },
+    /** Apply or clear the grounded 3D diagnostic overlay (violating bodies, X-ray, pose, removal ghost). */
+    setDiagnostic(spec) {
+      diagnosticSpec = spec ?? null
+      const nextPose = resolveDiagnosticPose(diagnosticSpec)
+      const poseChanged = JSON.stringify(diagnosticPoseValues) !== JSON.stringify(nextPose)
+      diagnosticPoseValues = nextPose
+      if (poseChanged) {
+        showMotion()
+        syncHighlight()
+      }
+      syncDiagnosticVisuals()
+      render()
+    },
+    /** Subscribe to the projected viewport coordinates of the active diagnostic contact beacon. */
+    observeDiagnosticBeacon(draw) {
+      const subscription = { draw }
+      diagnosticBeaconOverlay = subscription
+      drawDiagnosticBeacon()
+      return () => {
+        if (diagnosticBeaconOverlay === subscription) diagnosticBeaconOverlay = null
+      }
+    },
+    /** Frame the camera on the localized contact region (or compact target bodies) without locking orbit controls. */
+    focusDiagnostic() {
+      if (closed || !design || !diagnosticResolved) return
+      const activeRoot = motionPreview?.root ?? design.root
+      const targetNames = new Set([
+        ...diagnosticResolved.redParts,
+        ...diagnosticResolved.amberParts,
+        ...diagnosticResolved.probeParts,
+        ...(diagnosticResolved.fadePart ? [diagnosticResolved.fadePart] : []),
+      ])
+      const targetBoxes = []
+      const size = new THREE.Vector3()
+      activeRoot.updateWorldMatrix(true, true)
+      activeRoot.traverse(node => {
+        if (!node.isMesh || !targetNames.has(node.name)) return
+        const box = new THREE.Box3().setFromObject(node)
+        if (!box.isEmpty()) targetBoxes.push({ box, diag: box.getSize(size).length() })
+      })
+      const bounds = new THREE.Box3()
+      if (diagnosticResolved.contactWorldMm) {
+        const smallestDiag = targetBoxes.reduce((min, item) => Math.min(min, item.diag), Infinity)
+        const focusRadius = Number.isFinite(smallestDiag)
+          ? THREE.MathUtils.clamp(smallestDiag * 0.75, 14, 34)
+          : 20
+        const pad = new THREE.Vector3(focusRadius, focusRadius, focusRadius)
+        bounds.set(
+          diagnosticResolved.contactWorldMm.clone().sub(pad),
+          diagnosticResolved.contactWorldMm.clone().add(pad),
+        )
+        // Include compact mating parts, but skip huge enclosing bodies (like a frame) that would zoom out too far.
+        for (const item of targetBoxes) {
+          if (item.diag <= focusRadius * 2.4) bounds.union(item.box)
+        }
+        if (diagnosticGhost?.visible) {
+          const ghostBox = new THREE.Box3().setFromObject(diagnosticGhost)
+          if (!ghostBox.isEmpty() && ghostBox.getSize(size).length() <= focusRadius * 2.4) bounds.union(ghostBox)
+        }
+      } else {
+        for (const item of targetBoxes) bounds.union(item.box)
+        if (diagnosticGhost?.visible) bounds.expandByObject(diagnosticGhost)
+      }
+      if (bounds.isEmpty()) return
+      const sphere = bounds.getBoundingSphere(new THREE.Sphere())
+      const radius = Math.max(sphere.radius, 12)
+      const vertical = camera.fov * Math.PI / 180
+      const horizontal = 2 * Math.atan(Math.tan(vertical / 2) * camera.aspect)
+      const distance = radius / Math.sin(Math.min(vertical, horizontal) / 2) * 1.45
+      const dir = camera.position.clone().sub(controls.target)
+      if (dir.lengthSq() < 1e-4) dir.set(1, -1, 0.8)
+      dir.setLength(distance)
+      camera.position.copy(sphere.center).add(dir)
+      controls.target.copy(sphere.center)
+      controls.update()
+      render()
+    },
     /** Enter a print-only preview; an absent saved layout creates deterministic placement. */
     openPrintLayout: (saved, options) => printController.open(saved, options),
-    closePrintLayout() { printController.clear(); showMotion(); syncHighlight(); render() },
+    closePrintLayout() { printController.clear(); showMotion(); syncHighlight(); syncDiagnosticVisuals(); render() },
     printLayoutState: printController.snapshot,
     selectPrintPart: printController.selectPart,
     selectPrintPlate: printController.selectPlate,
@@ -950,6 +1244,30 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     exportPrintPlate: printController.exportPlate,
     /** Effective parameters of the successfully loaded model, including defaults. */
     modelParameters() { return { ...design?.parameters } },
+    /** Lightweight assembly connection and coupling metadata for diagnostic summaries. */
+    assemblyMetadata() {
+      const assembly = design?.robot?.assembly
+      if (!assembly) return null
+      return {
+        root: assembly.root,
+        connections: (assembly.connections ?? []).map(item => ({
+          id: item.id,
+          parent: item.parent,
+          child: item.child,
+          kind: item.kind,
+        })),
+        couplings: (assembly.couplings ?? []).map(item => ({
+          id: item.id,
+          kind: item.kind,
+          driver: item.driver,
+          follower: item.follower,
+          ...(item.pinPart ? { pinPart: item.pinPart } : {}),
+          ...(item.slotPart ? { slotPart: item.slotPart } : {}),
+          ...(item.partA ? { partA: item.partA } : {}),
+          ...(item.partB ? { partB: item.partB } : {}),
+        })),
+      }
+    },
     /** Movement is a local pose; it never changes saved parameters or validation inputs. */
     motionControls() { return motion ? { ...motion, id: designUrl } : null },
     /**
@@ -974,14 +1292,16 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     updateMotion(values, { id = designUrl, deferDraw = false } = {}) {
       if (activity.mode !== 'idle' || id !== designUrl || !motion || shapeController.active || printController.active) return false
       const next = controlValues(motion, values), previous = motion.values
+      const previousDiagnosticPose = diagnosticPoseValues
       const currentPins = hover.pins()
       const savedPins = currentPins.map(pin => ({
         pin,
         saved: pin?.object && (motionPreview?.savedHit(pin.object, pin.point)
           ?? { node: pin.object, point: designRoot.worldToLocal(pin.point.clone()) }),
       }))
+      diagnosticPoseValues = null
       motion.values = next
-      try { showMotion() } catch (error) { motion.values = previous; throw error }
+      try { showMotion() } catch (error) { motion.values = previous; diagnosticPoseValues = previousDiagnosticPose; throw error }
       poses.delete(designSpec.path); poses.set(designSpec.path, { values: { ...next }, identity: design.poseIdentity ?? null })
       if (poses.size > 32) poses.delete(poses.keys().next().value)
       const nextPins = savedPins.map(({ pin, saved }) => {
@@ -1303,11 +1623,25 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
     /** Capture a studio-lit 1440 × 960 PNG using the loaded geometry and restore the interactive viewport. */
     thumbnail() {
       if (closed || shapeController.active || printController.active || (objects.size === 0 && !design)) return null
-      const bounds = previewBounds()
-      if (bounds.isEmpty()) return null
-      return captureCoverThumbnail({
-        bounds, scene, renderer, light, activity, hover, volumeNodes, namedCursor, showOverlay, highlightVisible, render,
-      })
+      const savedDiagPose = diagnosticPoseValues
+      if (savedDiagPose) {
+        diagnosticPoseValues = null
+        showMotion()
+      }
+      try {
+        const bounds = previewBounds()
+        if (bounds.isEmpty()) return null
+        return captureCoverThumbnail({
+          bounds, scene, renderer, light, activity, hover, volumeNodes, namedCursor, showOverlay, highlightVisible, render,
+        })
+      } finally {
+        if (savedDiagPose) {
+          diagnosticPoseValues = savedDiagPose
+          showMotion()
+          syncHighlight()
+          render()
+        }
+      }
     },
     async applyDesign(spec, volume) {
       if (closed) return null
@@ -1323,6 +1657,7 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
       if (mapChanged && hover.mode.value === 4) hover.clear()
       if (!spec) {
         generation++
+        diagnosticPoseValues = null
         shapeController.clear(); clearMotion(); clearHighlight()
         if (design) { designRoot.remove(design.root); shapeController.clear(); disposeDesign(design) }
         measurement = null; design = null; motion = null; designUrl = null; requestedUrl = null; requestedRenderRequest = null
@@ -1352,6 +1687,7 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
           } catch (error) { if (next) { next.disposeMotion?.(); disposeModel(next.root) } release(); throw error }
           if (closed || request !== generation) { disposeDesign(next); return null }
           // Validate placement before replacing the last successful design.
+          diagnosticPoseValues = null
           shapeController.clear(); clearMotion(); clearHighlight()
           if (design) {
             hover.clear()
@@ -1361,6 +1697,8 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
           motion = next.motion ?? null
           designUrl = spec.url
           designRoot.add(next.root)
+          diagnosticPoseValues = resolveDiagnosticPose(diagnosticSpec)
+          if (diagnosticPoseValues) showMotion()
           return placeDesign()
         } catch (error) {
           if (closed || request !== generation) return null
@@ -1436,6 +1774,11 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
       if (motionFrame !== null) cancelAnimationFrame(motionFrame)
       motionOverlay = null
       motionProjection.owner = null
+      diagnosticBeaconOverlay = null
+      diagnosticSpec = null
+      diagnosticResolved = null
+      diagnosticPoseValues = null
+      clearDiagnosticGhost()
       ribbonMountLabelOverlay = null
       ribbonMountHandlers = null
       ribbonMountsList = []

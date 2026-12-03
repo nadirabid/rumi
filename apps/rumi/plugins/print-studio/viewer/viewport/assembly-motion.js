@@ -99,6 +99,7 @@ export function robotMotion(metadata, nodes, root, nodeIndices, labels, presenta
   const meshMasses = new WeakMap()
   return {
     parameters, motionDefinitions: definitions, poseIdentity: JSON.stringify(assembly),
+    jointControlKeys: Object.fromEntries([...bindings].map(([id, binding]) => [id, binding.key])),
     ...(solver ? { disposeMotion: () => solver.dispose() } : {}),
     motionUnit: key => anchors.get(key)?.kind === 'revolute' ? 'degree' : 'millimeter',
     motionAnchor: (index, target) => target.copy(controlAnchors[index].pivot),

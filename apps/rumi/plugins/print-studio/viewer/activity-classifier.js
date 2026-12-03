@@ -131,24 +131,31 @@ export function classifyShellCommand({ name, args }) {
     || /--background[\s\S]*--python/i.test(cmd)
 
   if (runsCad) {
-    const scriptMatch = cmd.match(/--python\s+["']?([^\s"']+)/)
-      ?? cmd.match(/(?:cad-python|python3?|blender)\s+(?:-[^\s]+\s+)*["']?([^\s"']+\.py)\b/i)
+    // Prefer the primary CAD script before any chained post-processing commands (e.g. `cad-python build.py && python3 name_regions.py`).
+    const primarySegment = cmd.split(/\s*(?:&&|;)\s*/).find(segment =>
+      /(?:cad-python|dev-cad\/bin\/python|tools\/cad\/bin\/python|blender|\$(?:cad|py|bl))\b/i.test(segment)
+      || /--background[\s\S]*--python/i.test(segment),
+    ) ?? cmd
+    const primaryLow = primarySegment.toLowerCase()
+    const scriptMatch = primarySegment.match(/--python\s+["']?([^\s"']+)/)
+      ?? primarySegment.match(/(?:cad-python|python3?|blender)["']?\s+(?:-[^\s]+\s+)*["']?([^\s"']+\.py)\b/i)
+      ?? cmd.match(/(?:cad-python|python3?|blender)["']?\s+(?:-[^\s]+\s+)*["']?([^\s"']+\.py)\b/i)
     const scriptName = scriptMatch ? basenameOf(scriptMatch[1].toLowerCase()) : ''
     if (/render|view|preview|snap|angle|ortho|sheet|photo|camera/.test(scriptName)
-      || /bpy\.ops\.render\.render/.test(low)) return 'look'
+      || /bpy\.ops\.render\.render/.test(primaryLow)) return 'look'
     if (/region|label|audit|surface|segment/.test(scriptName)
-      || (/regions\.json/.test(low) && !/\.publish\b/.test(low))) return 'regions'
+      || (/regions\.json/.test(primaryLow) && !/\.publish\b/.test(primaryLow))) return 'regions'
     if (/collision|clearance|intersect|overlap|gap|bvh/.test(scriptName)
-      || (/bvhtree|brepextrema/.test(low) && /overlap|dist/.test(low) && !/save_as_mainfile|\.publish\b/.test(low))) return 'collision'
+      || (/bvhtree|brepextrema/.test(primaryLow) && /overlap|dist/.test(primaryLow) && !/save_as_mainfile|\.publish\b/.test(primaryLow))) return 'collision'
     if (/validate|fdm|print3d|overhang|wall|manifold/.test(scriptName)
       && !/build|make|gen|edit|fix|update/.test(scriptName)) return 'fdm'
     if (/mech|joint_test|hinge_test|wheel_test|sweep|kinemat|motion/.test(scriptName)) return 'mechanics'
     if (/field|control|deform|shape/.test(scriptName)) return 'controls'
-    if (/--python-expr|-c\s|<<\s*['"]?(?:py|eof)/i.test(cmd)) {
-      if (/render\.render|filepath.*\.png/.test(low)) return 'look'
-      if (/bvhtree|brepextrema|overlap|clearance|collision|intersect/.test(low) && !/save_as_mainfile|\.publish\b/.test(low)) return 'collision'
-      if (/overhang|wall_thick|manifold|validate\.py|print3d/.test(low) && !/save_as_mainfile|\.publish\b/.test(low)) return 'fdm'
-      if (/regions\.json|region_map/.test(low) && !/save_as_mainfile|\.publish\b/.test(low)) return 'regions'
+    if (/--python-expr|-c\s|<<\s*['"]?(?:py|eof)/i.test(primarySegment)) {
+      if (/render\.render|filepath.*\.png/.test(primaryLow)) return 'look'
+      if (/bvhtree|brepextrema|overlap|clearance|collision|intersect/.test(primaryLow) && !/save_as_mainfile|\.publish\b/.test(primaryLow)) return 'collision'
+      if (/overhang|wall_thick|manifold|validate\.py|print3d/.test(primaryLow) && !/save_as_mainfile|\.publish\b/.test(primaryLow)) return 'fdm'
+      if (/regions\.json|region_map/.test(primaryLow) && !/save_as_mainfile|\.publish\b/.test(primaryLow)) return 'regions'
     }
     return 'sculpt'
   }

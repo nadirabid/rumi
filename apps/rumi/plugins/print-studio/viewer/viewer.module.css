@@ -131,7 +131,9 @@ body[data-ds-dark-theme] .rumi-print-viewer {
 .rumi-print-viewer .pv-cursor-controls,
 .rumi-print-viewer .rumi-region-glass,
 .rumi-print-viewer .av-glass,
-.rumi-print-viewer .pv-ribbon-glass {
+.rumi-print-viewer .pv-ribbon-glass,
+.rumi-print-viewer .pv-diagnostic-pill,
+.rumi-print-viewer .pv-diagnostic-card {
   position: relative;
   border: 0;
   backdrop-filter: var(--pv-lg-blur);
@@ -143,7 +145,9 @@ body[data-ds-dark-theme] .rumi-print-viewer {
 .rumi-print-viewer .pv-cursor-controls::before,
 .rumi-print-viewer .rumi-region-glass::before,
 .rumi-print-viewer .av-glass::before,
-.rumi-print-viewer .pv-ribbon-glass::before {
+.rumi-print-viewer .pv-ribbon-glass::before,
+.rumi-print-viewer .pv-diagnostic-pill::before,
+.rumi-print-viewer .pv-diagnostic-card::before {
   content: '';
   position: absolute;
   inset: 0;
@@ -1112,3 +1116,230 @@ body[data-ds-dark-theme] .rumi-print-viewer .pv-ribbon-card:hover {
     var(--pv-lg-inner);
 }
 .rumi-print-viewer .pv-mount-pill[hidden] { display: none; }
+
+/* Grounded diagnostic Liquid Glass pill, expanded detail card, and 3D contact beacon. */
+.rumi-print-viewer .pv-diagnostic-host {
+  position: absolute;
+  inset-inline-end: 12px;
+  bottom: 12px;
+  z-index: 4;
+  max-width: calc(100% - 140px);
+  pointer-events: none;
+}
+.rumi-print-viewer .pv-diagnostic-host[data-placement='top-end'] {
+  top: 48px;
+  bottom: auto;
+}
+.rumi-print-viewer .pv-diagnostic-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  corner-shape: round;
+  color: var(--dsw-alias-label-primary);
+  background: var(--pv-lg-bg);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  cursor: pointer;
+  pointer-events: auto;
+  box-sizing: border-box;
+  transition: background-color 140ms ease, box-shadow 140ms ease, opacity 140ms ease;
+}
+.rumi-print-viewer .pv-diagnostic-pill[data-overlay-hidden='true'] {
+  color: var(--dsw-alias-label-secondary);
+  background: var(--pv-lg-bg-clear);
+}
+.rumi-print-viewer .pv-diagnostic-pill:hover {
+  background: var(--dsw-alias-bg-layer-2);
+}
+.rumi-print-viewer .pv-diagnostic-pill:focus-visible,
+.rumi-print-viewer .pv-diagnostic-card button:focus-visible {
+  outline: 2px solid var(--pv-lg-accent);
+  outline-offset: 2px;
+}
+.rumi-print-viewer .pv-diagnostic-pill-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rumi-print-viewer .pv-diagnostic-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--pv-status-error);
+}
+.rumi-print-viewer .pv-diagnostic-dot[data-tone='warn'] { background: var(--pv-status-warn); }
+.rumi-print-viewer .pv-diagnostic-dot[data-tone='probe'] { background: var(--pv-lg-mount); }
+.rumi-print-viewer .pv-diagnostic-dot[data-pulse='true'] {
+  animation: pv-diag-dot-pulse 1.5s ease-in-out infinite;
+}
+.rumi-print-viewer .pv-diagnostic-counter {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-tertiary);
+}
+.rumi-print-viewer .pv-diagnostic-card {
+  width: min(296px, calc(100cqi - 24px));
+  max-width: calc(100vw - 24px);
+  padding: 12px 13px;
+  border-radius: 20px;
+  corner-shape: round;
+  color: var(--dsw-alias-label-primary);
+  background: var(--pv-lg-bg);
+  box-shadow: var(--pv-lg-shadow), var(--pv-lg-inner);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: auto;
+  box-sizing: border-box;
+  animation: av-arrive 170ms cubic-bezier(0.22, 1.28, 0.36, 1);
+}
+.rumi-print-viewer .pv-diagnostic-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.rumi-print-viewer .pv-diagnostic-card-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.rumi-print-viewer .pv-diagnostic-title-text {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 18px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rumi-print-viewer .pv-diagnostic-card-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.rumi-print-viewer .pv-diagnostic-icon-btn {
+  width: 24px;
+  min-width: 24px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0;
+  border-radius: 999px;
+  corner-shape: round;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary);
+}
+.rumi-print-viewer .pv-diagnostic-detail {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 17px;
+  color: var(--dsw-alias-label-secondary);
+  overflow-wrap: anywhere;
+}
+.rumi-print-viewer .pv-diagnostic-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--pv-lg-divider);
+}
+.rumi-print-viewer .pv-diagnostic-action {
+  height: 26px;
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  corner-shape: round;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-secondary);
+  background: var(--pv-lg-well-bg);
+}
+.rumi-print-viewer .pv-diagnostic-action[aria-pressed='true'],
+.rumi-print-viewer .pv-diagnostic-primary {
+  color: var(--pv-lg-accent);
+  background: var(--pv-lg-accent-soft);
+}
+.rumi-print-viewer .pv-diagnostic-beacon {
+  position: absolute;
+  z-index: 2;
+  left: var(--pv-beacon-x);
+  top: var(--pv-beacon-y);
+  translate: -50% -50%;
+  pointer-events: none;
+  display: grid;
+  place-items: center;
+}
+.rumi-print-viewer .pv-diagnostic-beacon[hidden] { display: none; }
+.rumi-print-viewer .pv-diagnostic-ring {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: 2px solid var(--pv-status-error);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--pv-status-error) 24%, transparent);
+  animation: pv-diag-ring-pulse 1.8s ease-out infinite;
+}
+.rumi-print-viewer .pv-diagnostic-beacon[data-tone='warn'] .pv-diagnostic-ring {
+  border-color: var(--pv-status-warn);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--pv-status-warn) 24%, transparent);
+}
+.rumi-print-viewer .pv-diagnostic-beacon[data-tone='probe'] .pv-diagnostic-ring {
+  border-color: var(--pv-lg-mount);
+  box-shadow: 0 0 0 3px var(--pv-lg-mount-glow);
+}
+.rumi-print-viewer .pv-diagnostic-core {
+  position: absolute;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--pv-lg-white);
+  box-shadow: 0 0 0 1.5px var(--pv-status-error);
+}
+.rumi-print-viewer .pv-diagnostic-beacon[data-tone='warn'] .pv-diagnostic-core {
+  box-shadow: 0 0 0 1.5px var(--pv-status-warn);
+}
+.rumi-print-viewer .pv-diagnostic-beacon[data-tone='probe'] .pv-diagnostic-core {
+  box-shadow: 0 0 0 1.5px var(--pv-lg-mount);
+}
+.rumi-print-viewer .pv-diagnostic-tag {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 50%;
+  translate: -50% 0;
+  padding: 2px 9px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+}
+@keyframes pv-diag-dot-pulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.28); opacity: 0.65; }
+}
+@keyframes pv-diag-ring-pulse {
+  0% { transform: scale(0.92); opacity: 0.95; }
+  70% { transform: scale(1.38); opacity: 0.35; }
+  100% { transform: scale(0.92); opacity: 0.95; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rumi-print-viewer .pv-diagnostic-card,
+  .rumi-print-viewer .pv-diagnostic-dot[data-pulse='true'],
+  .rumi-print-viewer .pv-diagnostic-ring { animation: none; }
+  .rumi-print-viewer .pv-diagnostic-pill { transition: none; }
+}
+@media (pointer: coarse) {
+  .rumi-print-viewer .pv-diagnostic-pill { min-height: 40px; }
+  .rumi-print-viewer .pv-diagnostic-action { min-height: 36px; }
+  .rumi-print-viewer .pv-diagnostic-icon-btn { width: 34px; height: 34px; }
+}

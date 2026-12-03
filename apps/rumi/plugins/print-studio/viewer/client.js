@@ -19,6 +19,8 @@ import { placeMesh } from './transform.js'
 import { en, zh } from './locales.js'
 import { createViewerClientStore } from './client-store.js'
 import { ACTIVITY_LABELS, activityFor, printValidationLabel, validationDotTone, validationLabel } from './client-status.js'
+import { extractDiagnosticOverlay, resolveViewportDiagnostic } from './diagnostics-overlay.js'
+import { createDiagnosticBeacon, createDiagnosticPill, diagnosticBeaconLabel } from './diagnostic-pill.js'
 import stylesheet from './viewer.module.css'
 
 const NS = 'rumi.printViewer'
@@ -63,6 +65,8 @@ export function installViewer(ctx, React, primitives) {
   const PrintLayoutPanel = createPrintLayoutPanel(React, primitives)
   const ShapeRibbonPanel = createShapeRibbonPanel(React, primitives)
   const RibbonMountLabel = createRibbonMountLabel(React)
+  const DiagnosticBeacon = createDiagnosticBeacon(React)
+  const DiagnosticPill = createDiagnosticPill(React, Button)
   const t = ctx.locale.bind(NS)
 
   ctx.effect(() => ctx.locale.register(NS, { en, zh }), 'print viewer: copy')
@@ -118,7 +122,26 @@ export function installViewer(ctx, React, primitives) {
   }, 'print viewer: composer draft shape ribbon')
 
   /** The canvas and its three.js adapter; mounted only while the scene has objects. */
-  function Stage({ view, activity = 'idle', ribbon = null, hoveredRibbonCardId = null, onPrintActive = () => {}, onSelectMount = () => {}, onCustomMount = () => {}, t }) {
+  function Stage({
+    view,
+    activity = 'idle',
+    ribbon = null,
+    hoveredRibbonCardId = null,
+    diagnosticOverlay = null,
+    selectedFindingId = null,
+    diagnosticXray = true,
+    diagnosticPose = true,
+    diagnosticHidden = false,
+    onSelectFinding = () => {},
+    onToggleDiagnosticXray = () => {},
+    onToggleDiagnosticPose = () => {},
+    onToggleDiagnosticHidden = () => {},
+    onPrintActive = () => {},
+    onAssemblyMeta = () => {},
+    onSelectMount = () => {},
+    onCustomMount = () => {},
+    t,
+  }) {
     const holder = React.useRef(null)
     const regionMarker = React.useRef(null)
     const projectedRegion = React.useRef(null)
@@ -294,6 +317,27 @@ export function installViewer(ctx, React, primitives) {
       if (working) { printRequest.current?.abort(); setPrintBusy(false) }
     }, [activity])
 
+    const diagnosticSuppressed = Boolean(printState?.active) || Boolean(view?.design?.analog) || Boolean(activeRibbonCard) || failed
+    const diagnosticPillHidden = Boolean(view?.design?.analog) || Boolean(activeRibbonCard) || failed
+      || (Boolean(printState?.active) && !diagnosticOverlay?.printMode)
+    const diagnosticSpec = React.useMemo(() => {
+      const resolved = resolveViewportDiagnostic(diagnosticOverlay, {
+        selectedId: selectedFindingId,
+        xray: diagnosticXray,
+        poseEnabled: diagnosticPose,
+        hidden: diagnosticHidden || diagnosticSuppressed,
+      })
+      if (!resolved) return null
+      return {
+        ...resolved,
+        beaconLabel: diagnosticBeaconLabel(resolved.finding ?? null, t),
+      }
+    }, [diagnosticOverlay, selectedFindingId, diagnosticXray, diagnosticPose, diagnosticHidden, diagnosticSuppressed, t])
+
+    React.useEffect(() => {
+      viewport.current?.setDiagnostic?.(diagnosticSpec)
+    }, [diagnosticSpec, view?.design?.url])
+
     // OrbitControls must disconnect from its original root before the canvas detaches.
     React.useLayoutEffect(() => {
       try {
@@ -352,7 +396,11 @@ export function installViewer(ctx, React, primitives) {
     }, [view])
 
     React.useEffect(() => {
-      if (!view?.design) { viewport.current?.applyDesign?.(null, view?.volume ?? null); return }
+      if (!view?.design) {
+        viewport.current?.applyDesign?.(null, view?.volume ?? null)
+        onAssemblyMeta(null)
+        return
+      }
       let active = true
       const controller = new AbortController()
       const receivedAt = performance.now()
@@ -424,6 +472,7 @@ export function installViewer(ctx, React, primitives) {
         if (!active || !report) return
         setBuildError(null)
         setMotion(viewport.current.motionControls?.() ?? null)
+        onAssemblyMeta(viewport.current.assemblyMetadata?.() ?? null)
         trace('apply_finished')
         await sendReport(report)
       }).catch(async (error) => {
@@ -535,6 +584,34 @@ export function installViewer(ctx, React, primitives) {
         viewport,
         hidden: !selectedRibbonCard || failed,
       }),
+      h(DiagnosticBeacon, {
+        viewport,
+        hidden: !diagnosticSpec || failed,
+      }),
+      h(DiagnosticPill, {
+        overlay: diagnosticOverlay,
+        selectedId: selectedFindingId,
+        xray: diagnosticXray,
+        poseEnabled: diagnosticPose,
+        overlayHidden: diagnosticHidden,
+        onSelectFinding,
+        onToggleXray: onToggleDiagnosticXray,
+        onTogglePose: onToggleDiagnosticPose,
+        onToggleHidden: onToggleDiagnosticHidden,
+        onFocus: finding => {
+          if (diagnosticOverlay?.printMode) {
+            const available = (finding?.parts ?? []).filter(part => printState?.parts?.some(item => item.id === part))
+            if (!available.length) return
+            const currentIndex = available.indexOf(printState?.selected)
+            const nextPart = available[(currentIndex + 1) % available.length]
+            viewport.current?.selectPrintPart?.(nextPart)
+            return
+          }
+          viewport.current?.focusDiagnostic?.()
+        },
+        hidden: diagnosticPillHidden,
+        t,
+      }),
       h('div', { className: 'pv-bottom-controls', hidden: printState?.active },
         h('div', { className: 'pv-cursor-controls', role: 'group', 'aria-label': t('cursorHighlighting') },
           ['patch', 'surface', 'part', 'edge', 'named'].map(mode => h(Button, {
@@ -582,9 +659,21 @@ export function installViewer(ctx, React, primitives) {
     const [busy, setBusy] = React.useState(false)
     const [failed, setFailed] = React.useState(false)
     const [printActive, setPrintActive] = React.useState(false)
+    const [assemblyMeta, setAssemblyMeta] = React.useState(null)
     const [hoveredRibbonCardId, setHoveredRibbonCardId] = React.useState(null)
+    const [selectedFindingId, setSelectedFindingId] = React.useState(null)
+    const [diagnosticXray, setDiagnosticXray] = React.useState(true)
+    const [diagnosticPose, setDiagnosticPose] = React.useState(true)
+    const [diagnosticHidden, setDiagnosticHidden] = React.useState(false)
     const request = React.useRef(null)
     React.useEffect(() => () => request.current?.abort(), [])
+    React.useEffect(() => {
+      setDiagnosticHidden(false)
+      setSelectedFindingId(null)
+    }, [scene?.selectedModel, scene?.design?.contentHash])
+    React.useEffect(() => {
+      setSelectedFindingId(null)
+    }, [printActive])
 
     const hasModel = Boolean(scene && (scene.objects.length > 0 || scene.design))
     const ribbonActiveOnEmpty = !hasModel && Boolean(scene?.shapeRibbon?.open || scene?.shapeRibbon?.streaming)
@@ -631,17 +720,31 @@ export function installViewer(ctx, React, primitives) {
       void runRibbon('mount', { custom })
     }, [ribbonAction])
     const working = activityFor(scene) !== 'idle'
+    const diagnosticOverlay = React.useMemo(
+      () => extractDiagnosticOverlay(scene, working, { printMode: printActive, assembly: assemblyMeta }),
+      [scene, working, printActive, assemblyMeta],
+    )
     const hideRibbon = (working && scene?.shapeRibbon?.source !== 'agent') || printActive || Boolean(scene?.design?.analog)
     return h('section', { className: 'rumi-print-viewer', 'aria-label': t('title') },
       h(ModelSelector, { scene, busy: busy || working, select, t }),
       failed || scene?.catalogFailed ? h('p', { className: 'pv-catalog-error', role: 'alert' }, t(failed ? 'selectionFailed' : 'catalogFailed')) : null,
-      status && !working && h('span', { role: 'img', className: 'pv-validation-dot', 'data-tone': validationDotTone(status), 'aria-label': t(status), title: t(status) }),
+      status && !working && !diagnosticOverlay && h('span', { role: 'img', className: 'pv-validation-dot', 'data-tone': validationDotTone(status), 'aria-label': t(status), title: t(status) }),
       h('div', { className: 'pv-content' },
         h(MeshContent, {
           state,
           t,
           hoveredRibbonCardId: hideRibbon ? null : hoveredRibbonCardId,
+          diagnosticOverlay,
+          selectedFindingId,
+          diagnosticXray,
+          diagnosticPose,
+          diagnosticHidden,
+          onSelectFinding: setSelectedFindingId,
+          onToggleDiagnosticXray: () => setDiagnosticXray(value => !value),
+          onToggleDiagnosticPose: () => setDiagnosticPose(value => !value),
+          onToggleDiagnosticHidden: () => setDiagnosticHidden(value => !value),
           onPrintActive: setPrintActive,
+          onAssemblyMeta: setAssemblyMeta,
           onSelectMount: selectMount,
           onCustomMount: placeCustomMount,
         }),
@@ -655,7 +758,24 @@ export function installViewer(ctx, React, primitives) {
         })))
   }
 
-  function MeshContent({ state, t, hoveredRibbonCardId = null, onPrintActive, onSelectMount, onCustomMount }) {
+  function MeshContent({
+    state,
+    t,
+    hoveredRibbonCardId = null,
+    diagnosticOverlay = null,
+    selectedFindingId = null,
+    diagnosticXray = true,
+    diagnosticPose = true,
+    diagnosticHidden = false,
+    onSelectFinding,
+    onToggleDiagnosticXray,
+    onToggleDiagnosticPose,
+    onToggleDiagnosticHidden,
+    onPrintActive,
+    onAssemblyMeta,
+    onSelectMount,
+    onCustomMount,
+  }) {
     const scene = state.scene
     if (scene === null || (scene.objects.length === 0 && !scene.design)) {
       return h('section', { className: 'rumi-print-viewer', 'aria-label': t('title') },
@@ -674,7 +794,17 @@ export function installViewer(ctx, React, primitives) {
         activity: activityFor(scene),
         ribbon: scene.shapeRibbon ?? null,
         hoveredRibbonCardId,
+        diagnosticOverlay,
+        selectedFindingId,
+        diagnosticXray,
+        diagnosticPose,
+        diagnosticHidden,
+        onSelectFinding,
+        onToggleDiagnosticXray,
+        onToggleDiagnosticPose,
+        onToggleDiagnosticHidden,
         onPrintActive,
+        onAssemblyMeta,
         onSelectMount,
         onCustomMount,
         t,

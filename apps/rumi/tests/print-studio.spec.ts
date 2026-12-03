@@ -25,6 +25,7 @@ import '../plugins/print-studio/tests/analog.spec.ts'
 
 import '../plugins/print-studio/tests/model-focus.spec.ts'
 import '../plugins/print-studio/tests/activity-classifier.spec.ts'
+import '../plugins/print-studio/tests/diagnostics-overlay.spec.ts'
 import '../plugins/print-studio/tests/model-regions.spec.ts'
 import '../plugins/print-studio/tests/region-audit.spec.ts'
 import '../plugins/print-studio/tests/legacy-migration.spec.ts'

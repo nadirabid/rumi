@@ -14,6 +14,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <set>
 #include <stdexcept>
@@ -31,6 +32,21 @@ constexpr std::size_t maxVertices = 600000;
 constexpr int maxBodies = 128;
 
 struct Invalid : std::runtime_error { using std::runtime_error::runtime_error; };
+static bool gEmitProgress = false;
+static std::mutex gProgressMutex;
+static Clock::time_point gLastProgress = Clock::time_point::min();
+
+static void emitProgress(const Json& payload, bool force = false) {
+    if (!gEmitProgress) return;
+    std::lock_guard<std::mutex> lock(gProgressMutex);
+    const auto now = Clock::now();
+    if (!force && gLastProgress != Clock::time_point::min()
+        && std::chrono::duration_cast<std::chrono::milliseconds>(now - gLastProgress).count() < 150) {
+        return;
+    }
+    gLastProgress = now;
+    std::cerr << "RUMI_PROGRESS " << payload.dump() << '\n' << std::flush;
+}
 double number(const Json& object, const std::string& key, double low, double high) {
     if (!object.contains(key) || !object.at(key).is_number()) throw Invalid(key + " must be a number");
     double value = object.at(key).get<double>();
@@ -1042,6 +1058,7 @@ RouteResult assemblyRoute(const std::vector<Body>& definitions,std::size_t fixtu
                     for(int n=0;n<=samples;++n) {
                         const double t=double(n)/samples;
                         auto pose=currentPose;pose.setOrigin(currentPose.getOrigin()+action.delta*t);
+                        emitProgress({{"phase","disassembly"},{"part",id},{"parts",Json::array({id})},{"kind","translate"},{"offsetMm",coordinates(pose.getOrigin()-restOrigin,1000)}}, n==0);
                         moving->setCenterOfMassTransform(pose);world.world.updateSingleAabb(moving);
                         world.world.performDiscreteCollisionDetection();
                         const auto contact=world.penetration(s.initialPenetration);
@@ -1073,6 +1090,7 @@ RouteResult assemblyRoute(const std::vector<Body>& definitions,std::size_t fixtu
                         const double t=double(n)/samples;
                         btMatrix3x3 rot(btQuaternion(action.axis,totalRad*t));
                         btTransform pose(rot*currentPose.getBasis(),action.pivot+rot*(currentPose.getOrigin()-action.pivot)+action.axis*(axialM*t));
+                        emitProgress({{"phase","disassembly"},{"part",id},{"parts",Json::array({id})},{"kind","rotate"},{"degrees",action.degrees*t},{"offsetMm",coordinates(pose.getOrigin()-restOrigin,1000)}}, n==0);
                         moving->setCenterOfMassTransform(pose);world.world.updateSingleAabb(moving);
                         world.world.performDiscreteCollisionDetection();
                         const auto contact=world.penetration(s.initialPenetration);
@@ -1093,6 +1111,7 @@ RouteResult assemblyRoute(const std::vector<Body>& definitions,std::size_t fixtu
                     for(int n=0;n<=samples;++n) {
                         const double t=double(n)/samples;
                         auto pose=currentPose;pose.setOrigin(currentPose.getOrigin()+action.delta*t);
+                        emitProgress({{"phase","disassembly"},{"part",id},{"parts",Json::array({id})},{"kind","snap"},{"offsetMm",coordinates(pose.getOrigin()-restOrigin,1000)}}, n==0);
                         moving->setCenterOfMassTransform(pose);world.world.updateSingleAabb(moving);
                         world.world.performDiscreteCollisionDetection();
                         if(n==0||n==samples) {
@@ -1476,6 +1495,10 @@ Json evaluate(const Json& request) {
                 completed=idx+1;
                 const auto& task=tasks[idx];
                 if(!task.inconclusiveReason.empty()) break;
+                if(task.connIndex<connections.size()) {
+                    const auto& rc=connections[task.connIndex];
+                    emitProgress({{"phase","retention"},{"connection",rc.id},{"parts",Json::array({bodies[rc.parent].id,bodies[rc.child].id})}});
+                }
                 int reserved=runningBudget;
                 outcomes[idx]=trial(bodies,fixture,connections,s,&states[task.stateIndex],{},task.connIndex,
                     task.force,task.torque,"retention",s.retentionDuration,reserved,&clusters[task.clusterIndex]);
@@ -1501,6 +1524,10 @@ Json evaluate(const Json& request) {
                     if(!task.inconclusiveReason.empty()) {
                         recordFail(idx);
                         break;
+                    }
+                    if(task.connIndex<connections.size()) {
+                        const auto& rc=connections[task.connIndex];
+                        emitProgress({{"phase","retention"},{"connection",rc.id},{"parts",Json::array({bodies[rc.parent].id,bodies[rc.child].id})}});
                     }
                     int reserved=int(std::min<std::int64_t>(
                         std::int64_t(baseBudget)+std::int64_t(idx)*retentionStepCount,
@@ -1696,6 +1723,7 @@ Json evaluate(const Json& request) {
     bool routeOk=true, routeChecked=false;
     Json routeSteps=Json::array();
     if(simulate) {
+        emitProgress({{"phase","rest"}}, true);
         auto rest=trial(bodies,fixture,connections,s,nullptr,{},connections.size(),{0,0,0},{0,0,0},"rest",s.restDuration,budget);
         simulate=accept(rest,connections.size());
         // Run cheap geometric disassembly checks before expensive dynamic retention probes when full budget is available.
@@ -1741,6 +1769,8 @@ Json evaluate(const Json& request) {
             out.sweptBoxes.assign(sub.size(),{btVector3(1e30,1e30,1e30),btVector3(-1e30,-1e30,-1e30)});
             for(int n=0;n<=fineSamples;++n) {
                 const double q=endpoint*double(n)/fineSamples;
+                const double qDisplay=q*(c.kind=="revolute"?180/pi:1000);
+                emitProgress({{"phase","movement"},{"connection",c.id},{"parts",Json::array({bodies[c.parent].id,bodies[c.child].id})},{"actual",Json{{c.id,qDisplay}}}}, n==0);
                 const btTransform dT=deltaTransform(q);
                 for(std::size_t sIdx=0;sIdx<sub.size();++sIdx) {
                     const std::size_t idx=sub[sIdx];
@@ -1910,6 +1940,8 @@ Json evaluate(const Json& request) {
                     State state=rest.finalState;
                     for(std::size_t step=0;step<sw.targets.size();++step) {
                         const double target=sw.targets[step];
+                        const double tDisplay=target*(c.kind=="revolute"?180/pi:1000);
+                        emitProgress({{"phase","movement"},{"connection",c.id},{"parts",Json::array({bodies[c.parent].id,bodies[c.child].id})},{"actual",Json{{c.id,tDisplay}}}}, true);
                         auto movement=trial(bodies,fixture,connections,s,&state,{{i,target}},connections.size(),{0,0,0},{0,0,0},"movement",s.duration,budget,nullptr,&subtreeBodies,&extraLoads);
                         const bool endpointPose=int(step)==samples-1;
                         if(movement.result.at("status")=="passed" && !driverCouplings[i].empty()) {
@@ -1962,6 +1994,7 @@ Json evaluate(const Json& request) {
         }
         flushEndpoints();
         for(const auto& [id,points]:sequences)if(simulate) {
+            emitProgress({{"phase","sequence"},{"sequence",id}}, true);
             State state=rest.finalState;bool complete=true;
             for(const auto& target:points) {
                 auto t=trial(bodies,fixture,connections,s,&state,target,connections.size(),{0,0,0},{0,0,0},"sequence",s.duration,budget,nullptr,&subtreeBodies,&extraLoads);t.result["sequence"]=id;
@@ -2012,6 +2045,7 @@ int main(int argc,char** argv) {
         if(argc==2 && std::string(argv[1])=="--version") {std::cout<<Json{{"protocolVersion",2},{"bulletVersion",btGetVersion()},{"precision","double"}}<<'\n';return 0;}
         if(argc==2 && std::string(argv[1])=="--self-test") {auto result=selfTest();std::cout<<result<<'\n';return result.at("ok").get<bool>()?0:1;}
         if(argc!=1) throw Invalid("Use JSON on stdin, --version, or --self-test");
+        gEmitProgress=true;
         std::string input; std::array<char,65536> chunk;
         while(std::cin) {std::cin.read(chunk.data(),chunk.size()); auto count=std::cin.gcount(); if(input.size()+count>maxInputBytes) throw Invalid("Request exceeds 64 MiB");input.append(chunk.data(),std::size_t(count));}
         auto started=Clock::now(); auto parsed=Json::parse(input,[](int depth,Json::parse_event_t,Json&) {if(depth>32) throw Invalid("JSON nesting exceeds 32 levels");return true;}); auto result=evaluate(parsed);

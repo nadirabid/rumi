@@ -141,6 +141,7 @@ with tempfile.TemporaryDirectory(prefix='rumi-cad-val-') as tmp:
     clr = next(c for c in tight['checks'] if c['code'] == 'insufficient_clearance')
     assert clr['severity'] == 'error' and clr['count'] == 1, clr
     assert abs(clr['details']['pairs'][0]['gapMm'] - 0.12) < 0.005, clr
+    assert len(clr['details']['pairs'][0]['positionMm']) == 3, clr
 
     good = bore_shaft_clearance(0.35)
     clr_good = next(c for c in good['checks'] if c['code'] == 'insufficient_clearance')
@@ -212,8 +213,12 @@ with tempfile.TemporaryDirectory(prefix='rumi-cad-val-') as tmp:
         'volume': None,
         'mechanicsOutput': str(work / 'fixed-ov-mech.json'),
     })
-    assert next(c for c in rep_ov['checks'] if c['code'] == 'insufficient_clearance')['count'] == 1, rep_ov
-    assert next(c for c in rep_ov['checks'] if c['code'] == 'intersecting_faces')['count'] > 0, rep_ov
+    clr_ov = next(c for c in rep_ov['checks'] if c['code'] == 'insufficient_clearance')
+    assert clr_ov['count'] == 1 and len(clr_ov['details']['pairs'][0]['positionMm']) == 3, rep_ov
+    ix_ov = next(c for c in rep_ov['checks'] if c['code'] == 'intersecting_faces')
+    assert ix_ov['count'] > 0, rep_ov
+    assert ix_ov['details']['pairs'][0]['a'] == 'Base' and ix_ov['details']['pairs'][0]['b'] == 'Cap', ix_ov
+    assert ix_ov['details']['pairs'][0]['count'] > 0 and len(ix_ov['details']['pairs'][0]['positionMm']) == 3, ix_ov
 
     # 5. Per-part print-orientation analysis: an upside-down T-bracket has huge overhangs in assembled
     #    pose, but ZERO overhangs when flipped onto its wide top flange!

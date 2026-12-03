@@ -272,3 +272,45 @@ it('forces a byte read when another ordinary poll takes over during pending clea
     expect(read).toHaveBeenCalledTimes(1)
   } finally { handoff.mockRestore(); read.mockRestore(); syncBuiltinESMExports() }
 })
+
+it('reads matching .rumi-publish-checks.json sidecars and moves stale checks to previousPublishChecks', async () => {
+  const f = await fixture()
+  const path = join(f.directory, 'model.usda')
+  await writeFile(path, '#usda 1.0\n')
+  const source = await createSource(f.ctx, path, f.root)
+  cleanup.push(() => source.dispose())
+  expect(source.state().publishChecks).toBeUndefined()
+
+  const checksPath = join(f.directory, '.rumi-publish-checks.json')
+  const firstHash = source.state().contentHash
+  await writeFile(checksPath, JSON.stringify({
+    version: 1,
+    sourceHash: firstHash,
+    status: 'needs_repair',
+    checks: [{ code: 'intersecting_faces', count: 2, severity: 'error', details: { pairs: [{ a: 'A', b: 'B', count: 2 }] } }],
+  }))
+  await source.poll()
+  expect(source.state().publishChecks).toEqual({
+    sourceHash: firstHash,
+    status: 'needs_repair',
+    checks: [{ code: 'intersecting_faces', count: 2, severity: 'error', details: { pairs: [{ a: 'A', b: 'B', count: 2 }] } }],
+  })
+  expect(source.state().previousPublishChecks).toBeUndefined()
+
+  // Updating the USD moves the prior sidecar to previousPublishChecks until fresh checks land.
+  await writeFile(path, '#usda 1.0\n# rev 2\n')
+  await source.poll()
+  await source.poll()
+  expect(source.state().publishChecks).toBeUndefined()
+  expect(source.state().previousPublishChecks?.sourceHash).toBe(firstHash)
+
+  // Symlinked sidecars pointing outside the model folder are ignored safely.
+  await rm(checksPath)
+  await writeFile(join(f.root, 'outside-checks.json'), JSON.stringify({
+    version: 1, sourceHash: source.state().contentHash, status: 'needs_repair', checks: [{ code: 'intersecting_faces', count: 1, severity: 'error' }],
+  }))
+  await symlink(join(f.root, 'outside-checks.json'), checksPath)
+  await source.poll()
+  expect(source.state().publishChecks).toBeUndefined()
+  expect(source.state().previousPublishChecks).toBeUndefined()
+})

@@ -52,6 +52,7 @@ with tempfile.TemporaryDirectory(prefix='rumi-cad-publish-') as tmp:
     missing = 'RUMI_CHECKS {"status":"unavailable","message":"Call cad_status in this project, then publish again."}'
     assert missing in lines, lines
     assert report['checks']['status'] == 'unavailable', report
+    assert not (project / 'models/pair/.rumi-publish-checks.json').exists(), 'unavailable checks must not write sidecar'
     assert (project / 'models/pair/model.usda').is_file()
     assert Path(report['step']).is_file() and Path(report['brep']).is_file()
     assert 'UsdPreviewSurface' in Path(report['preview']).read_text()
@@ -78,6 +79,11 @@ with tempfile.TemporaryDirectory(prefix='rumi-cad-publish-') as tmp:
     assert all(item['count'] > 0 for item in checks['checks']), checks
     assert abs(checks['dimensionsMm']['x'] - 20.1) < 0.05 and 'Bullet' in checks['note'], checks
     assert 'robot' not in checks and not any(k.startswith('prepared') for k in checks), checks
+    sidecar_path = project / 'models/pair/.rumi-publish-checks.json'
+    assert sidecar_path.is_file(), 'publish(check=True) must write .rumi-publish-checks.json sidecar'
+    sidecar = json.loads(sidecar_path.read_text(encoding='utf-8'))
+    assert sidecar['version'] == 1 and sidecar['sourceHash'] == report['sourceHash'], sidecar
+    assert sidecar['status'] == checks['status'] and sidecar['checks'] == checks['checks'], sidecar
     assert not any((project / '.rumi' / 'tmp').iterdir()), 'scratch directory must be removed'
 
     # 3. Clean 1.0 mm gap passes clearance
@@ -319,4 +325,34 @@ with tempfile.TemporaryDirectory(prefix='rumi-cad-publish-') as tmp:
     cyl = next(face for face in brep_faces if face['kind'] == 'cylinder')
     assert abs(cyl['radiusMm'] - 3.0) < 1e-3, cyl
 
-print('CAD_PUBLISH_CHECKS_OK: STEP/BREP/USD publish, RUMI_CHECKS, badges, multi-color GeomSubsets, B-Rep faces, and control recipes')
+    # Verify fast exact B-Rep clearance and multi-pose sweeps (rumi_cad + rumi_joints)
+    frame_obs = bd.Box(40, 40, 10) - bd.Box(20, 20, 12)
+    frame_obs.label = 'FrameObs'
+    arm = bd.Pos(0, 0, 0) * bd.Box(10, 4, 6)
+    arm.label = 'SwingArm'
+    assert abs(CAD['distance'](arm, frame_obs) - 5.0) < 1e-4
+    assert CAD['distance'](arm, frame_obs, limit=2.0) is None
+    assert abs(K.distance(arm, frame_obs) - 5.0) < 1e-4
+
+    sweep = K.check_poses(arm, {'FrameObs': frame_obs}, [
+        ('rest', {'translate': (0, 0, 0)}),
+        ('slide_4_5', {'translate': (4.5, 0, 0)}),
+        ('clash', {'translate': (6.0, 0, 0)}),
+        ('rot_90', {'rotate': {'pivot': (0, 0, 0), 'axis': 'Z', 'degrees': 90}}),
+        ('pre_moved', arm.translate((0, 0, 12))),
+    ])
+    by_label = {r['label']: r for r in sweep}
+    assert abs(by_label['rest']['distanceMm'] - 5.0) < 1e-4 and by_label['rest']['obstacle'] == 'FrameObs'
+    assert abs(by_label['slide_4_5']['distanceMm'] - 0.5) < 1e-4
+    assert by_label['clash']['distanceMm'] == 0.0
+    assert abs(by_label['rot_90']['distanceMm'] - 5.0) < 1e-4
+    assert abs(by_label['pre_moved']['distanceMm'] - 6.403124) < 1e-3, by_label['pre_moved']
+
+    limited = CAD['check_poses'](arm, [frame_obs], [
+        ('far', {'translate': (0, 0, 0)}),
+        ('close', {'translate': (4.7, 0, 0)}),
+    ], limit=1.0)
+    assert limited[0]['distanceMm'] is None and limited[0]['exceedsLimitMm'] == 1.0
+    assert abs(limited[1]['distanceMm'] - 0.3) < 1e-4
+
+print('CAD_PUBLISH_CHECKS_OK: STEP/BREP/USD publish, RUMI_CHECKS, badges, multi-color GeomSubsets, B-Rep faces, pose clearances, and control recipes')

@@ -76,7 +76,7 @@ function summarizeContextReport(report) {
  */
 export function summarizeValidationState(state) {
   if (!state) return state
-  return { ...state, models: state.models.map(model => ({ ...model,
+  return { ...state, models: state.models.map(({ activeStage: _activeStage, liveProbe: _liveProbe, ...model }) => ({ ...model,
     report: summarizeContextReport(model.report),
     previousReport: model.report ? null : summarizeContextReport(model.previousReport),
   })) }

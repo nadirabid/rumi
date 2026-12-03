@@ -1357,8 +1357,8 @@ def measure_clearances(
     assembly: dict[str, Any],
     threshold: float,
     brep_shapes: dict[str, Any] | None = None,
-) -> list[tuple[float, str, str]]:
-    """Return part pairs closer than `threshold` mm as (gap, a, b), nearest first.
+) -> list[tuple[float, str, str, list[float] | None]]:
+    """Return part pairs closer than `threshold` mm as (gap, a, b, position_mm), nearest first.
 
     When exact OpenCASCADE B-Rep shapes are available, prunes provably clear face pairs
     using conservative deflection-expanded triangulation AABBs (plus solid containment
@@ -1399,7 +1399,7 @@ def measure_clearances(
             for body in bodies
         ]
 
-    pairs: list[tuple[float, str, str]] = []
+    pairs: list[tuple[float, str, str, list[float] | None]] = []
     for i in range(len(bodies)):
         for j in range(i + 1, len(bodies)):
             id_a, id_b = bodies[i]['id'], bodies[j]['id']
@@ -1418,6 +1418,7 @@ def measure_clearances(
                     tamin, tamax, tafidx, tbmin, tbmax, tbfidx, ov_lo, ov_hi, limit,
                 )
                 gap: float | None = None
+                pos_mm: list[float] | None = None
                 if surv_a and surv_b:
                     bldr = BRep_Builder()
                     ca = TopoDS_Compound()
@@ -1433,11 +1434,21 @@ def measure_clearances(
                     if not extrema.IsDone():
                         raise RuntimeError(f'BRepExtrema_DistShapeShape failed for ({id_a}, {id_b})')
                     gap = float(extrema.Value())
+                    if extrema.NbSolution() >= 1:
+                        p1 = extrema.PointOnShape1(1)
+                        p2 = extrema.PointOnShape2(1)
+                        pos_mm = [
+                            round(0.5 * (float(p1.X()) + float(p2.X())), 3),
+                            round(0.5 * (float(p1.Y()) + float(p2.Y())), 3),
+                            round(0.5 * (float(p1.Z()) + float(p2.Z())), 3),
+                        ]
 
                 # Detect strictly nested solids whose boundaries are farther than `limit` apart.
                 if (gap is None or gap > 1e-4) and float(np.linalg.norm(sep)) <= 1e-6:
                     if _brep_solid_contained(sa, sb) or _brep_solid_contained(sb, sa):
                         gap = 0.0
+                        mid = 0.5 * (np.maximum(loa, lob) + np.minimum(hia, hib))
+                        pos_mm = [round(float(mid[0]), 3), round(float(mid[1]), 3), round(float(mid[2]), 3)]
 
                 if gap is None:
                     continue
@@ -1451,10 +1462,16 @@ def measure_clearances(
                             props = GProp_GProps()
                             BRepGProp.VolumeProperties_s(common.Shape(), props)
                             if float(props.Mass()) > 1e-3:
-                                pairs.append((0.0, id_a, id_b))
+                                cm = props.CentreOfMass()
+                                pairs.append((
+                                    0.0,
+                                    id_a,
+                                    id_b,
+                                    [round(float(cm.X()), 3), round(float(cm.Y()), 3), round(float(cm.Z()), 3)],
+                                ))
                     continue
                 if gap < threshold:
-                    pairs.append((gap, id_a, id_b))
+                    pairs.append((gap, id_a, id_b, pos_mm))
             else:
                 if is_fixed:
                     continue
@@ -1464,9 +1481,15 @@ def measure_clearances(
                     threshold,
                 )
                 if gap_val is not None and gap_val < threshold:
-                    pairs.append((gap_val, id_a, id_b))
+                    mid = 0.5 * (np.maximum(boxes[i][0], boxes[j][0]) + np.minimum(boxes[i][1], boxes[j][1]))
+                    pairs.append((
+                        gap_val,
+                        id_a,
+                        id_b,
+                        [round(float(mid[0]), 3), round(float(mid[1]), 3), round(float(mid[2]), 3)],
+                    ))
 
-    return sorted(pairs)
+    return sorted(pairs, key=lambda item: (item[0], item[1], item[2]))
 
 
 # -------------------------------------------------------------------- companion B-Rep loader
@@ -1783,6 +1806,7 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
             if item.get('kind') == 'fixed'
         }
         intersecting_face_keys: set[tuple[int, int]] = set()
+        intersecting_pairs: list[dict[str, Any]] = []
         body_boxes = [(b['points'].min(axis=0), b['points'].max(axis=0)) for b in bodies]
 
         for b_idx, body in enumerate(bodies):
@@ -1793,9 +1817,22 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
             pts_b = body['points']
             tris_b = body['triangles']
             topo_b = [frozenset((int(t[0]), int(t[1]), int(t[2]))) for t in tris_b]
-            for ta, tb in triangle_intersections(pts_b, tris_b, topo_b):
-                intersecting_face_keys.add((b_idx, ta))
-                intersecting_face_keys.add((b_idx, tb))
+            self_hits = triangle_intersections(pts_b, tris_b, topo_b)
+            if self_hits:
+                hit_faces: set[int] = set()
+                for ta, tb in self_hits:
+                    intersecting_face_keys.add((b_idx, ta))
+                    intersecting_face_keys.add((b_idx, tb))
+                    hit_faces.add(int(ta))
+                    hit_faces.add(int(tb))
+                idx_arr = np.fromiter(hit_faces, dtype=np.int64)
+                centroid = pts_b[tris_b[idx_arr]].mean(axis=(0, 1))
+                intersecting_pairs.append({
+                    'a': body['id'],
+                    'b': body['id'],
+                    'count': len(self_hits),
+                    'positionMm': [round(float(centroid[0]), 3), round(float(centroid[1]), 3), round(float(centroid[2]), 3)],
+                })
 
         for i in range(len(bodies)):
             for j in range(i + 1, len(bodies)):
@@ -1841,6 +1878,7 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
                 )
                 if not hits:
                     continue
+                brep_center: list[float] | None = None
                 if is_fixed and companion_breps is not None and bodies[i]['id'] in companion_breps and bodies[j]['id'] in companion_breps:
                     from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
                     from OCP.BRepGProp import BRepGProp
@@ -1858,11 +1896,31 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
                         BRepGProp.VolumeProperties_s(common.Shape(), props)
                         if float(props.Mass()) <= 1e-3:
                             continue
+                        cm = props.CentreOfMass()
+                        brep_center = [round(float(cm.X()), 3), round(float(cm.Y()), 3), round(float(cm.Z()), 3)]
+                hit_a: set[int] = set()
+                hit_b: set[int] = set()
                 for ta, tb in hits:
-                    intersecting_face_keys.add((i, int(a_indices[ta])))
-                    intersecting_face_keys.add((j, int(b_indices[tb])))
+                    fa_idx = int(a_indices[ta])
+                    fb_idx = int(b_indices[tb])
+                    intersecting_face_keys.add((i, fa_idx))
+                    intersecting_face_keys.add((j, fb_idx))
+                    hit_a.add(fa_idx)
+                    hit_b.add(fb_idx)
+                if brep_center is None:
+                    ca_arr = pts_a[tris_a[np.fromiter(hit_a, dtype=np.int64)]].mean(axis=1)
+                    cb_arr = pts_b[tris_b[np.fromiter(hit_b, dtype=np.int64)]].mean(axis=1)
+                    centroid = np.vstack((ca_arr, cb_arr)).mean(axis=0)
+                    brep_center = [round(float(centroid[0]), 3), round(float(centroid[1]), 3), round(float(centroid[2]), 3)]
+                intersecting_pairs.append({
+                    'a': bodies[i]['id'],
+                    'b': bodies[j]['id'],
+                    'count': len(hits),
+                    'positionMm': brep_center,
+                })
 
         intersecting_faces = len(intersecting_face_keys)
+        intersecting_pairs.sort(key=lambda item: (-item['count'], item['a'], item['b']))
 
         # Overhangs & per-part print orientation + generic 2D-layer printability analysis
         asm_doc = request.get('assembly') or {}
@@ -1950,7 +2008,12 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
         geometry_checks.extend([
             {'code': 'non_manifold_edges', 'count': non_manifold_total, 'severity': 'error'},
             {'code': 'inconsistent_winding', 'count': winding_total, 'severity': 'error'},
-            {'code': 'intersecting_faces', 'count': intersecting_faces, 'severity': 'error'},
+            {
+                'code': 'intersecting_faces',
+                'count': intersecting_faces,
+                'severity': 'error',
+                **({'details': {'pairs': intersecting_pairs[:8]}} if intersecting_pairs else {}),
+            },
             {'code': 'degenerate_faces', 'count': degen_faces_total, 'severity': 'error'},
             {'code': 'degenerate_edges', 'count': degen_edges_total, 'severity': 'error'},
             {'code': 'distorted_faces', 'count': 0, 'severity': 'warning'},
@@ -2046,7 +2109,7 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
                 }
 
     # Snap-fit mechanics, exact clearance & rescaling checks.
-    clearance: tuple[float, list[tuple[float, str, str]]] | None = None
+    clearance: tuple[float, list[tuple[float, str, str, list[float] | None]]] | None = None
     snap_summary: list[dict[str, Any]] = []
     if stage in ('all', 'fit', 'prepare'):
         if 'mechanicsOutput' in request or (isinstance(request.get('assembly'), dict) and request.get('checkClearance')):
@@ -2175,7 +2238,15 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
             'severity': 'error',
             'details': {
                 'minimumClearanceMm': threshold,
-                'pairs': [{'a': a, 'b': b, 'gapMm': round(gap, 4)} for gap, a, b in close[:8]],
+                'pairs': [
+                    {
+                        'a': a,
+                        'b': b,
+                        'gapMm': round(gap, 4),
+                        **({'positionMm': pos} if pos is not None else {}),
+                    }
+                    for gap, a, b, pos in close[:8]
+                ],
             },
         })
 

@@ -7,7 +7,9 @@ import dovetailSlide from './artwork/dovetail-slide.webp'
 import gearPair from './artwork/gear-pair.webp'
 import rackAndPinion from './artwork/rack-and-pinion.webp'
 import language from './artwork/language.webp'
-import patience from './artwork/patience.webp'
+import inspection from './artwork/inspection.webp'
+import curiosity from './artwork/curiosity.webp'
+import planning from './artwork/planning.webp'
 import persistence from './artwork/persistence.webp'
 import reverse from './artwork/reverse.webp'
 import { ALL_BADGE_KINDS as allKinds, HABIT_BADGE_KINDS as habitKinds, PRINT_BADGE_KINDS as mechanicalKinds } from './kinds.js'
@@ -33,7 +35,7 @@ const en = {
   habitsGroup: 'Maker habits',
   'barrel-hinge': 'Barrel hinge', 'living-hinge': 'Living hinge', 'wheel-and-axle': 'Wheel and axle',
   'dovetail-slide': 'Dovetail slide', 'gear-pair': 'Gear pair', 'rack-and-pinion': 'Rack and pinion',
-  language: 'Language', patience: 'Patience', persistence: 'Persistence',
+  language: 'Language', inspection: 'Inspection', curiosity: 'Curiosity', planning: 'Planning', persistence: 'Persistence',
 }
 const zh = {
   title: '徽章', empty: '在项目中设计机械结构、培养制作习惯，即可获得徽章。',
@@ -49,7 +51,7 @@ const zh = {
   habitsGroup: '制作习惯',
   'barrel-hinge': '圆筒铰链', 'living-hinge': '柔性铰链', 'wheel-and-axle': '车轮与轮轴',
   'dovetail-slide': '燕尾导轨', 'gear-pair': '齿轮组', 'rack-and-pinion': '齿轮齿条',
-  language: '清晰表达', patience: '耐心等待', persistence: '坚持不懈',
+  language: '清晰表达', inspection: '细致检查', curiosity: '好奇探索', planning: '提前规划', persistence: '坚持不懈',
 }
 
 const artwork = {
@@ -60,7 +62,9 @@ const artwork = {
   'gear-pair': gearPair,
   'rack-and-pinion': rackAndPinion,
   language,
-  patience,
+  inspection,
+  curiosity,
+  planning,
   persistence,
 }
 const toolbarMedal = 'M8 13.5 6.5 21 11 18.5 13.5 21l.6-6.5 M16 13.5l2.2 7.5-4.6-2.5 M18.5 9a6.5 6.5 0 1 1-13 0 6.5 6.5 0 1 1 13 0z M9.4 9.1l1.7 1.7 3.5-3.6'

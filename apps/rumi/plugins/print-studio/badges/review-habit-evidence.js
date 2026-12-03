@@ -1,4 +1,4 @@
-/** Deterministically extract project-level Language, Patience, and Persistence signals with non-overlapping watermarks. */
+/** Deterministically extract project-level Language, Inspection, Curiosity, Planning, and Persistence signals with non-overlapping watermarks. */
 import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
@@ -11,10 +11,6 @@ import {
   REVISION_PATTERN,
 } from './evidence-common.js'
 
-const VOICE_GRACE_MS = 6_000
-const SUBSTANTIVE_DURATION_MS = 10_000
-const HEAVY_DURATION_MS = 15_000
-const MAJOR_WAIT_DURATION_MS = 30_000
 const MAX_TURNS_SUMMARY = 32
 const MAX_MESSAGES = 24
 const MAX_MESSAGE_CHARS = 360
@@ -23,7 +19,17 @@ const MAX_RESULT_CHARS = 128 * 1024
 const MAX_MODELS = 64
 const MAX_REVISIONS = 128
 const LAYOUT_PATTERN = /^\.rumi-print-layout-([a-f\d]{64})\.json$/u
+
 const QUANTITATIVE_OR_SPATIAL_CUE = /\b(\d+(?:\.\d+)?\s*(?:mm|cm|in|inch|inches|deg|degrees|%|x|times)?|millimet(?:er|re)s?|centimet(?:er|re)s?|half|twice|double|wider|narrower|taller|shorter|thicker|thinner|deeper|hollow|rounded|chamfer|bevel|tapered|flush|centered|aligned|attached|snap|slot|groove|hinge|axle|gear|lip|lid|base|handle|wall|edge|corner|inside|outside|left|right|front|back|top|bottom)\b/iu
+
+const INSPECTION_CUE = /\b(floating|disconnected|not\s+(?:attached|connected|touching|aligned|centered|flush)|doesn'?t\s+(?:connect|attach|fit|line\s+up|reach|flex|bend|move|spin|turn|snap)|won'?t\s+(?:connect|attach|fit|flex|bend|move|spin|turn|snap|print|hold)|(?:too|very)\s+(?:tight|loose|thin|thick|close|packed|narrow|crowded|weak|fragile)|tightly\s+packed|gap|gaps|collid(?:e|es|ing)|clip(?:s|ping)?|overlap(?:s|ping)?|intersect(?:s|ing)?|sticking\s+out|poking\s+through|going\s+through|rubbing|scraping|stuck|fused|crooked|uneven|off[- ]center|misaligned|discontinuous|fragile|weak|clearance|tolerance|overhangs?|supports?|printable|printability|movement\s+check|mechanics\s+check|verify|inspect|measure|check\s+(?:the|if|whether|how|its|that|this)|test\s+(?:the|if|whether|how|its|that|this)|unclear\s+(?:if|whether|how)|if\s+(?:it|they|that|this)\s+(?:snap|fit|flex|bend|move|spin|turn|connect|print|hold)|sit\s+snug|close\s+snug|flush\s+against)\b/iu
+
+const CURIOSITY_CUE = /\b(why\s+(?:is|are|did|does|do|would|won'?t|can'?t|isn'?t|aren'?t|was|were)|how\s+(?:does|do|would|can|could|should|much|thick|thin|wide|big|far|many|well)\b|what\s+(?:if|happens|makes|causes|is\s+the\s+difference|kind\s+of|type\s+of|sorts?\s+of|would\s+happen)|would\s+(?:it|that|this|they)\s+(?:work|hold|break|flex|snap|spin|turn|print|fit|slide|clear|be\s+(?:stronger|better|easier|too))|will\s+(?:it|that|this|they)\s+(?:work|hold|break|flex|snap|spin|turn|print|fit|slide|clear)|is\s+(?:it|that|this)\s+(?:strong\s+enough|too\s+thin|better\s+to|possible\s+to)|which\s+(?:one|way|kind|type|is\s+better|works\s+better)|whether\s+(?:it|they|that|this)\b|explain|wonder(?:ing)?|curious)\b/iu
+
+const PLANNING_CUE = /\b(first\b.{1,90}\b(?:then|next|after\s+that)\b|before\s+(?:we|building|printing|adding|making)|step\s+by\s+step|let'?s\s+start\s+(?:with|by)\b|start\s+with\b.{1,70}\b(?:then|and\s+then|next|after)|plan(?:ning)?\b|blueprint|so\s+(?:that|it|they|everything|there'?s)\s+(?:can|will|fits?|clears?|connects?|turns?|moves?|has\s+room|clearance|stays?|doesn'?t|won'?t|is\s+still)|connected\s+to\b.{1,70}\b(?:which|that|so|to\s+turn|to\s+drive|and)|separate\s+(?:parts?|pieces?)|how\s+(?:it|they|the\s+parts)\s+(?:assemble|fit\s+together|connect)|instead\s+of\b.{1,70}\bso\b|print\s+layout|plate\s+layout|exoskeleton|frame\s+around|gear(?:ed)?\s+to|in\s+front\s+of\b.{1,50}\band\s+(?:extend|connect|attach|mount))\b/iu
+
+const MULTI_PART_COORDINATOR = /\b(connected|connects?|attached|mounts?|mounted|geared|pivoting|sliding|interlocking|aligned|turning|driving|holding|supporting|framing|bracing)\b/iu
+
 const WRAP_UP_CUE = /\b(perfect|awesome|looks?\s+(?:great|good|right|awesome|done|ready)|ready\s+to\s+print|let'?s\s+(?:keep|print|use)\s+(?:this|that|it)|that\s+(?:fixed|works|solved)|fixed\s+it|all\s+done|we'?re\s+done|i'?m\s+done|love\s+it|keep\s+this)\b/iu
 
 function eventTimeMs(event) {
@@ -48,6 +54,13 @@ function sanitizeExcerpt(raw, limit) {
 }
 
 const parseJsonBounded = text => parseJson(text, MAX_RESULT_CHARS)
+
+function countDistinctMatches(text, pattern) {
+  const global = new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`)
+  const found = new Set()
+  for (const match of text.matchAll(global)) found.add(match[0].toLowerCase())
+  return found.size
+}
 
 function scanDiskArtifacts(projectPath) {
   const revisions = new Set()
@@ -146,6 +159,20 @@ function priorInfo(priorByKind, kind) {
 }
 
 /**
+ * Escalate the minimum number of fresh post-watermark human turns required before repeat awards.
+ * @param {number} count Number of prior awards of this kind in the project.
+ * @param {number} firstMin Minimum fresh human turns for the first award.
+ * @param {number} repeatBase Minimum fresh human turns for the second award.
+ * @param {number} repeatStep Additional turns added per subsequent award.
+ * @param {number} repeatCap Ceiling on repeat turn spacing.
+ * @returns {number} Minimum fresh human turns required.
+ */
+function pacedMinTurns(count, firstMin, repeatBase, repeatStep, repeatCap) {
+  if (count === 0) return firstMin
+  return Math.min(repeatCap, repeatBase + (count - 1) * repeatStep)
+}
+
+/**
  * Extract structured, citation-backed facts and non-overlapping eligibility gates for repeatable habit badges.
  * @param {string} projectPath Canonical registered project directory.
  * @param {object[]} events Contiguous session events from `inheritedEventCount` through `turnEndSeq`.
@@ -172,35 +199,20 @@ export function extractHabitBadgeEvidence(projectPath, events, candidateKinds, p
     const durationMs = current.startTime !== null && endTime !== null ? Math.max(0, endTime - current.startTime) : null
     const reason = endEvent?.data?.reason
     const endKind = typeof reason?.kind === 'string' ? reason.kind : 'unknown'
-    const userAborted = (endKind === 'aborted' && reason?.reason?.kind === 'user') || current.assistantInterrupted
-    const clean = endKind === 'completed' && !userAborted && current.midTurnSteers === 0
-    const substantive = current.toolCallCount > 0 || (durationMs !== null && durationMs >= SUBSTANTIVE_DURATION_MS)
-      || current.publishedRevisions.length > 0
-    const heavyWork = current.toolCallCount >= 2 || current.stepCount >= 2
-      || (durationMs !== null && durationMs >= HEAVY_DURATION_MS)
-      || current.toolNames.has('validation_mechanics')
-    const majorWait = current.toolNames.has('validation_mechanics')
-      || (durationMs !== null && durationMs >= MAJOR_WAIT_DURATION_MS)
-      || current.stepCount >= 4 || current.toolCallCount >= 4
     const endedWithSetback = current.unresolvedErrorRef !== null || current.unresolvedCheckRef !== null
     turns.push({
       ref: `turn:${current.index}`,
       index: current.index,
       endSeq: endEvent?.seq ?? current.startSeq,
-      endReason: userAborted ? 'aborted-by-user' : endKind,
+      endReason: endKind,
       durationMs,
       stepCount: current.stepCount,
       toolCallCount: current.toolCallCount,
       toolNames: [...current.toolNames],
+      hasMechanicsCheck: current.toolNames.has('validation_mechanics'),
       humanMessages: current.humanMessages,
       assistantSummary: current.assistantSummary,
       assistantAskedQuestion: current.assistantSummary.includes('?'),
-      userAborted,
-      midTurnSteers: current.midTurnSteers,
-      clean,
-      substantive,
-      heavyWork,
-      majorWait,
       publishedRevisions: current.publishedRevisions,
       setbackRef: endedWithSetback ? (current.unresolvedCheckRef ?? current.unresolvedErrorRef) : null,
       mechanicsPassed: current.mechanicsPassed,
@@ -217,15 +229,11 @@ export function extractHabitBadgeEvidence(projectPath, events, candidateKinds, p
         startSeq: event.seq,
         startTime: eventTimeMs(event),
         stepCount: 0,
-        sawStepStart: false,
-        sawToolResult: false,
         toolCallCount: 0,
         toolNames: new Set(),
         calls: new Map(),
         humanMessages: [],
         assistantSummary: '',
-        assistantInterrupted: false,
-        midTurnSteers: 0,
         publishedRevisions: [],
         unresolvedErrorRef: null,
         unresolvedCheckRef: null,
@@ -239,27 +247,27 @@ export function extractHabitBadgeEvidence(projectPath, events, candidateKinds, p
 
     if (event.type === 'step/start') {
       current.stepCount += 1
-      current.sawStepStart = true
       continue
     }
 
     if (event.type === 'user/message' && event.data?.source?.kind === 'user') {
       const text = sanitizeExcerpt(extractText(event.data, 2000), MAX_MESSAGE_CHARS)
-      const msgTime = eventTimeMs(event)
-      const offsetMs = current.startTime !== null && msgTime !== null ? Math.max(0, msgTime - current.startTime) : null
-      if (current.sawStepStart) {
-        const withinVoiceGrace = !current.sawToolResult && offsetMs !== null && offsetMs <= VOICE_GRACE_MS
-        if (!withinVoiceGrace) current.midTurnSteers += 1
-      }
       if (text) {
+        const wordCount = text.split(/\s+/u).filter(Boolean).length
+        const languageCueCount = countDistinctMatches(text, QUANTITATIVE_OR_SPATIAL_CUE)
+        const hasPlanningCue = PLANNING_CUE.test(text)
+          || (wordCount >= 18 && languageCueCount >= 2 && MULTI_PART_COORDINATOR.test(text))
         current.humanMessages.push({
           ref: `msg:${event.seq}`,
           seq: event.seq,
           turnRef: `turn:${current.index}`,
           text,
-          wordCount: text.split(/\s+/u).filter(Boolean).length,
+          wordCount,
           hasVoiceReference: typeof event.data.id === 'string' && voiceRefUserIds.has(event.data.id),
-          hasCue: QUANTITATIVE_OR_SPATIAL_CUE.test(text),
+          hasLanguageCue: languageCueCount > 0,
+          hasInspectionCue: INSPECTION_CUE.test(text),
+          hasCuriosityCue: CURIOSITY_CUE.test(text),
+          hasPlanningCue,
           hasWrapUp: WRAP_UP_CUE.test(text),
         })
       }
@@ -267,7 +275,6 @@ export function extractHabitBadgeEvidence(projectPath, events, candidateKinds, p
     }
 
     if (event.type === 'assistant/message') {
-      if (event.data?.interrupted === true) current.assistantInterrupted = true
       const text = sanitizeExcerpt(extractText(event.data?.message, 1000), MAX_ASSISTANT_CHARS)
       if (text) current.assistantSummary = text
       continue
@@ -283,7 +290,6 @@ export function extractHabitBadgeEvidence(projectPath, events, candidateKinds, p
     }
 
     if (event.type === 'tool/result' || event.type === 'tool/ptc-dispatch') {
-      current.sawToolResult = true
       const isPtc = event.type === 'tool/ptc-dispatch'
       const message = isPtc ? event.data : event.data?.message
       const toolName = isPtc ? event.data?.name : current.calls.get(message?.toolCallId)
@@ -338,33 +344,86 @@ export function extractHabitBadgeEvidence(projectPath, events, candidateKinds, p
   const disk = scanDiskArtifacts(projectPath)
   const humanTurns = turns.filter(turn => turn.humanMessages.length > 0)
   const latestTurn = turns.at(-1) ?? null
-  const latestUnresolved = Boolean(latestTurn?.setbackRef) || latestTurn?.endReason !== 'completed'
+  const latestCompleted = latestTurn?.endReason === 'completed'
+  const latestUnresolved = Boolean(latestTurn?.setbackRef) || !latestCompleted
+  const hasExistingModel = sessionRevisions.size > 0 || disk.revisions > 0 || turns.some(turn => turn.hasMechanicsCheck)
 
   const priorLanguage = priorInfo(priorByKind, 'language')
-  const priorPatience = priorInfo(priorByKind, 'patience')
+  const priorInspection = priorInfo(priorByKind, 'inspection')
+  const priorCuriosity = priorInfo(priorByKind, 'curiosity')
+  const priorPlanning = priorInfo(priorByKind, 'planning')
   const priorPersistence = priorInfo(priorByKind, 'persistence')
 
-  // --- Patience deterministic metrics (strictly post-watermark) ---
-  const patienceTurns = turns.filter(turn => turn.endSeq > priorPatience.watermarkSeq)
-  const substantivePatienceTurns = patienceTurns.filter(turn => turn.substantive)
-  const cleanStreakTurns = []
-  for (let index = substantivePatienceTurns.length - 1; index >= 0; index -= 1) {
-    const turn = substantivePatienceTurns[index]
-    if (turn.clean) cleanStreakTurns.unshift(turn)
-    else break
-  }
-  const streakStart = cleanStreakTurns[0]?.index ?? Infinity
-  const earlierInterruptions = patienceTurns.filter(turn => turn.index < streakStart && (turn.userAborted || turn.midTurnSteers > 0))
-  const hadHeavyWaitInStreak = cleanStreakTurns.some(turn => turn.heavyWork)
-  const majorWaitTurns = cleanStreakTurns.filter(turn => turn.majorWait)
-  const majorWaitEligible = majorWaitTurns.length > 0
-    && (cleanStreakTurns.length >= 2 || (priorPatience.count >= 1 && Boolean(latestTurn?.majorWait)))
-  const patiencePracticeEligible = (cleanStreakTurns.length >= 3 && hadHeavyWaitInStreak) || majorWaitEligible
-  const patienceGrowthEligible = earlierInterruptions.length > 0 && cleanStreakTurns.length >= 2 && hadHeavyWaitInStreak
-  const patienceEligible = Boolean(latestTurn?.clean) && latestTurn.endSeq > priorPatience.watermarkSeq
-    && (patiencePracticeEligible || patienceGrowthEligible)
+  // --- Language deterministic metrics (strictly post-watermark with escalating repeat cooldown) ---
+  const allMessages = humanTurns.flatMap(turn => turn.humanMessages)
+  const freshLanguageTurns = humanTurns.filter(turn => turn.endSeq > priorLanguage.watermarkSeq)
+  const freshLanguageMessages = freshLanguageTurns.flatMap(turn => turn.humanMessages)
+  const freshLanguageCueMessages = freshLanguageMessages.filter(msg => msg.hasLanguageCue || msg.hasVoiceReference)
+  const latestFreshLanguageHuman = freshLanguageMessages.at(-1) ?? null
+  const minLanguageTurns = pacedMinTurns(priorLanguage.count, 2, 6, 4, 14)
+  const languageCadenceHit = priorLanguage.count === 0
+    ? (freshLanguageTurns.length === 2
+      || freshLanguageTurns.length % 3 === 0
+      || Boolean(latestFreshLanguageHuman?.hasLanguageCue || latestFreshLanguageHuman?.hasVoiceReference))
+    : (freshLanguageCueMessages.length >= 2
+      && (freshLanguageTurns.length === minLanguageTurns
+        || (freshLanguageTurns.length - minLanguageTurns) % 4 === 0
+        || Boolean(latestFreshLanguageHuman?.hasLanguageCue || latestFreshLanguageHuman?.hasVoiceReference)))
+  const languageEligible = latestCompleted
+    && freshLanguageTurns.length >= minLanguageTurns
+    && freshLanguageMessages.length >= 2
+    && languageCadenceHit
 
-  // --- Persistence deterministic metrics (strictly post-watermark) ---
+  // --- Inspection deterministic metrics (flaw spotting, model pointing, or fit/movement checks on an existing model) ---
+  const freshInspectionTurns = humanTurns.filter(turn => turn.endSeq > priorInspection.watermarkSeq)
+  const freshInspectionMessages = freshInspectionTurns.flatMap(turn => turn.humanMessages)
+  const inspectionSignalMessages = freshInspectionMessages.filter(
+    msg => msg.hasInspectionCue || (msg.hasVoiceReference && hasExistingModel),
+  )
+  const latestHasInspectionSignal = Boolean(
+    latestTurn && latestTurn.endSeq > priorInspection.watermarkSeq
+    && latestTurn.humanMessages.some(msg => msg.hasInspectionCue || (msg.hasVoiceReference && hasExistingModel)),
+  )
+  const minInspectionTurns = pacedMinTurns(priorInspection.count, 1, 5, 4, 12)
+  const inspectionEligible = latestCompleted
+    && hasExistingModel
+    && humanTurns.length >= 2
+    && freshInspectionTurns.length >= minInspectionTurns
+    && inspectionSignalMessages.length >= 1
+    && latestHasInspectionSignal
+
+  // --- Curiosity deterministic metrics (genuine why/how/what-if/tradeoff questions) ---
+  const freshCuriosityTurns = humanTurns.filter(turn => turn.endSeq > priorCuriosity.watermarkSeq)
+  const freshCuriosityMessages = freshCuriosityTurns.flatMap(turn => turn.humanMessages)
+  const curiositySignalMessages = freshCuriosityMessages.filter(msg => msg.hasCuriosityCue)
+  const recentHasCuriosity = freshCuriosityTurns.slice(-2).some(
+    turn => turn.humanMessages.some(msg => msg.hasCuriosityCue),
+  )
+  const minCuriosityTurns = pacedMinTurns(priorCuriosity.count, 2, 5, 4, 12)
+  const curiosityEligible = latestCompleted
+    && humanTurns.length >= 2
+    && freshCuriosityTurns.length >= minCuriosityTurns
+    && curiositySignalMessages.length >= 1
+    && recentHasCuriosity
+
+  // --- Planning deterministic metrics (multi-part coordination, phased steps, or print layout planning) ---
+  const freshPlanningTurns = humanTurns.filter(turn => turn.endSeq > priorPlanning.watermarkSeq)
+  const freshPlanningMessages = freshPlanningTurns.flatMap(turn => turn.humanMessages)
+  const planningSignalMessages = freshPlanningMessages.filter(msg => msg.hasPlanningCue)
+  const freshPlanningLayouts = disk.layouts.filter(
+    layout => priorPlanning.lastEarnedMs === null || layout.mtimeMs > priorPlanning.lastEarnedMs,
+  )
+  const recentHasPlanning = freshPlanningTurns.slice(-2).some(
+    turn => turn.humanMessages.some(msg => msg.hasPlanningCue),
+  ) || freshPlanningLayouts.length > 0
+  const minPlanningTurns = pacedMinTurns(priorPlanning.count, 2, 6, 4, 14)
+  const planningEligible = latestCompleted
+    && humanTurns.length >= 2
+    && freshPlanningTurns.length >= minPlanningTurns
+    && (planningSignalMessages.length >= 1 || freshPlanningLayouts.length > 0)
+    && recentHasPlanning
+
+  // --- Persistence deterministic metrics (strictly post-watermark with escalating repeat spacing) ---
   const persistenceTurns = turns.filter(turn => turn.endSeq > priorPersistence.watermarkSeq)
   const freshPersistenceHumanTurns = persistenceTurns.filter(turn => turn.humanMessages.length > 0)
   const latestFreshPersistenceHuman = freshPersistenceHumanTurns.at(-1)?.humanMessages.at(-1) ?? null
@@ -399,30 +458,18 @@ export function extractHabitBadgeEvidence(projectPath, events, candidateKinds, p
     stoppingPoints.push({ kind: 'print-handoff', ref: disk.printHandoff.ref })
   }
   const hasPostSetbackIteration = crossTurnSetbacks.some(setback => setback.subsequentHumanTurns >= (priorPersistence.count === 0 ? 2 : 1))
-  const minPersistenceTurns = priorPersistence.count === 0 ? 3 : 2
+  const minPersistenceTurns = pacedMinTurns(priorPersistence.count, 3, 4, 3, 10)
   const persistenceEligible = !latestUnresolved
     && persistenceTurns.length > 0
     && freshPersistenceHumanTurns.length >= minPersistenceTurns
     && persistenceRevisions >= 2
     && (hasPostSetbackIteration || stoppingPoints.length > 0 || persistenceRevisions >= 3 || Boolean(latestFreshPersistenceHuman?.hasWrapUp))
 
-  // --- Language deterministic metrics (strictly post-watermark for new awards, with earlier context for growth) ---
-  const allMessages = humanTurns.flatMap(turn => turn.humanMessages)
-  const freshLanguageTurns = humanTurns.filter(turn => turn.endSeq > priorLanguage.watermarkSeq)
-  const freshLanguageMessages = freshLanguageTurns.flatMap(turn => turn.humanMessages)
-  const latestFreshLanguageHuman = freshLanguageMessages.at(-1) ?? null
-  const languageCadenceHit = freshLanguageTurns.length === 2
-    || (freshLanguageTurns.length >= 3 && (
-      freshLanguageTurns.length % 2 === 0
-      || Boolean(latestFreshLanguageHuman?.hasCue)
-      || patienceEligible
-      || persistenceEligible
-    ))
-  const languageEligible = freshLanguageTurns.length >= 2 && freshLanguageMessages.length >= 2 && languageCadenceHit
-
   const eligibleKinds = candidateKinds.filter(kind => (
     (kind === 'language' && languageEligible)
-    || (kind === 'patience' && patienceEligible)
+    || (kind === 'inspection' && inspectionEligible)
+    || (kind === 'curiosity' && curiosityEligible)
+    || (kind === 'planning' && planningEligible)
     || (kind === 'persistence' && persistenceEligible)
   ))
 
@@ -441,7 +488,12 @@ export function extractHabitBadgeEvidence(projectPath, events, candidateKinds, p
   const validRefs = new Set()
   const validMessageRefs = new Set()
   const freshLanguageMessageRefs = new Set(freshLanguageMessages.map(msg => msg.ref))
-  const streakTurnRefs = new Set(cleanStreakTurns.map(turn => turn.ref))
+  const freshInspectionMessageRefs = new Set(freshInspectionMessages.map(msg => msg.ref))
+  const freshCuriosityMessageRefs = new Set(freshCuriosityMessages.map(msg => msg.ref))
+  const freshPlanningRefs = new Set([
+    ...freshPlanningMessages.map(msg => msg.ref),
+    ...freshPlanningLayouts.map(layout => layout.ref),
+  ])
   const freshPersistenceRefs = new Set()
 
   for (const turn of sampledTurns) {
@@ -471,9 +523,18 @@ export function extractHabitBadgeEvidence(projectPath, events, candidateKinds, p
     validRefs.add(point.ref)
     freshPersistenceRefs.add(point.ref)
   }
+  for (const layout of freshPlanningLayouts) {
+    validRefs.add(layout.ref)
+  }
 
   const priorAwardsSummary = {}
-  for (const [kind, info] of [['language', priorLanguage], ['patience', priorPatience], ['persistence', priorPersistence]]) {
+  for (const [kind, info] of [
+    ['language', priorLanguage],
+    ['inspection', priorInspection],
+    ['curiosity', priorCuriosity],
+    ['planning', priorPlanning],
+    ['persistence', priorPersistence],
+  ]) {
     if (info.count > 0) {
       priorAwardsSummary[kind] = { count: info.count, recentEvidence: info.recentEvidence }
     }
@@ -493,6 +554,9 @@ export function extractHabitBadgeEvidence(projectPath, events, candidateKinds, p
       turn: msg.turnRef,
       text: msg.text,
       ...(msg.seq > priorLanguage.watermarkSeq ? { freshForLanguage: true } : {}),
+      ...(msg.seq > priorInspection.watermarkSeq ? { freshForInspection: true } : {}),
+      ...(msg.seq > priorCuriosity.watermarkSeq ? { freshForCuriosity: true } : {}),
+      ...(msg.seq > priorPlanning.watermarkSeq ? { freshForPlanning: true } : {}),
       ...(msg.hasVoiceReference ? { pointedAtModel: true } : {}),
       ...(prevAssistantByTurn.has(msg.turnRef) ? { previousAssistantReply: prevAssistantByTurn.get(msg.turnRef) } : {}),
     })),
@@ -502,26 +566,37 @@ export function extractHabitBadgeEvidence(projectPath, events, candidateKinds, p
       ...(turn.durationMs !== null ? { durationSeconds: Math.round(turn.durationMs / 1000) } : {}),
       steps: turn.stepCount,
       toolCalls: turn.toolCallCount,
-      clean: turn.clean,
-      heavyWork: turn.heavyWork,
-      ...(turn.majorWait ? { majorWait: true } : {}),
-      ...(turn.midTurnSteers > 0 ? { midTurnSteers: turn.midTurnSteers } : {}),
-      ...(turn.userAborted ? { userAborted: true } : {}),
+      ...(turn.hasMechanicsCheck ? { mechanicsChecked: true } : {}),
       ...(turn.publishedRevisions.length ? { revisions: turn.publishedRevisions.map(rev => `rev:${rev.slice(0, 12)}`) } : {}),
       ...(turn.setbackRef ? { setbackRef: turn.setbackRef } : {}),
       ...(turn.milestoneRef ? { milestoneRef: turn.milestoneRef } : {}),
       ...(turn.humanMessages.length ? { userRefs: turn.humanMessages.map(msg => msg.ref) } : {}),
       ...(turn.assistantSummary ? { assistantSummary: turn.assistantSummary } : {}),
     })),
-    patience: {
-      eligible: patienceEligible,
-      practiceEligible: patiencePracticeEligible,
-      growthEligible: patienceGrowthEligible,
-      majorWaitEligible,
-      cleanSubstantiveStreak: cleanStreakTurns.length,
-      streakTurnRefs: cleanStreakTurns.map(turn => turn.ref),
-      majorWaitTurnRefs: majorWaitTurns.map(turn => turn.ref),
-      earlierInterruptionTurnRefs: earlierInterruptions.map(turn => turn.ref),
+    language: {
+      eligible: languageEligible,
+      freshTurns: freshLanguageTurns.length,
+      minTurnsRequired: minLanguageTurns,
+      freshCueCount: freshLanguageCueMessages.length,
+    },
+    inspection: {
+      eligible: inspectionEligible,
+      freshTurns: freshInspectionTurns.length,
+      minTurnsRequired: minInspectionTurns,
+      signalMessageRefs: inspectionSignalMessages.map(msg => msg.ref),
+    },
+    curiosity: {
+      eligible: curiosityEligible,
+      freshTurns: freshCuriosityTurns.length,
+      minTurnsRequired: minCuriosityTurns,
+      signalMessageRefs: curiositySignalMessages.map(msg => msg.ref),
+    },
+    planning: {
+      eligible: planningEligible,
+      freshTurns: freshPlanningTurns.length,
+      minTurnsRequired: minPlanningTurns,
+      signalMessageRefs: planningSignalMessages.map(msg => msg.ref),
+      ...(freshPlanningLayouts.length > 0 ? { savedLayoutRefs: freshPlanningLayouts.map(layout => layout.ref) } : {}),
     },
     persistence: {
       eligible: persistenceEligible,
@@ -537,9 +612,14 @@ export function extractHabitBadgeEvidence(projectPath, events, candidateKinds, p
     validRefs,
     validMessageRefs,
     freshLanguageMessageRefs,
-    streakTurnRefs,
+    freshInspectionMessageRefs,
+    freshCuriosityMessageRefs,
+    freshPlanningRefs,
     freshPersistenceRefs,
-    patience: facts.patience,
+    language: facts.language,
+    inspection: facts.inspection,
+    curiosity: facts.curiosity,
+    planning: facts.planning,
     persistence: facts.persistence,
     humanTurnCount: humanTurns.length,
     freshLanguageTurnCount: freshLanguageTurns.length,

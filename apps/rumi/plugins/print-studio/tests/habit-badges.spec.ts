@@ -1,4 +1,4 @@
-/** Verify deterministic habit badge signals, evaluator validation, v1->v2 migration, and host queueing. */
+/** Verify deterministic habit badge signals, repeat pacing, evaluator validation, DB migration, and host queueing. */
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -86,66 +86,81 @@ function modelReceipt(revision: string) {
   })}\n`
 }
 
-it('detects Patience practice streaks, voice completion grace window, and recovery growth', () => {
+it('detects Inspection, Curiosity, and Planning signals while ignoring routine requests and agent-only checks', () => {
   const project = tempDir()
   const log = buildLog()
 
-  // Turn 1: user interrupts mid-step after a tool result -> earlier interruption.
+  // Turn 1: initial build.
   log.startTurn()
-  log.user('Make a box')
+  log.user('Make a toy cart body.')
   log.stepStart(1)
   log.toolCall('c1', 'bash', { command: 'build' })
-  log.toolResult('c1', 'ok', { advanceMs: 8_000 })
-  log.user('Actually make it taller right now', randomUUID(), 2_000)
-  log.assistant('Updating now.')
+  log.toolResult('c1', modelReceipt('1'.repeat(32)))
+  log.assistant('Built the cart body.')
   log.endTurn()
 
-  // Turn 2: clean heavy turn with a Live Voice sentence completion within 4s before any tool result -> NOT a steer.
+  // Turn 2: polite command + automatic agent mechanics check -> must NOT trigger Inspection, Curiosity, or Planning.
+  log.startTurn()
+  log.user('Can you make the body blue?')
+  log.stepStart(1)
+  log.toolCall('c2', 'bash', { command: 'build' })
+  log.toolResult('c2', modelReceipt('2'.repeat(32)))
+  log.toolCall('c3', 'validation_mechanics')
+  log.toolResult('c3', JSON.stringify({ status: 'passed', report: { assemblyVerified: true } }))
+  log.assistant('Changed the body to blue and checked movement.')
+  log.endTurn()
+
+  const routine = extractHabitBadgeEvidence(project, log.events, ['inspection', 'curiosity', 'planning'])
+  expect(routine.eligibleKinds).toEqual([])
+  expect(routine.inspection.eligible).toBe(false)
+  expect(routine.curiosity.eligible).toBe(false)
+  expect(routine.planning.eligible).toBe(false)
+
+  // Turn 3: flaw-spotting with voice model pointing -> triggers Inspection.
   log.startTurn()
   const voiceId = randomUUID()
   log.voiceRef(voiceId)
-  log.user('Add a rounded lid on top', voiceId, 200)
-  log.stepStart(1)
-  log.user('with a small lip around the edge', randomUUID(), 2_000)
-  log.toolCall('c2', 'bash', { command: 'build' })
-  log.toolResult('c2', modelReceipt('1'.repeat(32)), { advanceMs: 18_000 })
-  log.toolCall('c3', 'viewer_load', {})
-  log.toolResult('c3', 'loaded')
-  log.assistant('Added the rounded lid.')
-  log.endTurn()
-
-  // Turn 3: second clean substantive turn -> triggers Patience growth path (2 clean after earlier interrupt).
-  log.startTurn()
-  log.user('The lid looks great, make the walls 3 mm thick.')
+  const inspectMsg = log.user('The front grille is floating and not attached to the frame, can you connect it?', voiceId)
   log.stepStart(1)
   log.toolCall('c4', 'bash', { command: 'build' })
-  log.toolResult('c4', modelReceipt('2'.repeat(32)), { advanceMs: 5_000 })
-  log.assistant('Walls are now 3 mm thick.')
+  log.toolResult('c4', modelReceipt('3'.repeat(32)))
+  log.assistant('Connected the grille solidly to the frame.')
   log.endTurn()
 
-  const growth = extractHabitBadgeEvidence(project, log.events, ['language', 'patience', 'persistence'])
-  expect(growth.patience).toMatchObject({
+  const inspected = extractHabitBadgeEvidence(project, log.events, ['inspection', 'curiosity', 'planning'])
+  expect(inspected.inspection).toMatchObject({
     eligible: true,
-    practiceEligible: false,
-    growthEligible: true,
-    cleanSubstantiveStreak: 2,
-    streakTurnRefs: ['turn:2', 'turn:3'],
-    earlierInterruptionTurnRefs: ['turn:1'],
+    signalMessageRefs: [`msg:${inspectMsg.seq}`],
   })
-  expect(growth.facts.messages.find(m => m.text.includes('rounded lid'))?.pointedAtModel).toBe(true)
+  expect(inspected.facts.messages.find(m => m.ref === `msg:${inspectMsg.seq}`)?.pointedAtModel).toBe(true)
+  expect(inspected.curiosity.eligible).toBe(false)
 
-  // Turn 4: third consecutive clean substantive turn -> also unlocks practiceEligible.
+  // Turn 4: genuine how/why question -> triggers Curiosity.
   log.startTurn()
-  log.user('Add a chamfer to the bottom edge.')
+  const curiosityMsg = log.user('How could we make the front wheels turn from the steering wheel? What kind of mechanism works best?')
+  log.assistant('A rack-and-pinion gear connects the steering column to both wheel pivots.')
+  log.endTurn()
+
+  const curious = extractHabitBadgeEvidence(project, log.events, ['curiosity'])
+  expect(curious.curiosity).toMatchObject({
+    eligible: true,
+    signalMessageRefs: [`msg:${curiosityMsg.seq}`],
+  })
+
+  // Turn 5: multi-part coordination ahead of time -> triggers Planning.
+  log.startTurn()
+  const planMsg = log.user('First let us mount the steering rack in front of the wheels, then connect the column geared to the rack so everything has room to turn.')
   log.stepStart(1)
   log.toolCall('c5', 'bash', { command: 'build' })
-  log.toolResult('c5', modelReceipt('3'.repeat(32)), { advanceMs: 5_000 })
-  log.assistant('Added bottom chamfer.')
+  log.toolResult('c5', modelReceipt('4'.repeat(32)))
+  log.assistant('Built the rack-and-pinion steering layout in front of the wheels.')
   log.endTurn()
 
-  const practice = extractHabitBadgeEvidence(project, log.events, ['patience'])
-  expect(practice.patience.practiceEligible).toBe(true)
-  expect(practice.patience.cleanSubstantiveStreak).toBe(3)
+  const planned = extractHabitBadgeEvidence(project, log.events, ['planning'])
+  expect(planned.planning).toMatchObject({
+    eligible: true,
+    signalMessageRefs: [`msg:${planMsg.seq}`],
+  })
 })
 
 it('distinguishes cross-turn setbacks and stopping points from agent-only retries or unresolved errors', () => {
@@ -201,6 +216,75 @@ it('distinguishes cross-turn setbacks and stopping points from agent-only retrie
   expect(settled.persistence.stoppingPoints.map(point => point.kind)).toEqual(['validation-accepted', 'print-handoff'])
 })
 
+it('enforces calmed-down repeat pacing and non-overlapping watermarks for Language, Inspection, Curiosity, and Planning', () => {
+  const project = tempDir()
+  const log = buildLog()
+
+  // Turns 1-2: initial specific build unlocks Language #1 after 2 turns.
+  log.startTurn()
+  log.user('Make a 60 mm tray with 3 mm walls.')
+  log.stepStart(1)
+  log.toolCall('l1', 'bash')
+  log.toolResult('l1', modelReceipt('1'.repeat(32)))
+  log.assistant('Built the tray.')
+  log.endTurn()
+
+  log.startTurn()
+  log.user('Round the outer corners with a 4 mm bevel and center a 12 mm notch on the front lip.')
+  log.stepStart(1)
+  log.toolCall('l2', 'bash')
+  log.toolResult('l2', modelReceipt('2'.repeat(32)))
+  log.assistant('Added the bevel and notch.')
+  log.endTurn()
+
+  const firstLangSeq = log.events.at(-1)!.seq
+  expect(extractHabitBadgeEvidence(project, log.events, ['language']).language).toMatchObject({
+    eligible: true, freshTurns: 2, minTurnsRequired: 2,
+  })
+
+  const priorAfterFirst = {
+    language: { count: 1, lastEarnedAt: '2026-11-27T00:00:00.000Z', lastSessionTurnEndSeq: firstLangSeq, recentEvidence: ['Specified tray sizes and front notch.'] },
+    inspection: { count: 1, lastEarnedAt: '2026-11-27T00:00:00.000Z', lastSessionTurnEndSeq: firstLangSeq, recentEvidence: ['Caught thin wall.'] },
+  }
+
+  // Next 5 fresh turns (turns 3..7): Language #2 requires 6 fresh turns, so turns 3..7 stay ineligible!
+  for (let i = 1; i <= 5; i += 1) {
+    log.startTurn()
+    log.user(i === 5
+      ? 'The divider wall has a gap and is not attached to the base.'
+      : `Add a ${i + 2} mm divider aligned ${i * 5} mm from the left wall.`)
+    log.stepStart(1)
+    log.toolCall(`r${i}`, 'bash')
+    log.toolResult(`r${i}`, modelReceipt(String(i + 2).repeat(32)))
+    log.assistant(`Updated step ${i}.`)
+    log.endTurn()
+
+    const check = extractHabitBadgeEvidence(project, log.events, ['language', 'inspection'], priorAfterFirst)
+    expect(check.language.eligible).toBe(false)
+    if (i < 5) expect(check.inspection.eligible).toBe(false)
+    else expect(check.inspection.eligible).toBe(true) // 5th fresh turn unlocks Inspection #2!
+  }
+
+  // 6th fresh turn after Language #1 watermark: Language #2 now unlocks!
+  log.startTurn()
+  log.user('Keep the dividers 3 mm thick and add a 2 mm chamfer around the inside floor.')
+  log.assistant('Added the chamfer.')
+  log.endTurn()
+
+  const secondLang = extractHabitBadgeEvidence(project, log.events, ['language'], priorAfterFirst)
+  expect(secondLang.language).toMatchObject({
+    eligible: true, freshTurns: 6, minTurnsRequired: 6,
+  })
+
+  // After Language #2, Language #3 requires 10 fresh turns (escalating cooldown).
+  const priorAfterSecond = {
+    language: { count: 2, lastEarnedAt: '2026-11-28T00:00:00.000Z', lastSessionTurnEndSeq: firstLangSeq, recentEvidence: ['Two awards.'] },
+  }
+  expect(extractHabitBadgeEvidence(project, log.events, ['language'], priorAfterSecond).language).toMatchObject({
+    eligible: false, freshTurns: 6, minTurnsRequired: 10,
+  })
+})
+
 it('validates evaluator citations, sanitizes leaked ref IDs, and skips model calls when ineligible', async () => {
   const project = tempDir()
   const log = buildLog()
@@ -216,7 +300,7 @@ it('validates evaluator citations, sanitizes leaked ref IDs, and skips model cal
   // Single short turn -> zero LLM calls.
   await expect(reviewHabitBadges({ llm: { prepareCall } }, {
     session: { id: 's1' }, project: { path: project }, turnEndSeq: log.events.at(-1)!.seq,
-    events: log.events, unearnedKinds: ['language', 'patience', 'persistence'],
+    events: log.events, unearnedKinds: ['language', 'inspection', 'curiosity', 'planning', 'persistence'],
     signal: new AbortController().signal, recordRequest: async record => { records.push(record) },
   }, config)).resolves.toEqual([])
   expect(prepareCall).not.toHaveBeenCalled()
@@ -239,8 +323,8 @@ it('validates evaluator citations, sanitizes leaked ref IDs, and skips model cal
       yield {
         type: 'text-delta', index: 0, text: JSON.stringify({
           findings: [
-            // Invalid ref -> dropped.
-            { kind: 'patience', path: 'practice', signals: ['P1'], refs: ['turn:99', 'turn:1'], evidence: 'Waited.' },
+            // Ineligible kind + invalid ref -> dropped.
+            { kind: 'inspection', path: 'practice', signals: ['I1'], refs: ['turn:99', 'turn:1'], evidence: 'Spotted flaw.' },
             // Valid language finding, but leaks internal msg: ref -> sanitized to plain child-safe text.
             { kind: 'language', path: 'growth', signals: ['L2', 'L5'], refs: [`msg:${firstMsg.seq}`, `msg:${second.seq}`],
               evidence: 'In msg:4 the user gave exact lid dimensions.' },
@@ -253,7 +337,7 @@ it('validates evaluator citations, sanitizes leaked ref IDs, and skips model cal
 
   const awards = await reviewHabitBadges({ llm: { prepareCall: mockPrepare } }, {
     session: { id: 's1' }, project: { path: project }, turnEndSeq: log.events.at(-1)!.seq,
-    events: log.events, unearnedKinds: ['language', 'patience', 'persistence'],
+    events: log.events, unearnedKinds: ['language', 'inspection', 'curiosity', 'planning', 'persistence'],
     signal: new AbortController().signal, recordRequest: async record => { records.push(record) },
   }, config)
 
@@ -268,7 +352,7 @@ it('validates evaluator citations, sanitizes leaked ref IDs, and skips model cal
   expect(records).toHaveLength(1)
 })
 
-it('migrates v1 badge databases to v2 without losing mechanical awards and queues scopes independently', () => {
+it('migrates v1 badge databases to v3 without losing mechanical awards and queues scopes independently', () => {
   const dir = tempDir()
   const dbPath = join(dir, 'badges.sqlite')
   const v1 = new DatabaseSync(dbPath)
@@ -328,67 +412,17 @@ it('migrates v1 badge databases to v2 without losing mechanical awards and queue
   })
 })
 
-it('enforces non-overlapping watermarks for repeatable Patience, Language, and Persistence awards', () => {
-  const project = tempDir()
-  const log = buildLog()
+it('migrates v2 badge databases to v3, stores repeatable new habit awards, and hides retired kinds in host collection', async () => {
+  const home = tempDir('rumi-habit-v2-')
+  const workspace = join(home, 'workspace')
+  const projectId = randomUUID()
+  const project = join(workspace, projectId)
+  mkdirSync(project, { recursive: true })
+  const sessionId = randomUUID()
+  writeFileSync(join(project, 'project.json'), JSON.stringify({ id: projectId, name: 'Box Kart', type: 'print', sessionIds: [sessionId] }))
 
-  // Turns 1-3: earn Patience #1 (3 clean substantive turns with heavy wait).
-  for (let i = 1; i <= 3; i += 1) {
-    log.startTurn()
-    log.user(`Step ${i}: make wall ${i + 2} mm thick`)
-    log.stepStart(1)
-    log.toolCall(`p${i}`, 'bash')
-    log.toolResult(`p${i}`, modelReceipt(String(i).repeat(32)), { advanceMs: i === 1 ? 18_000 : 6_000 })
-    log.assistant(`Finished step ${i}.`)
-    log.endTurn()
-  }
-  const firstPatienceSeq = log.events.at(-1)!.seq
-  const firstPass = extractHabitBadgeEvidence(project, log.events, ['patience'])
-  expect(firstPass.patience.practiceEligible).toBe(true)
-
-  // Turn 4 (short regular turn after watermark): must NOT re-trigger Patience immediately.
-  log.startTurn()
-  log.user('Round the top edge by 2 mm.')
-  log.stepStart(1)
-  log.toolCall('p4', 'bash')
-  log.toolResult('p4', modelReceipt('4'.repeat(32)), { advanceMs: 5_000 })
-  log.assistant('Rounded the top edge.')
-  log.endTurn()
-
-  const priorAfterFirst = {
-    patience: { count: 1, lastEarnedAt: '2026-11-27T00:00:00.000Z', lastSessionTurnEndSeq: firstPatienceSeq, recentEvidence: ['Waited through steps 1-3.'] },
-  }
-  const noDoubleCount = extractHabitBadgeEvidence(project, log.events, ['patience'], priorAfterFirst)
-  expect(noDoubleCount.patience.eligible).toBe(false)
-  expect(noDoubleCount.eligibleKinds).toEqual([])
-
-  // Turn 5: major wait (validation_mechanics) after watermark -> eligible for Patience #2!
-  log.startTurn()
-  log.user('Run the full mechanics check on the hinge.')
-  log.stepStart(1)
-  log.toolCall('p5', 'validation_mechanics')
-  log.toolResult('p5', JSON.stringify({ status: 'passed', report: { assemblyVerified: true } }), { advanceMs: 35_000 })
-  log.assistant('Mechanics check passed!')
-  log.endTurn()
-
-  const secondPatience = extractHabitBadgeEvidence(project, log.events, ['patience'], priorAfterFirst)
-  expect(secondPatience.patience.eligible).toBe(true)
-  expect(secondPatience.patience.majorWaitEligible).toBe(true)
-  expect(secondPatience.patience.streakTurnRefs).toEqual(['turn:4', 'turn:5'])
-
-  // Language watermark: only fresh turns after watermark qualify.
-  const priorLang = {
-    language: { count: 1, lastEarnedAt: '2026-11-27T00:00:00.000Z', lastSessionTurnEndSeq: firstPatienceSeq, recentEvidence: ['Specified wall thickness.'] },
-  }
-  const repeatLang = extractHabitBadgeEvidence(project, log.events, ['language'], priorLang)
-  expect(repeatLang.eligibleKinds).toEqual(['language'])
-  expect(repeatLang.freshLanguageTurnCount).toBe(2)
-  expect(repeatLang.facts.priorAwards?.language).toMatchObject({ count: 1 })
-})
-
-it('migrates v2 badge databases to v3 and stores multiple habit awards per project', () => {
-  const dir = tempDir()
-  const dbPath = join(dir, 'badges-v2.sqlite')
+  const dbPath = join(home, 'print-studio', 'badges.sqlite')
+  mkdirSync(join(home, 'print-studio'), { recursive: true })
   const v2 = new DatabaseSync(dbPath)
   try {
     v2.exec(`CREATE TABLE reviews (
@@ -406,22 +440,37 @@ it('migrates v2 badge databases to v3 and stores multiple habit awards per proje
     );
     PRAGMA application_id=1380074567;
     PRAGMA user_version=2`)
+    // Legacy retired badge kind stored in an older DB.
     v2.prepare('INSERT INTO awards VALUES(?,?,?,?,?,?,?)').run(
-      'proj-2', 'patience', 'old-pat-1', '2026-11-27T01:00:00.000Z', 'sess-2', 4,
-      JSON.stringify({ kind: 'patience', category: 'habit', path: 'practice', signals: ['P1'], evidence: 'Waited through builds.' }),
+      projectId, 'patience', 'old-retired-1', '2026-11-27T01:00:00.000Z', sessionId, 4,
+      JSON.stringify({ kind: 'patience', category: 'habit', path: 'practice', signals: ['P1'], evidence: 'Legacy award.' }),
     )
   } finally { v2.close() }
 
   const store = openBadgeStore(dbPath)
-  disposers.push(() => store.close())
-  store.enqueue('proj-2', 'sess-2', 12, { kinds: ['patience'] }, 'habit')
-  const job = store.take('proj-2')
+  store.enqueue(projectId, sessionId, 12, { kinds: ['inspection'] }, 'habit')
+  const job = store.take(projectId)
   const inserted = store.commit(job, [{
-    kind: 'patience', category: 'habit', path: 'growth', signals: ['P5', 'P3'],
-    evidence: 'Settled down and waited for the validation run.', evidenceRefs: ['turn:5', 'turn:6'],
+    kind: 'inspection', category: 'habit', path: 'growth', signals: ['I1', 'I5'],
+    evidence: 'Spotted the floating bumper and attached it flush to the chassis.', evidenceRefs: ['msg:8', 'turn:5'],
   }])
-  expect(inserted).toMatchObject([{ kind: 'patience', path: 'growth' }])
-  expect(store.awards().filter(a => a.kind === 'patience')).toHaveLength(2)
+  expect(inserted).toMatchObject([{ kind: 'inspection', path: 'growth' }])
+  expect(store.priorHabitAwards(projectId, sessionId).inspection).toMatchObject({ count: 1, lastSessionTurnEndSeq: 12 })
+  store.close()
+
+  // Host collection omits retired badge kinds without touching SQLite rows.
+  let dispose: (() => Promise<void>) | undefined
+  const host = createBadgeHost({
+    rumiProjectScope: { workspaceRoot: workspace },
+    logger: { warn: vi.fn() },
+    sessionQuery: { observeSession: vi.fn() },
+    on() {},
+    async parallel() {},
+    effect(fn: () => () => Promise<void>) { dispose = fn() },
+  }, { databasePath: dbPath, config: {}, capture: capturePrintBadgeRevisions, review: async () => [], reviewHabits: async () => [] })
+  disposers.push(async () => { await dispose?.() })
+
+  expect(host.collection(null).awards.map(a => a.kind)).toEqual(['inspection'])
 })
 
 it('queues and announces habit awards alongside mechanical reviews in createBadgeHost', async () => {
@@ -450,8 +499,8 @@ it('queues and announces habit awards alongside mechanical reviews in createBadg
   }
 
   const reviewHabits = vi.fn(async () => [{
-    kind: 'language', category: 'habit', path: 'practice', signals: ['L1', 'L2'],
-    evidence: 'Described exact box dimensions and lid placement.', evidenceRefs: ['msg:1', 'msg:4'],
+    kind: 'planning', category: 'habit', path: 'practice', signals: ['P1', 'P2'],
+    evidence: 'Planned how the lid, hinge, and front latch fit together before building.', evidenceRefs: ['msg:1', 'turn:1'],
   }])
   const host = createBadgeHost(ctx, {
     databasePath: join(home, 'print-studio', 'badges.sqlite'),
@@ -475,10 +524,10 @@ it('queues and announces habit awards alongside mechanical reviews in createBadg
 
   expect(reviewHabits).toHaveBeenCalledOnce()
   expect(host.collection(projectId).awards).toMatchObject([{
-    kind: 'language', category: 'habit', projectName: 'Treasure Box',
+    kind: 'planning', category: 'habit', projectName: 'Treasure Box',
   }])
   expect(announcements).toMatchObject([{
-    projectId, projectName: 'Treasure Box', awards: [{ kind: 'language' }],
+    projectId, projectName: 'Treasure Box', awards: [{ kind: 'planning', label: 'Planning', category: 'habit' }],
   }])
 })
 

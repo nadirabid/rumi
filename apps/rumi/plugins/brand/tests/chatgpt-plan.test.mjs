@@ -309,3 +309,65 @@ it('preserves native OpenAI Responses replay state without degrading assistant h
   assert.equal(reasoningItem?.encrypted_content, 'enc_blob_1')
   assert.equal(callItem?.id, 'fc_native_42')
 })
+
+it('lists only the latest Sol and latest Astra while keeping older saved models resolvable', async () => {
+  const { adapter } = await mount({ kind: 'grant', payload: {
+    token: { type: 'oauth', access: 'fixture', expires: Date.now() + 60000 },
+    models: [
+      { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', tiers: ['auto', 'priority', 'ultrafast'] },
+      { id: 'gpt-6.1-sol', name: 'GPT-6.1 Sol', tiers: ['auto', 'priority'] },
+      { id: 'gpt-6-astra', name: 'GPT-6 Astra', tiers: ['auto', 'priority'] },
+      { id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra', tiers: ['auto', 'priority'] },
+      { id: 'gpt-6-luna', name: 'GPT-6 Luna', tiers: ['auto', 'priority'] },
+      { id: 'gpt-5.6-sol', name: 'GPT-5.6 Sol', tiers: ['auto'] },
+    ],
+  } })
+  const listed = await adapter.listModels(provider)
+  assert.deepEqual(listed.map(m => m.id), ['gpt-6.2-sol', 'gpt-6.2-astra'])
+  assert.equal((await adapter.resolveModel(provider, 'gpt-6.2-astra')).name, 'GPT-6.2 Astra')
+  assert.equal((await adapter.resolveModel(provider, 'gpt-6.1-sol')).name, 'GPT-6.1 Sol')
+  assert.equal((await adapter.resolveModel(provider, 'gpt-6-astra')).name, 'GPT-6 Astra')
+})
+
+it('refreshes stale ChatGPT catalogs to discover newer Astra/Sol models and falls back offline', async (t) => {
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const request = new Request(url, options)
+    assert.equal(request.url, 'https://api.openai.com/v1/models')
+    assert.equal(request.headers.get('authorization'), 'Bearer fresh-token')
+    calls++
+    return Response.json({ models: [
+      { slug: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol', visibility: 'list', service_tiers: [{ id: 'priority' }, { id: 'ultrafast' }] },
+      { slug: 'gpt-6.2-astra', display_name: 'GPT-6.2-Astra', visibility: 'list', service_tiers: [{ id: 'priority' }] },
+      { slug: 'gpt-6-astra', display_name: 'GPT-6-Astra', visibility: 'list', service_tiers: [{ id: 'priority' }] },
+      { slug: 'gpt-6-luna', display_name: 'GPT-6-Luna', visibility: 'list', service_tiers: [] },
+      { slug: 'gpt-6.2-astra-hidden', display_name: 'Hidden', visibility: 'hide', service_tiers: [] },
+    ] })
+  })
+  const { adapter, accountRecord } = await mount({ kind: 'grant', payload: {
+    token: { type: 'oauth', access: 'fresh-token', expires: Date.now() + 60000 },
+    models: [
+      { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', tiers: ['auto', 'ultrafast'] },
+      { id: 'gpt-6-astra', name: 'GPT-6-Astra', tiers: ['auto'] },
+    ],
+  } }, { catalogRefreshIntervalMs: 60000 })
+  const listed = await adapter.listModels(provider)
+  assert.equal(calls, 1)
+  assert.deepEqual(listed.map(m => m.id), ['gpt-6.2-sol', 'gpt-6.2-astra'])
+  assert.equal(accountRecord().payload.catalogVersion, 2)
+  // Second call within the refresh interval reuses the saved catalog.
+  assert.deepEqual((await adapter.listModels(provider)).map(m => m.id), ['gpt-6.2-sol', 'gpt-6.2-astra'])
+  assert.equal(calls, 1)
+
+  // Offline / failed discovery retains the cached catalog without failing.
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 503 }))
+  const offline = await mount({ kind: 'grant', payload: {
+    token: { type: 'oauth', access: 'offline-token', expires: Date.now() + 60000 },
+    models: [
+      { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', tiers: ['auto'] },
+      { id: 'gpt-6-astra', name: 'GPT-6-Astra', tiers: ['auto'] },
+      { id: 'gpt-6-luna', name: 'GPT-6-Luna', tiers: ['auto'] },
+    ],
+  } }, { catalogRefreshIntervalMs: 60000 })
+  assert.deepEqual((await offline.adapter.listModels(provider)).map(m => m.id), ['gpt-6.2-sol', 'gpt-6-astra'])
+})

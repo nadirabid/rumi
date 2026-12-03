@@ -64,3 +64,4 @@
       name: '@rumi/brand/chatgpt'
       config:
         solServiceTier: ultrafast
+        catalogRefreshIntervalMs: 3600000

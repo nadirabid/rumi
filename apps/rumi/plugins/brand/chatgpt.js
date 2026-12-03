@@ -10,6 +10,7 @@ import { LlmError, resolveImageAttachmentAccess, resolveRetryPolicy } from '@dee
 /** Processing tier and request limits for the ChatGPT account route. */
 export const Config = z.object({
   solServiceTier: z.enum(['auto', 'ultrafast']).default('auto'),
+  catalogRefreshIntervalMs: z.int().nonnegative().max(2_147_483_647).default(0),
   streamIdleTimeoutMs: z.int().positive().max(2_147_483_647).default(120_000),
   maxRequestImageBytes: z.int().min(4).default(32_000_000),
   maxRequestImages: z.int().positive().default(20),
@@ -23,6 +24,44 @@ export const inject = ['connection', 'credentials', 'llm', 'storageDomain']
 const route = 'rumi-chatgpt'
 const account = credentialKey(route, 'account')
 const install = credentialKey(route, 'installation')
+const CATALOG_VERSION = 2
+const CATALOG_RETRY_COOLDOWN_MS = 60_000
+const featuredPattern = /^gpt-(\d+(?:\.\d+)*)-(sol|astra)$/i
+
+function parseFeatured(id) {
+  const match = typeof id === 'string' && featuredPattern.exec(id.trim())
+  if (!match) return null
+  return { family: match[2].toLowerCase(), version: match[1].split('.').map(Number) }
+}
+
+function compareVersions(a, b) {
+  const len = Math.max(a.length, b.length)
+  for (let i = 0; i < len; i++) {
+    const diff = (a[i] ?? 0) - (b[i] ?? 0)
+    if (diff !== 0) return diff
+  }
+  return 0
+}
+
+function isUltrafastDefaultSol(id) {
+  const parsed = parseFeatured(id)
+  return parsed?.family === 'sol' && compareVersions(parsed.version, [6, 2]) >= 0
+}
+
+/** Return only the newest Sol and newest Astra entries for picker surfaces. */
+function latestSolAndAstra(items) {
+  const best = { sol: null, astra: null }
+  for (const item of items) {
+    const parsed = parseFeatured(item.id)
+    if (!parsed) continue
+    const current = best[parsed.family]
+    if (!current || compareVersions(parsed.version, current.version) > 0) {
+      best[parsed.family] = { item, version: parsed.version }
+    }
+  }
+  const featured = [best.sol?.item, best.astra?.item].filter(Boolean)
+  return featured.length ? featured : items
+}
 
 const tierSchema = z.enum(['auto', 'priority', 'ultrafast'])
 const speedPreferences = defineDomain({ name: 'rumi_model_speed', version: 1,
@@ -75,7 +114,7 @@ async function accountCatalog(accessToken, models, signal) {
     headers: { Authorization: 'Bearer ' + accessToken } })
   if (!response.ok) throw new Error('ChatGPT model discovery failed')
   const catalog = (await response.json()).models.filter(item => item.visibility === 'list' &&
-    (item.slug === 'gpt-6.2-sol' || models.some(m => m.id === item.slug && m.api === 'openai-responses')))
+    (Boolean(parseFeatured(item.slug)) || models.some(m => m.id === item.slug && m.api === 'openai-responses')))
     .map(item => ({ id: item.slug, name: item.display_name, tiers: ['auto', ...new Set(
       (item.service_tiers ?? []).map(tier => tier.id).filter(id => id === 'priority' || id === 'ultrafast'))] }))
   if (!catalog.length) throw new Error('No compatible ChatGPT models')
@@ -118,16 +157,20 @@ export async function apply(ctx, config) {
   const oauth = native.auth.oauth
   const models = native.getModels()
   const sol = models.find(m => m.id === 'gpt-6.1-sol')
+  const astra = models.find(m => m.id === 'gpt-6-astra') ?? sol
   const domain = await ctx.storageDomain.open(speedPreferences)
   ctx.effect(() => () => domain.close())
   const preferences = domain.table('selections')
   const keyFor = (sessionId, model) => createHash('sha256').update(JSON.stringify([sessionId, model])).digest('hex')
   function requested(sessionId, model, tiers) {
     const saved = sessionId && preferences.get(keyFor(sessionId, model))?.requested
-    const tier = saved || (model === 'gpt-6.2-sol' ? config.solServiceTier : 'auto')
+    const tier = saved || (isUltrafastDefaultSol(model) ? config.solServiceTier : 'auto')
     return !tiers || tiers.includes(tier) ? tier : 'auto'
   }
+  const shutdown = new AbortController()
   let attempt
+  let catalogRefresh
+  let lastCatalogAttemptAt = 0
   let failed = false
   let choices = []
   const provider = {
@@ -156,23 +199,62 @@ export async function apply(ctx, config) {
       throw new LlmError('Sign in to your ChatGPT plan in Models.', 'MISSING_CREDENTIAL')
     return record.payload.token
   }
+  function needsCatalogRefresh(record) {
+    if (config.catalogRefreshIntervalMs <= 0) return false
+    const token = record?.payload?.token
+    if (token?.type !== 'oauth' || !token.access || token.expires <= Date.now()) return false
+    if (record.payload.catalogVersion !== CATALOG_VERSION) return true
+    const refreshedAt = record.payload.catalogRefreshedAt
+    if (!Number.isFinite(refreshedAt)) return true
+    return Date.now() - refreshedAt >= config.catalogRefreshIntervalMs
+  }
+  async function refreshCatalog(record) {
+    if (catalogRefresh) return catalogRefresh
+    if (Date.now() - lastCatalogAttemptAt < CATALOG_RETRY_COOLDOWN_MS) return record
+    const token = grant(record)
+    if (token.expires <= Date.now()) return record
+    const bearer = token.access
+    lastCatalogAttemptAt = Date.now()
+    const work = (async () => {
+      try {
+        const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(5000)])
+        const catalog = await accountCatalog(bearer, models, signal)
+        const updated = await ctx.credentials.modifyRecord(account, async current => {
+          if (current?.payload?.token?.access !== bearer) return undefined
+          return { ...current, payload: { ...current.payload, models: catalog,
+            catalogVersion: CATALOG_VERSION, catalogRefreshedAt: Date.now() } }
+        })
+        restoreModels(updated)
+        return updated
+      } catch (_refreshError) {
+        // Retain the saved catalog when discovery is offline or fails transiently.
+        return record
+      }
+    })().finally(() => { if (catalogRefresh === work) catalogRefresh = undefined })
+    catalogRefresh = work
+    return work
+  }
   async function access() {
     let record = await ctx.credentials.readRecord(account)
+    let renewed = false
     if (grant(record).expires <= Date.now()) {
       record = await ctx.credentials.modifyRecord(account, async current => {
         const token = grant(current)
         if (token.expires > Date.now()) return undefined
         const refreshed = await refreshGrant(token)
+        renewed = Boolean(refreshed)
         return { kind: 'grant', payload: refreshed ? { ...current.payload, token: refreshed }
           : { models: current.payload.models, clientId: token.clientId ?? null, reauthRequired: true } }
       })
     }
     restoreModels(record)
-    return grant(record).access
+    const token = grant(record).access
+    if (renewed && needsCatalogRefresh(record)) void refreshCatalog(record)
+    return token
   }
   function restoreModels(record) {
     choices = (record?.payload?.models ?? []).map(item => {
-      const template = models.find(m => m.id === item.id) ?? sol
+      const template = models.find(m => m.id === item.id) ?? (parseFeatured(item.id)?.family === 'astra' ? astra : sol)
       return { ...template, provider: route, id: item.id, name: item.name, tiers: item.tiers,
         compat: { ...template.compat, supportsToolSearch: false } }
     })
@@ -191,14 +273,15 @@ export async function apply(ctx, config) {
     retryPolicy: resolveRetryPolicy(undefined, `${route}.retryPolicy`),
   }]])
   class ChatGPTAdapter extends PiAiAdapter {
-    /** The saved catalog can be read without rotating the inference credential. */
+    /** Return only the latest Sol and latest Astra for picker menus without rotating expired grants. */
     async listModels(providerId) {
       if (providerId !== route) return super.listModels(providerId)
-      const record = await ctx.credentials.readRecord(account)
+      let record = await ctx.credentials.readRecord(account)
       if (!record) return []
       grant(record)
+      if (needsCatalogRefresh(record)) record = await refreshCatalog(record)
       restoreModels(record)
-      return choices.map(model => ({ provider: route, id: model.id, name: model.name, inputModalities: [...model.input] }))
+      return latestSolAndAstra(choices).map(model => ({ provider: route, id: model.id, name: model.name, inputModalities: [...model.input] }))
     }
   }
   ctx.llm.registerAdapter([route], new ChatGPTAdapter({ profiles: () => profiles, auth: {}, resolveApiKey: access,
@@ -221,11 +304,15 @@ export async function apply(ctx, config) {
     const saved = await ctx.credentials.modifyRecord(account, async current => {
       signal.throwIfAborted()
       if (registration(current) !== registration(previous)) throw new Error('ChatGPT connection changed during sign-in')
-      return { kind: 'grant', payload: { token, models: catalog } }
+      return { kind: 'grant', payload: { token, models: catalog, catalogVersion: CATALOG_VERSION, catalogRefreshedAt: Date.now() } }
     })
     restoreModels(saved)
   }
-  ctx.effect(() => async () => { attempt?.controller.abort(); await attempt?.done })
+  ctx.effect(() => async () => {
+    shutdown.abort()
+    attempt?.controller.abort()
+    await Promise.allSettled([attempt?.done, catalogRefresh])
+  })
   // Earlier grants stored model names only. Refresh their catalog once without a new login.
   async function tiersFor(model) {
     let record = await ctx.credentials.readRecord(account)
@@ -236,7 +323,8 @@ export async function apply(ctx, config) {
       const catalog = await accountCatalog(bearer, models, AbortSignal.timeout(15000))
       record = await ctx.credentials.modifyRecord(account, async current => {
         if (grant(current).access !== bearer) throw new Error('ChatGPT account changed')
-        return { ...current, payload: { ...current.payload, models: catalog } }
+        return { ...current, payload: { ...current.payload, models: catalog,
+          catalogVersion: CATALOG_VERSION, catalogRefreshedAt: Date.now() } }
       })
       restoreModels(record)
     }

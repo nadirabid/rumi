@@ -512,95 +512,25 @@ def bounds(obj) -> tuple[Vec3, Vec3]:
     return (Vec3((bb.min.X, bb.min.Y, bb.min.Z)), Vec3((bb.max.X, bb.max.Y, bb.max.Z)))
 
 
-def distance(a, b) -> float:
-    """Exact OpenCASCADE minimum surface-to-surface distance in millimetres between two parts."""
-    import numpy as np
-    from OCP.Bnd import Bnd_Box
-    from OCP.BRep import BRep_Builder, BRep_Tool
-    from OCP.BRepBndLib import BRepBndLib
-    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
-    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
-    from OCP.TopAbs import TopAbs_FACE, TopAbs_IN, TopAbs_ON, TopAbs_SOLID, TopAbs_VERTEX
-    from OCP.TopExp import TopExp_Explorer
-    from OCP.TopoDS import TopoDS, TopoDS_Compound
+def distance(a, b, limit: float | None = None) -> float | None:
+    """Exact OpenCASCADE minimum surface-to-surface distance in millimetres between two parts.
 
-    pa = _as_part(a)
-    pb = _as_part(b)
-    sa = pa.wrapped
-    sb = pb.wrapped
+    When `limit` is set, returns `None` whenever the exact distance strictly exceeds `limit`.
+    """
+    cad_mod = _load_core_module('rumi_cad.py')
+    return cad_mod['distance'](_as_part(a), _as_part(b), limit=limit)
 
-    def _face_boxes(shape):
-        faces = []
-        mins = []
-        maxs = []
-        exp = TopExp_Explorer(shape, TopAbs_FACE)
-        while exp.More():
-            face = TopoDS.Face(exp.Current())
-            bb = Bnd_Box()
-            BRepBndLib.Add_s(face, bb, False)
-            if not bb.IsVoid():
-                c0, c1 = bb.CornerMin(), bb.CornerMax()
-                faces.append(face)
-                mins.append((c0.X(), c0.Y(), c0.Z()))
-                maxs.append((c1.X(), c1.Y(), c1.Z()))
-            exp.Next()
-        if not faces:
-            return [], np.zeros((0, 3), dtype=np.float64), np.zeros((0, 3), dtype=np.float64)
-        return faces, np.array(mins, dtype=np.float64), np.array(maxs, dtype=np.float64)
 
-    fa, amin, amax = _face_boxes(sa)
-    fb, bmin, bmax = _face_boxes(sb)
-    if len(fa) * len(fb) <= 64 or not fa or not fb:
-        return float(pa.distance_to(pb))
+def check_poses(moving, obstacles, poses, limit: float | None = None) -> list[dict]:
+    """Measure exact B-Rep clearance of `moving` against static `obstacles` across many poses.
 
-    # Check exact solid containment when bounding boxes overlap.
-    loa, hia = amin.min(axis=0), amax.max(axis=0)
-    lob, hib = bmin.min(axis=0), bmax.max(axis=0)
-    if np.all((hia >= lob - 1e-6) & (hib >= loa - 1e-6)):
-        for src, dst in ((sa, sb), (sb, sa)):
-            sexp = TopExp_Explorer(src, TopAbs_SOLID)
-            while sexp.More():
-                vexp = TopExp_Explorer(sexp.Current(), TopAbs_VERTEX)
-                if vexp.More():
-                    pnt = BRep_Tool.Pnt_s(TopoDS.Vertex(vexp.Current()))
-                    if BRepClass3d_SolidClassifier(dst, pnt, 1e-7).State() in (TopAbs_IN, TopAbs_ON):
-                        return 0.0
-                sexp.Next()
-
-    # Exact branch-and-bound: evaluate the closest face-AABB pair to get a tight upper bound,
-    # then run BRepExtrema only on face pairs whose AABB separation does not exceed that bound.
-    d_ab = np.maximum(0.0, np.maximum(amin[:, None, :] - bmax[None, :, :], bmin[None, :, :] - amax[:, None, :]))
-    dist2 = (d_ab * d_ab).sum(axis=2)
-    flat_min = int(np.argmin(dist2))
-    best_i, best_j = divmod(flat_min, len(fb))
-    seed = BRepExtrema_DistShapeShape(fa[best_i], fb[best_j])
-    seed.Perform()
-    if not seed.IsDone():
-        return float(pa.distance_to(pb))
-    ub = float(seed.Value())
-    if ub <= 1e-9:
-        return 0.0
-
-    # Refine upper bound across a few nearest-box face pairs to prune far faces before compound extrema.
-    close_mask = dist2 <= (ub + 1e-6) ** 2
-    ia = np.nonzero(close_mask.any(axis=1))[0]
-    ib = np.nonzero(close_mask.any(axis=0))[0]
-    if len(ia) == 1 and len(ib) == 1:
-        return ub
-    bldr = BRep_Builder()
-    ca = TopoDS_Compound()
-    bldr.MakeCompound(ca)
-    for idx in ia:
-        bldr.Add(ca, fa[int(idx)])
-    cb = TopoDS_Compound()
-    bldr.MakeCompound(cb)
-    for idx in ib:
-        bldr.Add(cb, fb[int(idx)])
-    ext = BRepExtrema_DistShapeShape(ca, cb)
-    ext.Perform()
-    if not ext.IsDone():
-        return float(pa.distance_to(pb))
-    return float(ext.Value())
+    Precomputes obstacle and rest-pose face bounds once so multi-pose sweeps run ~100x faster
+    than calling `shape.distance_to(...)` in a loop. Each pose may be `(label, spec)` or `spec`,
+    where `spec` is a dict (`{'rotate': ..., 'translate': ...}`), a list of transform dicts,
+    a `build123d.Location`, or a pre-transformed `CadPart`/`Shape`.
+    """
+    cad_mod = _load_core_module('rumi_cad.py')
+    return cad_mod['check_poses'](moving, obstacles, poses, limit=limit)
 
 
 def require_one_solid(obj: CadPart, recipe: str, hint: str):

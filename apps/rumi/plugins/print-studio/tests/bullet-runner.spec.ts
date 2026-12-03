@@ -104,3 +104,22 @@ it('retains motion probes but withholds acceptance without separate assembly pat
   expect(result).toMatchObject({ status: 'review', assemblyVerified: false,
     checks: [{ code: 'assembly_path_required' }], connections: report.connections, coverage: { complete: false } })
 })
+
+it('streams throttled RUMI_PROGRESS lines from stderr without polluting protocol output or failure diagnostics', async () => {
+  const events: unknown[] = []
+  const fixture = await helper([
+    'process.stdin.resume();',
+    `process.stdin.on('end', () => {`,
+    `  process.stderr.write('RUMI_PROGRESS {"phase":"rest"}\\n');`,
+    `  process.stderr.write('RUMI_PROGRESS {"phase":"movement","connection":"door","parts":["frame","panel"],"actual":{"door":45}}\\n');`,
+    `  process.stderr.write('RUMI_PROGRESS {broken-json\\n');`,
+    `  process.stdout.write(${JSON.stringify(JSON.stringify(report))});`,
+    `});`,
+  ].join('\n'))
+  const result = await runBullet(fixture.config, { assembly }, new AbortController().signal, event => events.push(event))
+  expect(result).toEqual(report)
+  expect(events).toEqual([
+    { phase: 'rest' },
+    { phase: 'movement', connection: 'door', parts: ['frame', 'panel'], actual: { door: 45 } },
+  ])
+})

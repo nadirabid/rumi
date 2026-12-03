@@ -579,3 +579,127 @@ it('flags repeated validation_mechanics retention/interference ping-pong loops a
   const r5 = await f.call('mechanics')
   expect(r5.loopDetected).toBeUndefined()
 })
+
+it('retires explicitly removed movements with a reason while preserving unretired requirements', async () => {
+  const f = await fixture()
+  const mockWithIntent = (nextIntent: object) => {
+    const rep = { ...structuredClone(report), intent: nextIntent }
+    f.run.mockImplementation(async (_config, _input, _signal, stage) => stage === 'prepare'
+      ? { ...structuredClone(rep),
+          stageReports: { assembly: structuredClone(rep), geometry: structuredClone(rep), fit: structuredClone(rep) },
+          preparedGeometry: { bodies: [], assembly: (nextIntent as { assembly: object }).assembly } }
+      : { ...structuredClone(rep),
+          ...(stage === 'fit' ? { preparedGeometry: { bodies: [], assembly: (nextIntent as { assembly: object }).assembly } } : {}) })
+  }
+  const dualIntent = {
+    motionKeys: ['door', 'steer'],
+    motionRanges: [
+      { key: 'door', range: [0, 90] },
+      { key: 'steer', range: [-18, 18] },
+    ],
+    assembly: {
+      connections: [
+        { id: 'DoorHinge', kind: 'revolute', range: [0, 90] },
+        { id: 'SteerShaft', kind: 'revolute', range: [-18, 18] },
+      ],
+    },
+  }
+  mockWithIntent(dualIntent)
+  expect(await f.call('mechanics')).toMatchObject({ status: 'passed' })
+
+  // Removing doors without retiring blocks at assembly.
+  const steerOnlyIntent = {
+    motionKeys: ['steer'],
+    motionRanges: [{ key: 'steer', range: [-18, 18] }],
+    assembly: { connections: [{ id: 'SteerShaft', kind: 'revolute', range: [-18, 18] }] },
+  }
+  mockWithIntent(steerOnlyIntent)
+  await writeFile(join(f.root, path), '#usda 1.0\n# doors removed\n')
+  const blocked = await f.call('mechanics')
+  expect(blocked).toMatchObject({ stage: 'assembly', status: 'blocked', code: 'blocking_findings', bulletStarted: false })
+  expect(blocked.report.checks.map((c: { details: { id: string } }) => c.details.id)).toEqual(expect.arrayContaining(['door', 'DoorHinge']))
+
+  // Missing reason or empty list is rejected without mutating saved requirements.
+  expect(await f.call('mechanics', { path, retireMovements: ['door', 'DoorHinge'] })).toMatchObject({ status: 'blocked', code: 'invalid_retire_request' })
+  expect(await f.call('mechanics', { path, retireMovements: [], retireReason: 'User removed doors' })).toMatchObject({ status: 'blocked', code: 'invalid_retire_request' })
+  expect(await f.call('mechanics', { path, retireReason: 'User removed doors' })).toMatchObject({ status: 'blocked', code: 'invalid_retire_request' })
+
+  // Retiring only one of the removed IDs still blocks on the remaining unretired ID.
+  const partial = await f.call('mechanics', { path, retireMovements: ['door'], retireReason: 'User removed doors' })
+  expect(partial).toMatchObject({ stage: 'assembly', status: 'blocked', code: 'blocking_findings', bulletStarted: false })
+  expect(partial.retiredMovements).toEqual([expect.objectContaining({ type: 'control', id: 'door' })])
+  expect(partial.report.checks).toEqual([expect.objectContaining({ code: 'required_movement_removed', details: expect.objectContaining({ id: 'DoorHinge' }) })])
+
+  // Retiring DoorHinge unblocks assembly, runs Bullet, allows acceptance, and persists across restart.
+  const passed = await f.call('mechanics', { path, retireMovements: ['connection:DoorHinge'], retireReason: 'User removed doors' })
+  expect(passed).toMatchObject({ stage: 'mechanics', status: 'passed' })
+  expect(passed.retiredMovements).toEqual([expect.objectContaining({ type: 'connection', id: 'DoorHinge' })])
+  expect(await f.call('accept', { path, fingerprint: passed.fingerprint })).toMatchObject({ status: 'accepted' })
+
+  // Unretired steering movement is still enforced after restart.
+  await f.validation.dispose()
+  const next = createValidation(f.ctx, f.config, f.options)
+  cleanup.push(() => next.dispose())
+  mockWithIntent({
+    motionKeys: ['steer'],
+    motionRanges: [{ key: 'steer', range: [-5, 5] }],
+    assembly: { connections: [{ id: 'SteerShaft', kind: 'revolute', range: [-5, 5] }] },
+  })
+  await writeFile(join(f.root, path), '#usda 1.0\n# narrowed steer\n')
+  const afterRestart = await next.execute('a', f.root, 'mechanics', { path }, new AbortController().signal)
+  expect(afterRestart).toMatchObject({ stage: 'assembly', status: 'blocked', code: 'blocking_findings' })
+  expect(afterRestart.report.checks.map((c: { details: { id: string } }) => c.details.id)).toEqual(expect.arrayContaining(['steer', 'SteerShaft']))
+  expect(afterRestart.report.checks.map((c: { details: { id: string } }) => c.details.id)).not.toContain('DoorHinge')
+})
+
+it('persists blocking validation findings across restarts for matching revisions and clears them after passing', async () => {
+  const f = await fixture()
+  const interference = {
+    ...structuredClone(mechanics),
+    status: 'needs_repair',
+    assemblyVerified: false,
+    checks: [{
+      code: 'assembly_path_interference',
+      severity: 'error',
+      count: 1,
+      details: {
+        part: 'SteeringAxle',
+        kind: 'translate',
+        offsetMm: [0, -15.5, -4.7],
+        maxPenetrationMm: 0.2,
+        collision: { parts: ['Frame', 'SteeringAxle'], positionMm: [0.46, -55.53, 32.66] },
+      },
+    }],
+  }
+  f.bullet.mockResolvedValueOnce(interference)
+  const failed = await f.call('mechanics')
+  expect(failed.status).toBe('needs_repair')
+  await f.validation.dispose()
+
+  // Restart validation on the same revision -> blocking findings restore without rerunning Bullet.
+  Object.assign(f.scene, { selectedModel: path, sourceHash: failed.sourceHash })
+  const restarted = createValidation(f.ctx, f.config, f.options)
+  cleanup.push(() => restarted.dispose())
+  await restarted.refresh('a', f.root)
+  const restoredItem = restarted.read('a').models[0]
+  expect(restoredItem.status).toBe('needs_repair')
+  expect(restoredItem.completedStages).toEqual([])
+  expect(restoredItem.report?.checks).toEqual([expect.objectContaining({ code: 'assembly_path_interference' })])
+
+  // If the file changes on disk, restored findings demote cleanly to previousReport.
+  f.scene.sourceHash = 'a'.repeat(64)
+  const changedItem = restarted.read('a').models[0]
+  expect(changedItem.status).toBe('changed')
+  expect(changedItem.report).toBeNull()
+  expect(changedItem.previousReport?.checks).toEqual([expect.objectContaining({ code: 'assembly_path_interference' })])
+
+  // Once a later mechanics check passes, the persisted failure report clears so clean restarts stay clean.
+  f.scene.sourceHash = failed.sourceHash
+  const passed = await restarted.execute('a', f.root, 'mechanics', { path }, new AbortController().signal)
+  expect(passed.status).toBe('passed')
+  await restarted.dispose()
+  const afterPass = createValidation(f.ctx, f.config, f.options)
+  cleanup.push(() => afterPass.dispose())
+  await afterPass.refresh('a', f.root)
+  expect(afterPass.read('a').models[0].report).toBeNull()
+})

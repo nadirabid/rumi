@@ -516,7 +516,9 @@ def _tessellate_shape_with_topology(
             node = poly.Node(i).Transformed(trsf)
             pts_list.append((node.X(), node.Y(), node.Z()))
 
-        for tri in poly.Triangles():
+        n_tris = poly.NbTriangles()
+        for k in range(1, n_tris + 1):
+            tri = poly.Triangle(k)
             if reverse:
                 tris_list.append((tri.Value(1) + offset - 1, tri.Value(3) + offset - 1, tri.Value(2) + offset - 1))
             else:
@@ -650,6 +652,29 @@ def _publish_preview(directory: Path, data: bytes) -> dict[str, Any]:
             after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns,
         ))
     return result
+
+
+def _write_publish_checks(directory: Path, source_hash: str, checks_report: dict[str, Any]) -> None:
+    """Atomically write the latest CAD publish checks beside `model.usda` for live viewer diagnostics."""
+    if (
+        not isinstance(checks_report, dict)
+        or checks_report.get('status') == 'unavailable'
+        or not isinstance(checks_report.get('checks'), list)
+    ):
+        return
+    payload = {
+        'version': 1,
+        'sourceHash': source_hash,
+        'status': checks_report['status'],
+        'checks': checks_report['checks'],
+    }
+    target = directory / '.rumi-publish-checks.json'
+    temporary = directory / ('.publish-checks-' + uuid.uuid4().hex + '.json')
+    try:
+        temporary.write_text(json.dumps(payload, separators=(',', ':')) + '\n', encoding='utf-8')
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def run_checks(usd: Path | str, model_directory: Path | str) -> dict[str, Any]:
@@ -884,6 +909,7 @@ def publish(
     print('RUMI_MODEL ' + json.dumps(report))
     if check:
         report['checks'] = run_checks(usd_path, directory)
+        _write_publish_checks(directory, report['sourceHash'], report['checks'])
         print('RUMI_CHECKS ' + json.dumps(report['checks'], separators=(',', ':')))
     return report
 
@@ -923,6 +949,8 @@ def restore_revision(model_directory: str | Path, revision: str) -> dict[str, An
     validate_usda_text(text)
     read_robot(text)
 
+    published = _publish_preview(directory, data)
+    (directory / '.rumi-publish-checks.json').unlink(missing_ok=True)
     report: dict[str, Any] = {
         'step': str(step) if has_step else None,
         'brep': str(brep) if has_brep else None,
@@ -930,7 +958,7 @@ def restore_revision(model_directory: str | Path, revision: str) -> dict[str, An
         'preview': str(directory / 'model.usda'),
         'printReady': False,
         'validation': 'pending',
-        **_publish_preview(directory, data),
+        **published,
     }
     print('RUMI_MODEL ' + json.dumps(report))
     return report
@@ -1206,3 +1234,420 @@ def summarize_control_recipe(recipe: dict[str, Any]) -> dict[str, Any]:
         return summary
 
     return summary
+
+
+# -------------------------------------------------------------------- exact B-Rep clearance & pose sweeps
+
+def _unwrap_cad_shape(obj: Any) -> Any:
+    """Return the underlying OpenCASCADE TopoDS_Shape for a CadPart, build123d Shape, or raw TopoDS_Shape."""
+    if hasattr(obj, 'shape') and hasattr(obj.shape, 'wrapped'):
+        return obj.shape.wrapped
+    if hasattr(obj, 'wrapped'):
+        return obj.wrapped
+    return obj
+
+
+def _parse_axis_vec(axis: Any) -> np.ndarray:
+    """Normalize an axis specification ('X', '-Y', '+Z', or 3-vector) to a unit float64 vector."""
+    if isinstance(axis, str):
+        key = axis.strip().upper()
+        named = {
+            'X': (1.0, 0.0, 0.0), '+X': (1.0, 0.0, 0.0), '-X': (-1.0, 0.0, 0.0),
+            'Y': (0.0, 1.0, 0.0), '+Y': (0.0, 1.0, 0.0), '-Y': (0.0, -1.0, 0.0),
+            'Z': (0.0, 0.0, 1.0), '+Z': (0.0, 0.0, 1.0), '-Z': (0.0, 0.0, -1.0),
+        }
+        if key not in named:
+            raise ValueError(f'Unknown axis name: {axis!r}')
+        return np.array(named[key], dtype=np.float64)
+    arr = np.asarray(axis, dtype=np.float64).reshape(3)
+    norm = float(np.linalg.norm(arr))
+    if not math.isfinite(norm) or norm < 1e-12:
+        raise ValueError(f'Axis vector must be nonzero, got {axis!r}')
+    return arr / norm
+
+
+def _build_pose_trsf(spec: Any) -> Any:
+    """Build an OpenCASCADE gp_Trsf from a build123d Location, dict, or sequence of transform dicts."""
+    import build123d as bd
+    from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
+
+    if isinstance(spec, bd.Location):
+        return spec.wrapped.Transformation()
+    if type(spec).__name__ == 'TopLoc_Location':
+        return spec.Transformation()
+    if type(spec).__name__ == 'gp_Trsf':
+        return spec
+
+    steps = list(spec) if isinstance(spec, (list, tuple)) else [spec]
+    total = gp_Trsf()
+    for step in steps:
+        if isinstance(step, bd.Location):
+            step_trsf = step.wrapped.Transformation()
+            total = step_trsf.Multiplied(total)
+            continue
+        if not isinstance(step, dict):
+            raise TypeError(f'Unsupported pose transform entry: {type(step).__name__}')
+        if 'rotate' in step and step['rotate'] is not None:
+            rot = step['rotate']
+            if isinstance(rot, dict):
+                pivot = rot.get('pivot', (0.0, 0.0, 0.0))
+                axis = rot['axis']
+                degrees = float(rot['degrees'])
+            elif isinstance(rot, (list, tuple)) and len(rot) == 3:
+                pivot, axis, degrees = rot[0], rot[1], float(rot[2])
+            else:
+                raise ValueError('rotate spec must be {axis, degrees, pivot?} or (pivot, axis, degrees)')
+            p = np.asarray(pivot, dtype=np.float64).reshape(3)
+            u = _parse_axis_vec(axis)
+            r_trsf = gp_Trsf()
+            r_trsf.SetRotation(
+                gp_Ax1(gp_Pnt(float(p[0]), float(p[1]), float(p[2])), gp_Dir(float(u[0]), float(u[1]), float(u[2]))),
+                math.radians(degrees),
+            )
+            total = r_trsf.Multiplied(total)
+        if 'translate' in step and step['translate'] is not None:
+            delta = np.asarray(step['translate'], dtype=np.float64).reshape(3)
+            t_trsf = gp_Trsf()
+            t_trsf.SetTranslation(gp_Vec(float(delta[0]), float(delta[1]), float(delta[2])))
+            total = t_trsf.Multiplied(total)
+    return total
+
+
+def _trsf_matrix_and_offset(trsf: Any) -> tuple[np.ndarray, np.ndarray]:
+    """Extract (3x3 linear matrix, 3-vector translation) from an OpenCASCADE gp_Trsf."""
+    mat = np.array(
+        [[float(trsf.Value(r, c)) for c in (1, 2, 3)] for r in (1, 2, 3)],
+        dtype=np.float64,
+    )
+    vec = np.array([float(trsf.Value(r, 4)) for r in (1, 2, 3)], dtype=np.float64)
+    return mat, vec
+
+
+def _extract_brep_clearance_cache(ocp_shape: Any) -> dict[str, Any]:
+    """Precompute per-face AABBs, 8 box corners, and one vertex per solid for fast exact B-Rep queries."""
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBndLib import BRepBndLib
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_SOLID, TopAbs_VERTEX
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    faces: list[Any] = []
+    mins_list: list[tuple[float, float, float]] = []
+    maxs_list: list[tuple[float, float, float]] = []
+    exp = TopExp_Explorer(ocp_shape, TopAbs_FACE)
+    while exp.More():
+        face = TopoDS.Face(exp.Current())
+        bb = Bnd_Box()
+        BRepBndLib.Add_s(face, bb, False)
+        if not bb.IsVoid():
+            c0, c1 = bb.CornerMin(), bb.CornerMax()
+            faces.append(face)
+            mins_list.append((float(c0.X()), float(c0.Y()), float(c0.Z())))
+            maxs_list.append((float(c1.X()), float(c1.Y()), float(c1.Z())))
+        exp.Next()
+
+    if faces:
+        mins = np.asarray(mins_list, dtype=np.float64)
+        maxs = np.asarray(maxs_list, dtype=np.float64)
+        # 8 conservative AABB corners per face for O(1) rigid-transform bound updates.
+        xs = np.stack((mins[:, 0], maxs[:, 0]), axis=1)
+        ys = np.stack((mins[:, 1], maxs[:, 1]), axis=1)
+        zs = np.stack((mins[:, 2], maxs[:, 2]), axis=1)
+        corners = np.empty((len(faces), 8, 3), dtype=np.float64)
+        idx = 0
+        for ix in (0, 1):
+            for iy in (0, 1):
+                for iz in (0, 1):
+                    corners[:, idx, 0] = xs[:, ix]
+                    corners[:, idx, 1] = ys[:, iy]
+                    corners[:, idx, 2] = zs[:, iz]
+                    idx += 1
+        lo = mins.min(axis=0)
+        hi = maxs.max(axis=0)
+    else:
+        mins = np.zeros((0, 3), dtype=np.float64)
+        maxs = np.zeros((0, 3), dtype=np.float64)
+        corners = np.zeros((0, 8, 3), dtype=np.float64)
+        lo = np.zeros(3, dtype=np.float64)
+        hi = np.zeros(3, dtype=np.float64)
+
+    solid_points: list[Any] = []
+    sexp = TopExp_Explorer(ocp_shape, TopAbs_SOLID)
+    while sexp.More():
+        vexp = TopExp_Explorer(sexp.Current(), TopAbs_VERTEX)
+        if vexp.More():
+            solid_points.append(BRep_Tool.Pnt_s(TopoDS.Vertex(vexp.Current())))
+        sexp.Next()
+
+    return {
+        'shape': ocp_shape,
+        'faces': faces,
+        'mins': mins,
+        'maxs': maxs,
+        'corners': corners,
+        'lo': lo,
+        'hi': hi,
+        'solid_points': solid_points,
+        'trsf': None,
+        'inv_trsf': None,
+        'top_loc': None,
+    }
+
+
+def _transform_clearance_cache(base: dict[str, Any], trsf: Any) -> dict[str, Any]:
+    """Produce a zero-copy transformed clearance cache from a rest-pose cache and gp_Trsf."""
+    from OCP.TopLoc import TopLoc_Location
+
+    mat, offset = _trsf_matrix_and_offset(trsf)
+    if len(base['faces']) > 0:
+        moved_corners = base['corners'] @ mat.T + offset
+        mins = moved_corners.min(axis=1)
+        maxs = moved_corners.max(axis=1)
+        lo = mins.min(axis=0)
+        hi = maxs.max(axis=0)
+    else:
+        mins = base['mins']
+        maxs = base['maxs']
+        lo = base['lo']
+        hi = base['hi']
+    top_loc = TopLoc_Location(trsf)
+    return {
+        'shape': base['shape'],
+        'faces': base['faces'],
+        'mins': mins,
+        'maxs': maxs,
+        'corners': base['corners'],
+        'lo': lo,
+        'hi': hi,
+        'solid_points': base['solid_points'],
+        'trsf': trsf,
+        'inv_trsf': trsf.Inverted(),
+        'top_loc': top_loc,
+    }
+
+
+def _face_at(cache: dict[str, Any], index: int) -> Any:
+    face = cache['faces'][index]
+    top_loc = cache['top_loc']
+    return face.Moved(top_loc) if top_loc is not None else face
+
+
+def _shape_at(cache: dict[str, Any]) -> Any:
+    top_loc = cache['top_loc']
+    return cache['shape'].Moved(top_loc) if top_loc is not None else cache['shape']
+
+
+def _distance_cached(
+    cache_a: dict[str, Any],
+    cache_b: dict[str, Any],
+    limit: float | None = None,
+) -> float | None:
+    """Exact minimum surface-to-surface B-Rep distance (mm) between two cached shapes.
+
+    When `limit` is provided, returns `None` whenever the exact distance strictly exceeds `limit`.
+    """
+    from OCP.BRep import BRep_Builder
+    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+    from OCP.TopAbs import TopAbs_IN, TopAbs_ON
+    from OCP.TopoDS import TopoDS_Compound
+
+    fa = cache_a['faces']
+    fb = cache_b['faces']
+    if not fa or not fb:
+        ext = BRepExtrema_DistShapeShape(_shape_at(cache_a), _shape_at(cache_b))
+        ext.Perform()
+        if not ext.IsDone():
+            raise RuntimeError('BRepExtrema_DistShapeShape failed')
+        val = float(ext.Value())
+        return None if (limit is not None and val > limit) else val
+
+    # Coarse solid AABB short-circuit when a limit is requested.
+    sep = np.maximum(0.0, np.maximum(cache_a['lo'] - cache_b['hi'], cache_b['lo'] - cache_a['hi']))
+    coarse_d = float(np.linalg.norm(sep))
+    if limit is not None and coarse_d > limit + 1e-6:
+        return None
+
+    # Exact solid containment check when overall AABBs overlap.
+    if coarse_d <= 1e-6:
+        for src, dst in ((cache_a, cache_b), (cache_b, cache_a)):
+            src_trsf = src['trsf']
+            dst_inv = dst['inv_trsf']
+            dst_shape = dst['shape']
+            for pnt in src['solid_points']:
+                p = pnt.Transformed(src_trsf) if src_trsf is not None else pnt
+                if dst_inv is not None:
+                    p = p.Transformed(dst_inv)
+                if BRepClass3d_SolidClassifier(dst_shape, p, 1e-7).State() in (TopAbs_IN, TopAbs_ON):
+                    return 0.0
+
+    if len(fa) * len(fb) <= 64:
+        ext = BRepExtrema_DistShapeShape(_shape_at(cache_a), _shape_at(cache_b))
+        ext.Perform()
+        if not ext.IsDone():
+            raise RuntimeError('BRepExtrema_DistShapeShape failed')
+        val = float(ext.Value())
+        return None if (limit is not None and val > limit) else val
+
+    # Vectorized face-AABB lower-bound matrix.
+    amin, amax = cache_a['mins'], cache_a['maxs']
+    bmin, bmax = cache_b['mins'], cache_b['maxs']
+    d_ab = np.maximum(0.0, np.maximum(amin[:, None, :] - bmax[None, :, :], bmin[None, :, :] - amax[:, None, :]))
+    dist2 = (d_ab * d_ab).sum(axis=2)
+
+    if limit is not None and float(dist2.min()) > (limit + 1e-6) ** 2:
+        return None
+
+    # Evaluate up to 4 nearest face-AABB pairs to tighten the branch-and-bound upper bound.
+    flat = dist2.ravel()
+    seed_count = min(4, len(flat))
+    if seed_count < len(flat):
+        top_flat = np.argpartition(flat, seed_count - 1)[:seed_count]
+        top_flat = top_flat[np.argsort(flat[top_flat])]
+    else:
+        top_flat = np.argsort(flat)
+
+    n_b = len(fb)
+    ub = math.inf
+    evaluated_seeds = 0
+    for flat_idx in top_flat:
+        if limit is not None and float(flat[flat_idx]) > (limit + 1e-6) ** 2:
+            break
+        if float(flat[flat_idx]) > (ub + 1e-6) ** 2:
+            break
+        bi, bj = divmod(int(flat_idx), n_b)
+        seed = BRepExtrema_DistShapeShape(_face_at(cache_a, bi), _face_at(cache_b, bj))
+        seed.Perform()
+        if seed.IsDone():
+            evaluated_seeds += 1
+            val = float(seed.Value())
+            if val < ub:
+                ub = val
+            if ub <= 1e-9:
+                return 0.0
+
+    if evaluated_seeds == 0 and limit is not None:
+        return None
+
+    bound = min(ub, limit) if limit is not None else ub
+    if not math.isfinite(bound):
+        ext = BRepExtrema_DistShapeShape(_shape_at(cache_a), _shape_at(cache_b))
+        ext.Perform()
+        if not ext.IsDone():
+            raise RuntimeError('BRepExtrema_DistShapeShape failed')
+        val = float(ext.Value())
+        return None if (limit is not None and val > limit) else val
+
+    close_mask = dist2 <= (bound + 1e-6) ** 2
+    ia = np.nonzero(close_mask.any(axis=1))[0]
+    ib = np.nonzero(close_mask.any(axis=0))[0]
+    if len(ia) == 0 or len(ib) == 0:
+        return None if (limit is not None and ub > limit) else ub
+    if len(ia) == 1 and len(ib) == 1 and ub <= bound:
+        return None if (limit is not None and ub > limit) else ub
+
+    bldr = BRep_Builder()
+    ca = TopoDS_Compound()
+    bldr.MakeCompound(ca)
+    for idx in ia:
+        bldr.Add(ca, _face_at(cache_a, int(idx)))
+    cb = TopoDS_Compound()
+    bldr.MakeCompound(cb)
+    for idx in ib:
+        bldr.Add(cb, _face_at(cache_b, int(idx)))
+    ext = BRepExtrema_DistShapeShape(ca, cb)
+    ext.Perform()
+    if not ext.IsDone():
+        ext_full = BRepExtrema_DistShapeShape(_shape_at(cache_a), _shape_at(cache_b))
+        ext_full.Perform()
+        if not ext_full.IsDone():
+            raise RuntimeError('BRepExtrema_DistShapeShape failed')
+        val = float(ext_full.Value())
+        return None if (limit is not None and val > limit) else val
+    val = min(ub, float(ext.Value()))
+    return None if (limit is not None and val > limit) else val
+
+
+def distance(a: Any, b: Any, limit: float | None = None) -> float | None:
+    """Exact OpenCASCADE minimum surface-to-surface distance (mm) using face-AABB pruning.
+
+    When `limit` is provided, returns `None` if the exact distance strictly exceeds `limit`.
+    """
+    cache_a = _extract_brep_clearance_cache(_unwrap_cad_shape(a))
+    cache_b = _extract_brep_clearance_cache(_unwrap_cad_shape(b))
+    return _distance_cached(cache_a, cache_b, limit=limit)
+
+
+def _normalize_obstacles(obstacles: Any) -> list[tuple[str, dict[str, Any]]]:
+    """Normalize obstacles into `(name, clearance_cache)` pairs."""
+    if isinstance(obstacles, dict):
+        items = list(obstacles.items())
+    elif isinstance(obstacles, (list, tuple)):
+        items = []
+        for idx, item in enumerate(obstacles):
+            name = getattr(item, 'name', None) or getattr(item, 'label', None) or f'obstacle_{idx}'
+            items.append((str(name), item))
+    else:
+        name = getattr(obstacles, 'name', None) or getattr(obstacles, 'label', None) or 'obstacle'
+        items = [(str(name), obstacles)]
+    if not items:
+        raise ValueError('check_poses requires at least one obstacle shape')
+    return [(name, _extract_brep_clearance_cache(_unwrap_cad_shape(shape))) for name, shape in items]
+
+
+def check_poses(
+    moving: Any,
+    obstacles: Any,
+    poses: Any,
+    limit: float | None = None,
+) -> list[dict[str, Any]]:
+    """Measure exact B-Rep clearance of `moving` against static `obstacles` across many poses.
+
+    Precomputes obstacle and rest-pose face bounds once so sweeping 15–50 poses takes ~1 second
+    instead of minutes. Each entry in `poses` may be `(label, spec)` or a bare `spec`, where
+    `spec` is a transform dict (`{'rotate': ..., 'translate': ...}`), a list of transform dicts,
+    a `build123d.Location`, or a pre-transformed `CadPart`/`build123d.Shape`.
+    """
+    if limit is not None and (not math.isfinite(float(limit)) or float(limit) < 0.0):
+        raise ValueError('limit must be a finite non-negative number in millimetres')
+    limit_val = float(limit) if limit is not None else None
+    obs_caches = _normalize_obstacles(obstacles)
+    moving_base = _extract_brep_clearance_cache(_unwrap_cad_shape(moving))
+
+    results: list[dict[str, Any]] = []
+    for idx, entry in enumerate(poses):
+        if isinstance(entry, tuple) and len(entry) == 2 and isinstance(entry[0], (str, int, float)):
+            label, spec = entry[0], entry[1]
+        else:
+            label, spec = idx, entry
+
+        if hasattr(spec, 'shape') and hasattr(spec.shape, 'wrapped') or hasattr(spec, 'wrapped') and type(spec).__name__ != 'Location' or type(spec).__name__.startswith('TopoDS_'):
+            pose_cache = _extract_brep_clearance_cache(_unwrap_cad_shape(spec))
+        else:
+            trsf = _build_pose_trsf(spec)
+            pose_cache = _transform_clearance_cache(moving_base, trsf)
+
+        best_dist: float | None = None
+        best_obs: str | None = None
+        cur_limit = limit_val
+        for obs_name, obs_cache in obs_caches:
+            d = _distance_cached(pose_cache, obs_cache, limit=cur_limit)
+            if d is None:
+                continue
+            if best_dist is None or d < best_dist:
+                best_dist = d
+                best_obs = obs_name
+                cur_limit = d if cur_limit is None else min(cur_limit, d)
+                if best_dist <= 1e-9:
+                    break
+
+        record: dict[str, Any] = {
+            'label': label,
+            'distanceMm': best_dist,
+            'obstacle': best_obs,
+        }
+        if best_dist is None and limit_val is not None:
+            record['exceedsLimitMm'] = limit_val
+        results.append(record)
+    return results

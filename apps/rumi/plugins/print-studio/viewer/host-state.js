@@ -105,10 +105,12 @@ export function designIdentity(design) {
 }
 
 function agentDesign(design) {
-  if (!design?.regionMap) return design ?? null
-  const { key, regions, remainder } = design.regionMap
+  if (!design) return null
+  const { publishChecks: _publishChecks, previousPublishChecks: _previousPublishChecks, ...rest } = design
+  if (!rest.regionMap) return rest
+  const { key, regions, remainder } = rest.regionMap
   return {
-    ...design,
+    ...rest,
     regionMap: {
       key,
       remainder,

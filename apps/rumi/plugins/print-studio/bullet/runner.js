@@ -87,9 +87,10 @@ export function validateBulletReport(report, expected) {
  * @param {object} config Resolved executable, timeout and mechanical settings.
  * @param {object} geometry Prepared physical bodies and assembly in millimetres, Z up.
  * @param {AbortSignal} signal Validation owner's cancellation signal.
+ * @param {(event: object) => void} [onProgress] Optional throttled live probe telemetry from stderr.
  * @returns {Promise<object>} Checked findings; infrastructure failures never pass.
  */
-export async function runBullet(config, geometry, signal) {
+export async function runBullet(config, geometry, signal, onProgress) {
   signal.throwIfAborted()
   const checks = manufacturingChecks(geometry.assembly)
   if (checks.length) return { version: 2, engine: 'bullet', printReady: false, status: 'needs_repair', assemblyVerified: false,
@@ -101,14 +102,40 @@ export async function runBullet(config, geometry, signal) {
   const output = await new Promise((resolve, reject) => {
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/KEY|SECRET|TOKEN|PASSWORD|^PYTHON/i.test(key)))
     const child = spawn(executable, [], { env, stdio: ['pipe', 'pipe', 'pipe'] })
-    let stdout = '', stderr = '', failure, outputBytes = 0
+    let stdout = '', stderr = '', stderrLine = '', failure, outputBytes = 0
     const stop = error => { failure ??= error; child.kill('SIGKILL') }
+    const consumeStderrLine = line => {
+      if (line.startsWith('RUMI_PROGRESS ')) {
+        if (typeof onProgress === 'function') {
+          let parsed
+          try { parsed = JSON.parse(line.slice('RUMI_PROGRESS '.length)) } catch (_malformedProgress) {
+            // Ignore partial or malformed progress telemetry; stdout owns validation results.
+            return
+          }
+          if (parsed && typeof parsed === 'object' && typeof parsed.phase === 'string') onProgress(parsed)
+        }
+        return
+      }
+      stderr = (stderr + (stderr ? '\n' : '') + line).slice(-4000)
+    }
     child.stdout.on('data', chunk => {
       outputBytes += chunk.length
       if (outputBytes > 8 * 1024 * 1024) stop(new Error('Bullet validation output exceeded 8 MiB'))
       else stdout += chunk.toString()
     })
-    child.stderr.on('data', chunk => { stderr = (stderr + chunk.toString()).slice(-4000) })
+    child.stderr.on('data', chunk => {
+      stderrLine += chunk.toString()
+      let idx = stderrLine.indexOf('\n')
+      while (idx !== -1) {
+        consumeStderrLine(stderrLine.slice(0, idx).replace(/\r$/, ''))
+        stderrLine = stderrLine.slice(idx + 1)
+        idx = stderrLine.indexOf('\n')
+      }
+      if (stderrLine.length > 8192) {
+        consumeStderrLine(stderrLine)
+        stderrLine = ''
+      }
+    })
     child.stdin.on('error', error => stop(error))
     child.on('error', error => { failure ??= error })
     const abort = () => stop(new Error('Bullet validation cancelled'))
@@ -116,6 +143,7 @@ export async function runBullet(config, geometry, signal) {
     const timer = setTimeout(() => stop(new Error('Bullet validation timed out')), config.mechanicsTimeoutMs)
     child.on('close', (code, killedSignal) => {
       clearTimeout(timer); signal.removeEventListener('abort', abort)
+      if (stderrLine) { consumeStderrLine(stderrLine); stderrLine = '' }
       if (failure) reject(failure)
       else if (code !== 0 || killedSignal) reject(new Error(`Bullet validation failed (exit ${code}, signal ${killedSignal}): ${stderr || stdout.slice(-4000)}`))
       else resolve(stdout)

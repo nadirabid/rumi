@@ -8,7 +8,7 @@ import { parseStl, STL_LIMITS } from './stl.js'
 import { validateUsd, USD_MAX_BYTES } from './usd.js'
 import { runValidationStage } from '../cad/validation-runner.js'
 import { runBullet } from '../bullet/runner.js'
-import { validationState, preserveMovement } from './validation-state.js'
+import { validationState, preserveMovement, retireMovements } from './validation-state.js'
 import { summarizeValidationReport, summarizeValidationState } from './validation-summary.js'
 
 const POLICY_VERSION = 9
@@ -104,6 +104,18 @@ export function createValidation(ctx, config, { view, notify, run = runValidatio
       : checks.some(check => check.count) || !item.acceptedCurrent ? 'review' : 'passed', checks,
       ...(mechanics ? { mechanics } : {}), printReady: false }
   }
+  async function persistLatest(item) {
+    if (!item.storage || !item.report || !item.fingerprint || !item.sourceHash) return
+    const hasBlocking = item.status === 'needs_repair' || blocking(item.report)
+    const op = hasBlocking
+      ? () => item.storage.writeLatestReport?.({ fingerprint: item.fingerprint, sourceHash: item.sourceHash, status: item.status, report: item.report })
+      : () => item.storage.clearLatestReport?.()
+    try {
+      await op()
+    } catch (_persistLatestError) {
+      // Persisting or clearing the cached viewer diagnostic report is best-effort; never fail validation.
+    }
+  }
   async function prepare(id, cwd, path) {
     const session = sessionFor(id)
     let item = session.models.get(path)
@@ -122,6 +134,13 @@ export function createValidation(ctx, config, { view, notify, run = runValidatio
             source.transform(saved.accepted.transform)
             item.accepted = { fingerprint: saved.accepted.fingerprint, presentation: createSourcePresentation({ ...source.state(), path: resolve(cwd, path) }), release: source.dispose }
           } catch (error) { await source.dispose(); throw error }
+        }
+        const latest = await item.storage.readLatestReport?.()
+        if (latest) {
+          item.fingerprint = latest.fingerprint
+          item.sourceHash = latest.sourceHash
+          item.status = latest.status
+          item.report = latest.report
         }
       } catch (error) { item.status = 'unavailable'; item.error = String(error.message ?? error); throw error }
     })()
@@ -187,7 +206,20 @@ export function createValidation(ctx, config, { view, notify, run = runValidatio
   }
   const failure = (code, message) => ({ status: 'blocked', code, message, printReady: false })
   const titles = { assembly: 'Assembly declarations', geometry: 'Mesh geometry', fit: 'Clearance and fit' }
+  function parseRetireRequest(args) {
+    const rawIds = args?.retireMovements, rawReason = args?.retireReason
+    if (rawIds === undefined && rawReason === undefined) return { ok: true, ids: null, reason: null }
+    const idsValid = Array.isArray(rawIds) && rawIds.length > 0 && rawIds.length <= 64
+      && rawIds.every(id => typeof id === 'string' && id.trim().length > 0 && id.trim().length <= 128)
+    const reasonValid = typeof rawReason === 'string' && rawReason.trim().length > 0 && rawReason.trim().length <= 500
+    if (!idsValid || !reasonValid) {
+      return { ok: false, error: failure('invalid_retire_request', 'Pass a non-empty retireMovements list of movement IDs together with a non-empty retireReason citing the user request.') }
+    }
+    return { ok: true, ids: rawIds.map(id => id.trim()), reason: rawReason.trim() }
+  }
   async function execute(id, cwd, stage, args, signal) {
+    const retire = stage === 'mechanics' ? parseRetireRequest(args) : { ok: true, ids: null, reason: null }
+    if (!retire.ok) return retire.error
     await scan(id, cwd, signal)
     const session = sessionFor(id)
     const item = session.models.get(args.path)
@@ -219,78 +251,103 @@ export function createValidation(ctx, config, { view, notify, run = runValidatio
         item.accepted = { fingerprint: item.fingerprint, presentation: createSourcePresentation({ ...item.source.state(), transform: item.input.transform }), release }
         await previous?.release?.()
       } else item.accepted = { fingerprint: item.fingerprint, transform: structuredClone(item.input.transform) }
-      item.report = combined(item); item.status = item.report.status; notify(id)
+      item.report = combined(item); item.status = item.report.status; await persistLatest(item); notify(id)
       return { status: 'accepted', path: item.path, fingerprint: item.fingerprint, report: summarizeValidationReport(item.report), printReady: false }
     }
     const stale = () => failure('stale_revision', 'The model changed during validation; discard these findings and call validation_mechanics again.')
+    let retiredMovements = []
+    if (retire.ids) {
+      item.stages = {}
+      item.preparedGeometry = null
+    }
     if (!item.stages.assembly && !item.stages.geometry && !item.stages.fit) {
-      item.status = 'checking'; notify(id)
+      item.status = 'checking'; item.activeStage = 'prepare'; item.liveProbe = null; notify(id)
       try {
-        if (!await runPrepare(id, item, current, signal)) return stale()
+        const prep = await runPrepare(id, item, current, signal, retire.ids)
+        if (!prep.ok) return stale()
+        retiredMovements = prep.retired
       } catch (error) {
         item.status = 'unavailable'; item.error = String(error.message ?? error)
         throw error
-      } finally { notify(id) }
+      } finally { item.activeStage = null; item.liveProbe = null; notify(id) }
     }
     for (const cheap of ['assembly', 'geometry', 'fit']) {
       if (!item.stages[cheap]) {
-        item.status = 'checking'; notify(id)
+        item.status = 'checking'; item.activeStage = cheap; item.liveProbe = null; notify(id)
         try {
-          if (!await runCheap(id, item, cheap, current, signal)) return stale()
+          const ran = await runCheap(id, item, cheap, current, signal, cheap === 'assembly' ? retire.ids : null)
+          if (!ran.ok) return stale()
+          if (cheap === 'assembly') retiredMovements = ran.retired
         } catch (error) {
           item.status = 'unavailable'; item.error = String(error.message ?? error)
           throw error
-        } finally { notify(id) }
+        } finally { item.activeStage = null; item.liveProbe = null; notify(id) }
       }
       if (blocking(item.stages[cheap])) {
         const loopDetected = recordFailureLoop(item, item.stages[cheap], fingerprint)
         return { ...result(item, cheap, false), status: 'blocked', code: 'blocking_findings', bulletStarted: false,
+          ...(retiredMovements.length ? { retiredMovements } : {}),
           ...(loopDetected ? { loopDetected } : {}),
           message: `${titles[cheap]} has blocking errors. Fix them, publish again and call validation_mechanics for the new revision. Bullet was not started.` }
       }
     }
-    if (item.stages.mechanics) return result(item, 'mechanics', true)
+    if (item.stages.mechanics) return { ...result(item, 'mechanics', true), ...(retiredMovements.length ? { retiredMovements } : {}) }
     if (!item.preparedGeometry) return failure('geometry_unavailable', 'The physical bodies could not be prepared. Publish a complete assembly and call validation_mechanics again.')
-    item.status = 'checking'; notify(id)
+    item.status = 'checking'; item.activeStage = 'mechanics'; item.liveProbe = null; notify(id)
+    let lastProbeAt = 0, lastProbeKey = ''
+    const onProgress = probe => {
+      if (item.status !== 'checking' || item.activeStage !== 'mechanics') return
+      const key = `${probe.phase}:${probe.connection ?? ''}:${probe.part ?? ''}`
+      const now = Date.now()
+      if (key === lastProbeKey && now - lastProbeAt < 250) return
+      lastProbeKey = key
+      lastProbeAt = now
+      item.liveProbe = probe
+      notify(id)
+    }
     try {
-      const report = await bullet(config, item.preparedGeometry, signal)
+      const report = await bullet(config, item.preparedGeometry, signal, onProgress)
       if (!await current()) return stale()
       item.stages.mechanics = report
       item.report = combined(item); item.status = item.report.status; item.error = null
+      await persistLatest(item)
       let loopDetected = null
       if (passedMechanics(report)) item.failureHistory = []
       else loopDetected = recordFailureLoop(item, report, fingerprint)
-      return { ...result(item, 'mechanics', false), ...(loopDetected ? { loopDetected } : {}) }
+      return { ...result(item, 'mechanics', false), ...(retiredMovements.length ? { retiredMovements } : {}), ...(loopDetected ? { loopDetected } : {}) }
     } catch (error) {
       item.status = 'unavailable'; item.error = String(error.message ?? error)
       throw error
-    } finally { notify(id) }
+    } finally { item.activeStage = null; item.liveProbe = null; notify(id) }
   }
-  async function applyAssemblyStage(item, report) {
+  async function applyAssemblyStage(item, report, retireIds = null) {
     const saved = item.storage ? await item.storage.read() : { required: item.required }
-    const preserved = preserveMovement(saved.required, report.intent)
+    const retired = retireIds ? retireMovements(saved.required, retireIds) : { required: saved.required, retired: [] }
+    const preserved = preserveMovement(retired.required, report.intent)
     report.checks.push(...preserved.checks)
     if (blocking(report)) report.status = 'needs_repair'
     if (item.storage) await item.storage.write(preserved.required, null)
     item.required = preserved.required
+    return retired.retired
   }
   /** Run assembly, geometry, and fit in one subprocess pass; falls back if the runner returns a single-stage report. */
-  async function runPrepare(id, item, current, signal) {
+  async function runPrepare(id, item, current, signal, retireIds = null) {
     const bytes = await bytesFor(id, item, signal)
     const format = new TextDecoder().decode(bytes.subarray(0, 10)).startsWith('#usda 1.0') ? 'usd' : 'stl'
     const report = await run(config, { ...item.input, format, bytes }, signal, 'prepare')
-    if (!await current()) return false
+    if (!await current()) return { ok: false, retired: [] }
     const preparedGeometry = report.preparedGeometry
     delete report.preparedGeometry
     const stages = report.stageReports
     if (!stages?.assembly) {
       // Fallback for runners/mocks that return a single report without per-stage splits.
-      await applyAssemblyStage(item, report)
+      const retired = await applyAssemblyStage(item, report, retireIds)
       item.stages.assembly = report
       item.report = combined(item); item.status = item.report.status; item.error = null
-      return true
+      await persistLatest(item)
+      return { ok: true, retired }
     }
-    await applyAssemblyStage(item, stages.assembly)
+    const retired = await applyAssemblyStage(item, stages.assembly, retireIds)
     item.stages.assembly = stages.assembly
     if (!blocking(stages.assembly) && stages.geometry) {
       item.stages.geometry = stages.geometry
@@ -300,20 +357,23 @@ export function createValidation(ctx, config, { view, notify, run = runValidatio
       }
     }
     item.report = combined(item); item.status = item.report.status; item.error = null
-    return true
+    await persistLatest(item)
+    return { ok: true, retired }
   }
-  /** Run one CAD validation stage for the current revision; false when the revision changed meanwhile. */
-  async function runCheap(id, item, stage, current, signal) {
+  /** Run one CAD validation stage for the current revision; ok is false when the revision changed meanwhile. */
+  async function runCheap(id, item, stage, current, signal, retireIds = null) {
     const bytes = await bytesFor(id, item, signal)
     const format = new TextDecoder().decode(bytes.subarray(0, 10)).startsWith('#usda 1.0') ? 'usd' : 'stl'
     const report = await run(config, { ...item.input, format, bytes, volume: stage === 'geometry' ? null : item.input.volume }, signal, stage)
-    if (!await current()) return false
-    if (stage === 'assembly') await applyAssemblyStage(item, report)
+    if (!await current()) return { ok: false, retired: [] }
+    let retired = []
+    if (stage === 'assembly') retired = await applyAssemblyStage(item, report, retireIds)
     item.preparedGeometry = report.preparedGeometry ?? item.preparedGeometry
     delete report.preparedGeometry
     item.stages[stage] = report
     item.report = combined(item); item.status = item.report.status; item.error = null
-    return true
+    await persistLatest(item)
+    return { ok: true, retired }
   }
   function result(item, stage, cached) {
     const report = item.stages[stage]
@@ -329,6 +389,8 @@ export function createValidation(ctx, config, { view, notify, run = runValidatio
       const restored = (changed || item.status === 'changed') && currentFingerprint !== null && currentFingerprint === item.accepted?.fingerprint
       return { path: item.path, fingerprint: restored ? currentFingerprint : item.fingerprint,
         sourceHash: restored ? scene.sourceHash : item.sourceHash, status: restored ? 'passed' : changed ? 'changed' : item.status,
+        ...(item.activeStage ? { activeStage: item.activeStage } : {}),
+        ...(item.liveProbe ? { liveProbe: item.liveProbe } : {}),
         completedStages: restored ? [] : Object.keys(item.stages), report: changed ? null : item.report ?? null,
         previousReport: changed ? item.report : item.previousReport ?? null, error: item.error ?? null,
         acceptedFingerprint: item.accepted?.fingerprint ?? null, requiredMovement: item.required }

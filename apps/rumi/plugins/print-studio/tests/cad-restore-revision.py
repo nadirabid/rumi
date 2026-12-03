@@ -30,9 +30,11 @@ with tempfile.TemporaryDirectory(prefix='rumi-cad-restore-') as temporary:
     second_bytes = Path(second['revisionUsd']).read_bytes()
     assert first_bytes != second_bytes
 
+    (directory / '.rumi-publish-checks.json').write_text(json.dumps({'version': 1, 'sourceHash': 'stale', 'status': 'needs_repair', 'checks': []}), encoding='utf-8')
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
         restored = CAD['restore_revision'](directory, first_usd.parent.name)
+    assert not (directory / '.rumi-publish-checks.json').exists(), 'restore_revision must remove stale publish checks sidecar'
     assert (directory / 'model.usda').read_bytes() == first_bytes
     assert Path(second['revisionUsd']).read_bytes() == second_bytes
     assert first_usd.read_bytes() == first_bytes

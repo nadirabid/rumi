@@ -38,7 +38,8 @@ export function preserveMovement(previous, intent) {
       : travel(current.range) < travel(required.range)))
     if (!current || reduced) {
       checks.push({ code: 'required_movement_removed', severity: 'error', count: 1,
-        message: `Preserve ${required.type} ${required.id} and its required movement extent.`, details: required })
+        message: `Preserve ${required.type} ${required.id} and its required movement extent (or pass retireMovements with retireReason to validation_mechanics if the user explicitly asked to remove or change it).`,
+        details: required })
     }
     if (!current) movements.set(key, required)
     else if (required.range) {
@@ -47,6 +48,24 @@ export function preserveMovement(previous, intent) {
     }
   }
   return { required: { movements: [...movements.values()] }, checks }
+}
+
+/**
+ * Remove explicitly retired connection or control identifiers from durable required movements.
+ * Each identifier matches either a bare movement id (for example `DoorLHinge`) or a typed key
+ * (`connection:DoorLHinge`, `control:Door`).
+ * @param {object} previous Durable required movements.
+ * @param {string[]} ids Non-empty list of movement identifiers to retire.
+ * @returns {{required: object, retired: object[]}} Remaining required movements and the entries retired.
+ */
+export function retireMovements(previous, ids) {
+  const targets = new Set(ids.map(id => id.trim()))
+  const remaining = [], retired = []
+  for (const item of previous.movements) {
+    if (targets.has(item.id) || targets.has(`${item.type}:${item.id}`)) retired.push(item)
+    else remaining.push(item)
+  }
+  return { required: { movements: remaining }, retired }
 }
 
 /**
@@ -59,7 +78,7 @@ export function preserveMovement(previous, intent) {
 export function validationState(directory, cwd, model) {
   if (typeof directory !== 'string' || !directory) throw new Error('Configure validationStateDirectory')
   const key = createHash('sha256').update(JSON.stringify([resolve(cwd), model])).digest('hex')
-  const root = join(directory, key), journal = join(root, 'state.json')
+  const root = join(directory, key), journal = join(root, 'state.json'), latestJournal = join(root, 'latest-report.json')
   let saved = { version: 1, required: { movements: [] }, accepted: null }
   return {
     async read() {
@@ -116,6 +135,54 @@ export function validationState(directory, cwd, model) {
         await rm(temporary, { force: true })
         if (created) await rm(created, { recursive: true, force: true })
       }
+    },
+    async readLatestReport() {
+      try {
+        if ((await stat(latestJournal)).size > 128 * 1024) return null
+        const value = JSON.parse(await readFile(latestJournal, 'utf8'))
+        if (value?.version !== 1 || !hash(value.fingerprint) || !hash(value.sourceHash)
+          || typeof value.status !== 'string' || !value.report || !Array.isArray(value.report.checks)) {
+          return null
+        }
+        return {
+          fingerprint: value.fingerprint,
+          sourceHash: value.sourceHash,
+          status: value.status,
+          report: value.report,
+        }
+      } catch (_missingOrInvalidLatest) {
+        // Cached viewer report is optional; absent or malformed files leave history unset.
+        return null
+      }
+    },
+    async writeLatestReport({ fingerprint, sourceHash, status, report }) {
+      if (!hash(fingerprint) || !hash(sourceHash) || typeof status !== 'string' || !report || !Array.isArray(report.checks)) return
+      await mkdir(root, { recursive: true, mode: 0o700 })
+      const compactReport = {
+        version: 1,
+        status: report.status,
+        checks: report.checks.filter(check => check && check.count),
+        ...(report.mechanics ? {
+          mechanics: {
+            status: report.mechanics.status,
+            assemblyVerified: Boolean(report.mechanics.assemblyVerified),
+            ...(report.mechanics.coverage ? { coverage: report.mechanics.coverage } : {}),
+          },
+        } : {}),
+        printReady: false,
+      }
+      const data = JSON.stringify({ version: 1, fingerprint, sourceHash, status, report: compactReport }) + '\n'
+      if (Buffer.byteLength(data) > 128 * 1024) return
+      const temporary = join(root, `${randomUUID()}.latest.tmp`)
+      try {
+        await writeFile(temporary, data, { flag: 'wx', mode: 0o600 })
+        await rename(temporary, latestJournal)
+      } finally {
+        await rm(temporary, { force: true })
+      }
+    },
+    async clearLatestReport() {
+      await rm(latestJournal, { force: true })
     },
   }
 }

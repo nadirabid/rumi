@@ -14,6 +14,7 @@ import { normalizeSubRegionSpec } from './viewport/sub-regions.js'
 const ROUTE = '/api/print-studio/viewer'
 const MAX_FILES = 64
 const MAX_BYTES = 2 * 1024 * 1024
+const MAX_PUBLISH_CHECKS_BYTES = 512 * 1024
 
 function inside(root, path) {
   const part = relative(root, path)
@@ -210,6 +211,59 @@ export async function createSource(ctx, path, workspace) {
     }
   }
 
+  let publishChecksFile = null
+  async function updatePublishChecks() {
+    if (format !== 'usd' || closed) return
+    try {
+      const checksPath = resolve(root, '.rumi-publish-checks.json')
+      if (!inside(root, await realpath(checksPath))) throw new Error('Publish checks must be inside the model folder')
+      const info = await stat(checksPath, { bigint: true })
+      if (!info.isFile() || info.size > BigInt(MAX_PUBLISH_CHECKS_BYTES)) throw new Error('Publish checks exceed size limit')
+      const key = signature(info)
+      if (publishChecksFile?.key !== key) {
+        const text = await readFile(checksPath, 'utf8')
+        if (Buffer.byteLength(text) > MAX_PUBLISH_CHECKS_BYTES) throw new Error('Publish checks exceed size limit')
+        const parsed = JSON.parse(text)
+        if (!parsed || parsed.version !== 1 || typeof parsed.sourceHash !== 'string' || !parsed.sourceHash
+          || typeof parsed.status !== 'string' || !Array.isArray(parsed.checks)) {
+          publishChecksFile = null
+        } else {
+          const checks = parsed.checks
+            .filter(item => item && typeof item.code === 'string' && Number.isFinite(item.count) && item.count > 0)
+            .slice(0, 64)
+            .map(item => ({
+              code: item.code,
+              count: item.count,
+              severity: item.severity === 'warning' ? 'warning' : 'error',
+              ...(item.details && typeof item.details === 'object' ? { details: item.details } : {}),
+            }))
+          publishChecksFile = { key, sourceHash: parsed.sourceHash, status: parsed.status, checks }
+        }
+      }
+    } catch (_missingOrInvalidChecks) {
+      // Publish checks sidecar is optional; absent or malformed files leave viewer publish diagnostics unset.
+      publishChecksFile = null
+    }
+    if (publishChecksFile && publishChecksFile.sourceHash === state.contentHash) {
+      state.publishChecks = {
+        sourceHash: publishChecksFile.sourceHash,
+        status: publishChecksFile.status,
+        checks: publishChecksFile.checks,
+      }
+      delete state.previousPublishChecks
+    } else if (publishChecksFile && publishChecksFile.sourceHash !== state.contentHash) {
+      delete state.publishChecks
+      state.previousPublishChecks = {
+        sourceHash: publishChecksFile.sourceHash,
+        status: publishChecksFile.status,
+        checks: publishChecksFile.checks,
+      }
+    } else {
+      delete state.publishChecks
+      delete state.previousPublishChecks
+    }
+  }
+
   async function update(initial, force = false) {
     try {
       const next = await scan(force)
@@ -279,6 +333,7 @@ export async function createSource(ctx, path, workspace) {
     state.path = entry
     await update(true)
     await updateRegions()
+    await updatePublishChecks()
   }, 'print viewer: source lifetime')
   await dispose
   return {
@@ -312,7 +367,7 @@ export async function createSource(ctx, path, workspace) {
         await pending
         if (!force || closed) return
       }
-      pending = update(false, force).then(updateRegions).finally(() => { pending = undefined })
+      pending = update(false, force).then(updateRegions).then(updatePublishChecks).finally(() => { pending = undefined })
       return pending
     },
     transform(value) {

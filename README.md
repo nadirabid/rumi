@@ -28,22 +28,22 @@ Built on [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) and
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="apps/rumi/resources/screenshots/paw-patroller.png" alt="PAW Patroller multi-color 3D model in Rumi alongside an inline color preview in chat" width="100%" />
-      <p><strong>Multi-color 3D models</strong> — Shaping a PAW Patroller through conversation with inline visual previews.</p>
+      <img src="apps/rumi/resources/screenshots/mechanics-steering-sim.gif" alt="Animated coupled rack-and-pinion steering simulation in Rumi sweeping from -24 to +24 degrees and turning both front wheels in sync" width="100%" />
+      <p><strong>Coupled mechanics simulation</strong> — Sweeping the steering wheel (<code>-24° ↔ +24°</code>) drives the pinion, slides the toothed rack, and steers both front wheels live via MuJoCo WASM.</p>
     </td>
     <td width="50%" valign="top">
-      <img src="apps/rumi/resources/screenshots/race-kart-hinge.png" alt="Red race kart in Rumi with its right door swung open to 68 degrees using a floating glass joint slider" width="100%" />
-      <p><strong>Hands-on joint testing</strong> — Swinging a race kart door to 68° in place while checking its sliding dovetail nose.</p>
+      <img src="apps/rumi/resources/screenshots/shape-ribbon-options.gif" alt="Animated live 3D shape ribbon in Rumi streaming four spoiler options while drafting a request and projecting translucent aqua 3D ghosts onto the Blue Box Kart" width="100%" />
+      <p><strong>Live 3D shape ribbon</strong> — Drafting <em>"add a cool rear spoiler"</em> streams numbered 3D Liquid Glass options and previews each translucent 1:1 ghost mounted directly on the kart.</p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="apps/rumi/resources/screenshots/robot-helmet-inspect.png" alt="Crimson and gold robot helmet in Rumi with hover surface inspection highlighting the front faceplate" width="100%" />
-      <p><strong>Point, name, and discover</strong> — Hovering over a sculpted robot helmet highlights and names individual regions.</p>
+      <img src="apps/rumi/resources/screenshots/mechanics-door-hinge.gif" alt="Animated barrel-hinged door simulation in Rumi swinging a cream door from 0 to -92 degrees on the Blue Box Kart" width="100%" />
+      <p><strong>Hands-on joint testing</strong> — Swinging a barrel-hinged door (<code>0° ↔ -92°</code>) directly on the Blue Box Kart with a floating Liquid Glass slider.</p>
     </td>
     <td width="50%" valign="top">
-      <img src="apps/rumi/resources/screenshots/xray-diagnostics.png" alt="X-ray ghosting in Rumi highlighting a steering pinion and rack inside a translucent buggy chassis with travel measurements" width="100%" />
-      <p><strong>X-ray physics diagnostics</strong> — Ghosting the chassis to inspect steering-rack travel and coupling checks down to the millimetre.</p>
+      <img src="apps/rumi/resources/screenshots/mechanics-xray-sim.gif" alt="Animated X-ray mechanics simulation in Rumi ghosting the buggy chassis to show the red pinion driving the orange steering rack" width="100%" />
+      <p><strong>X-ray mechanism diagnostics</strong> — Ghosting the chassis reveals the pinion-to-rack drive moving inside the frame alongside live travel diagnostics.</p>
     </td>
   </tr>
 </table>
@@ -57,6 +57,29 @@ Built on [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) and
 - **Honest physics feedback before printing** — Behind the scenes, geometry and rigid-body simulation check wall thickness, clearances, and joint movement so kids learn *why* a door jams or a pin slips out — and fix it before wasting filament.
 - **Mechanical badges** — Six collectible badges (*Barrel hinge*, *Living hinge*, *Wheel and axle*, *Dovetail slide*, *Gear pair*, and *Rack and pinion*) encourage exploring real mechanical principles across projects. Awards are granted only after background geometry and cross-section review confirms the mechanism in a saved model, celebrated with a Liquid Glass tile reveal.
 
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="apps/rumi/resources/screenshots/paw-patroller.png" alt="PAW Patroller multi-color 3D model in Rumi alongside an inline color preview in chat" width="100%" />
+      <p><strong>Multi-color 3D models</strong> — Shaping a PAW Patroller through conversation with inline visual previews.</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="apps/rumi/resources/screenshots/race-kart-hinge.png" alt="Red race kart in Rumi with its right door swung open to 68 degrees using a floating glass joint slider" width="100%" />
+      <p><strong>Multi-part assemblies</strong> — Testing a red race kart's hinged door at <code>68°</code> and checking its sliding dovetail nose.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="apps/rumi/resources/screenshots/shape-ribbon-preview.png" alt="Blue Box Kart in Rumi with four 3D shape ribbon spoiler options on the right and a translucent aqua Boxy Race Wing ghost mounted on the rear deck" width="100%" />
+      <p><strong>3D shape ribbon previews</strong> — Comparing four generated spoiler shapes with flush mounting rings and 1:1 translucent previews.</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="apps/rumi/resources/screenshots/xray-diagnostics.png" alt="X-ray ghosting in Rumi with an expanded Coupling not driven diagnostic card measuring pinion-to-rack travel" width="100%" />
+      <p><strong>Grounded physics checks</strong> — Expanding a diagnostic pill pinpoints coupling travel (<code>-2.21 / -4.38 mm</code>) with Focus, X-ray, and Pose controls.</p>
+    </td>
+  </tr>
+</table>
+
 ## Safe and focused by design
 
 - **A workshop tool, never a companion** — Across both text and Live Voice, Rumi stays strictly within the current project and related learning and safety. It does not explore feelings, offer counseling, or build relationships; personal concerns are briefly directed to a parent or trusted adult.
@@ -64,7 +87,7 @@ Built on [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) and
 - **Sandboxed per project** — macOS Seatbelt confines each project's agent to its own folder under `~/.rumi/workspace/`. Bundled runtimes are read-only, the 3D viewer executes no project JavaScript, and Rumi shares no state or credentials with any other install.
 
 <p align="center">
-  <img src="apps/rumi/resources/screenshots/project-gallery.png" alt="Rumi visual project gallery displaying six orthographic model covers: Robot Helmet, PAW Patroller, Blue Box Kart, Steering Buggy, Red Race Kart, and Living Hinge Butterfly" width="100%" />
+  <img src="apps/rumi/resources/screenshots/project-gallery.png" alt="Rumi visual project gallery displaying six orthographic model covers: Steering Buggy, PAW Patroller, Blue Box Kart, Red Race Kart, Living Hinge Butterfly, and Minecraft Sheep" width="100%" />
 </p>
 <p align="center"><sub><i>Visual project gallery with auto-rendered orthographic covers across models.</i></sub></p>
 

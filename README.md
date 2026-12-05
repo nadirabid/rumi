@@ -13,9 +13,9 @@
 </div>
 
 <p align="center">
-  <img src="apps/rumi/resources/screenshots/hero-steering-buggy.png" alt="Rumi showing a tubular steering buggy with an interactive steering wheel slider turned to 21 degrees beside a plain-language conversation" width="100%" />
+  <img src="apps/rumi/resources/screenshots/shape-ribbon-options.gif" alt="Animated live 3D shape ribbon in Rumi streaming four spoiler options while drafting a request and projecting translucent aqua 3D ghosts onto the Blue Box Kart" width="100%" />
 </p>
-<p align="center"><sub><i>Tubular steering buggy with live rack-and-pinion joint controls (<code>Steering wheel · 21°</code>) and plain-language mechanical feedback.</i></sub></p>
+<p align="center"><sub><i>Drafting <code>"add a cool rear spoiler"</code> streams numbered 3D Liquid Glass options and previews each translucent 1:1 ghost mounted directly on the Blue Box Kart.</i></sub></p>
 
 ---
 
@@ -32,18 +32,18 @@ Built on [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) and
       <p><strong>Coupled mechanics simulation</strong> — Sweeping the steering wheel (<code>-24° ↔ +24°</code>) drives the pinion, slides the toothed rack, and steers both front wheels live via MuJoCo WASM.</p>
     </td>
     <td width="50%" valign="top">
-      <img src="apps/rumi/resources/screenshots/shape-ribbon-options.gif" alt="Animated live 3D shape ribbon in Rumi streaming four spoiler options while drafting a request and projecting translucent aqua 3D ghosts onto the Blue Box Kart" width="100%" />
-      <p><strong>Live 3D shape ribbon</strong> — Drafting <em>"add a cool rear spoiler"</em> streams numbered 3D Liquid Glass options and previews each translucent 1:1 ghost mounted directly on the kart.</p>
+      <img src="apps/rumi/resources/screenshots/mechanics-door-hinge.gif" alt="Animated barrel-hinged door simulation in Rumi swinging a cream door from 0 to -92 degrees on the Blue Box Kart" width="100%" />
+      <p><strong>Hands-on joint testing</strong> — Swinging a barrel-hinged door (<code>0° ↔ -92°</code>) directly on the Blue Box Kart with a floating Liquid Glass slider.</p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="apps/rumi/resources/screenshots/mechanics-door-hinge.gif" alt="Animated barrel-hinged door simulation in Rumi swinging a cream door from 0 to -92 degrees on the Blue Box Kart" width="100%" />
-      <p><strong>Hands-on joint testing</strong> — Swinging a barrel-hinged door (<code>0° ↔ -92°</code>) directly on the Blue Box Kart with a floating Liquid Glass slider.</p>
-    </td>
-    <td width="50%" valign="top">
       <img src="apps/rumi/resources/screenshots/mechanics-xray-sim.gif" alt="Animated X-ray mechanics simulation in Rumi ghosting the buggy chassis to show the red pinion driving the orange steering rack" width="100%" />
       <p><strong>X-ray mechanism diagnostics</strong> — Ghosting the chassis reveals the pinion-to-rack drive moving inside the frame alongside live travel diagnostics.</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="apps/rumi/resources/screenshots/hero-steering-buggy.png" alt="Rumi showing a tubular steering buggy with an interactive steering wheel slider turned to 21 degrees beside a plain-language conversation" width="100%" />
+      <p><strong>Interactive steering &amp; feedback</strong> — Tubular steering buggy held at <code>21°</code> alongside plain-language mechanical guidance.</p>
     </td>
   </tr>
 </table>

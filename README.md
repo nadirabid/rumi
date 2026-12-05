@@ -4,6 +4,7 @@
   <p>A macOS learning workshop where children design, test, and 3D-print real mechanical things alongside an agent.</p>
   <p>
     <a href="https://github.com/nadirabid/rumi/releases/latest">Download for Apple Silicon</a> ·
+    <a href="#in-action">In action</a> ·
     <a href="#learning-by-making">Learning by making</a> ·
     <a href="#safe-and-focused-by-design">Safety</a> ·
     <a href="#under-the-hood">Under the hood</a> ·
@@ -11,11 +12,41 @@
   </p>
 </div>
 
+<p align="center">
+  <img src="apps/rumi/resources/screenshots/hero-steering-buggy.png" alt="Rumi showing a tubular steering buggy with an interactive steering wheel slider turned to 21 degrees beside a plain-language conversation" width="100%" />
+</p>
+<p align="center"><sub><i>Tubular steering buggy with live rack-and-pinion joint controls (<code>Steering wheel · 21°</code>) and plain-language mechanical feedback.</i></sub></p>
+
 ---
 
 Rumi is built for kids to learn how physical things work by making them. Starting from an idea in plain language, a child works back and forth with an agent to shape a 3D model, test how its parts move, fix what jams or breaks, print the pieces separately, and assemble something real by hand — without terminals, CAD jargon, or permission dialogs.
 
 Built on [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) and packaged as a standalone macOS app with its own isolated home (`~/.rumi`), profile, and bundled runtimes.
+
+## In action
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="apps/rumi/resources/screenshots/paw-patroller.png" alt="PAW Patroller multi-color 3D model in Rumi alongside an inline color preview in chat" width="100%" />
+      <p><strong>Multi-color 3D models</strong> — Shaping a PAW Patroller through conversation with inline visual previews.</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="apps/rumi/resources/screenshots/race-kart-hinge.png" alt="Red race kart in Rumi with its right door swung open to 68 degrees using a floating glass joint slider" width="100%" />
+      <p><strong>Hands-on joint testing</strong> — Swinging a race kart door to 68° in place while checking its sliding dovetail nose.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="apps/rumi/resources/screenshots/robot-helmet-inspect.png" alt="Crimson and gold robot helmet in Rumi with hover surface inspection highlighting the front faceplate" width="100%" />
+      <p><strong>Point, name, and discover</strong> — Hovering over a sculpted robot helmet highlights and names individual regions.</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="apps/rumi/resources/screenshots/xray-diagnostics.png" alt="X-ray ghosting in Rumi highlighting a steering pinion and rack inside a translucent buggy chassis with travel measurements" width="100%" />
+      <p><strong>X-ray physics diagnostics</strong> — Ghosting the chassis to inspect steering-rack travel and coupling checks down to the millimetre.</p>
+    </td>
+  </tr>
+</table>
 
 ## Learning by making
 
@@ -32,6 +63,11 @@ Built on [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) and
 - **Calm, uncluttered workspace** — Rumi opens to a visual project gallery with auto-rendered orthographic covers, automatic project naming from the conversation, and guarded deletion. Exploratory clicks stay recoverable, and every model keeps an immutable revision history for undo.
 - **Sandboxed per project** — macOS Seatbelt confines each project's agent to its own folder under `~/.rumi/workspace/`. Bundled runtimes are read-only, the 3D viewer executes no project JavaScript, and Rumi shares no state or credentials with any other install.
 
+<p align="center">
+  <img src="apps/rumi/resources/screenshots/project-gallery.png" alt="Rumi visual project gallery displaying six orthographic model covers: Robot Helmet, PAW Patroller, Blue Box Kart, Steering Buggy, Red Race Kart, and Living Hinge Butterfly" width="100%" />
+</p>
+<p align="center"><sub><i>Visual project gallery with auto-rendered orthographic covers across models.</i></sub></p>
+
 ## Under the hood
 
 Rumi hides its engineering from the child without cutting corners on the stack:
@@ -40,6 +76,11 @@ Rumi hides its engineering from the child without cutting corners on the stack:
 - **Geometry & rigid-body validation** — Runs Blender's **3D Print Toolbox** (manifoldness, thickness, overhangs, clearances) alongside a bundled double-precision **Bullet 3** helper driven by OpenUSD / Isaac Robot joint annotations. Bullet pushes, pulls, and drives moving parts across their declared travel and disassembly paths, reporting exact colliding parts and penetration depths.
 - **Plate layout & Bambu Studio** — **Arrange for printing** lays out separately manufactured parts across build plates with drag-to-place, auto-arrange, undo, and spacing/height checks, then exports multi-color **3MF** plates straight into **Bambu Studio** for final review and slicing. Includes optional verified Bambu Studio setup, local SSDP printer discovery, Bambu sign-in, and live local MQTT print progress.
 - **Live Voice** — Full-duplex WebRTC (`GPT-Live-1.1`) with single-session enforcement, idle timeout, transcript-to-agent delegation, and speech-onset visual cursor capture.
+
+<p align="center">
+  <img src="apps/rumi/resources/screenshots/print-plate-layout.png" alt="Rumi Arrange for printing view laying out 19 separate steering buggy parts on a build plate with overhang advisories and an Open plate in Bambu Studio button" width="100%" />
+</p>
+<p align="center"><sub><i>Arrange for printing lays out separate moving parts on a build plate with overhang advisories and one-click Bambu Studio handoff.</i></sub></p>
 
 ## Getting started
 

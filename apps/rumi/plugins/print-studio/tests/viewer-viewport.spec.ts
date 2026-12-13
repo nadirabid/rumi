@@ -623,7 +623,8 @@ it('captures a pinned surface named region in saved coordinates while movement p
       },
     })
     expect(posed.region.worldPoint).not.toEqual(atRest.region.worldPoint)
-    expect(new THREE.Vector3(...posed.region.modelLocalPoint).distanceTo(new THREE.Vector3(...atRest.region.modelLocalPoint))).toBeLessThan(1e-6)
+    const savedPoint = new THREE.Vector3(...atRest.region.modelLocalPoint)
+    expect(new THREE.Vector3(...posed.region.modelLocalPoint).distanceTo(savedPoint)).toBeLessThan(1e-6)
     expect(posed.meshStl).toBe(atRest.meshStl)
     expect(validateCursorSnapshot(posed).status).toBe('captured')
   } finally { await viewport.dispose() }
@@ -753,6 +754,35 @@ it('shows USD movement, retains its pose across reloads and restores saved geome
     expect(reset).toHaveLength(1)
     expect(reset[0].matrix.elements[1]).toBe(0)
   } finally { viewport.dispose() }
+})
+
+it('limits restored and live diagnostic poses to joint travel while preserving the manual pose', async () => {
+  const viewport = createViewport(container(), vi.fn())
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(robotUsd())))
+  const diagnostic = (degrees: number) => ({ mode: 'finding', tone: 'error', connection: 'DoorHinge', pose: { DoorHinge: degrees } })
+  const visibleAngle = () => {
+    const angles: number[] = []
+    rendered().traverseVisible((node: THREE.Object3D) => {
+      if (node.name === 'Door') angles.push(THREE.MathUtils.radToDeg(Math.atan2(node.matrix.elements[1], node.matrix.elements[0])))
+    })
+    expect(angles).toHaveLength(1)
+    return angles[0]
+  }
+  try {
+    const restored = diagnostic(90.06)
+    viewport.setDiagnostic(restored)
+    await viewport.applyDesign({ format: 'usd', url: '/diagnostic-pose.usda', transform: {} }, null)
+    expect(visibleAngle()).toBeCloseTo(90)
+    expect(restored.pose.DoorHinge).toBe(90.06)
+    viewport.updateMotion({ joint0: 30 })
+    viewport.setDiagnostic(diagnostic(-0.06))
+    expect(visibleAngle()).toBeCloseTo(0)
+    viewport.setDiagnostic(diagnostic(45))
+    expect(visibleAngle()).toBeCloseTo(45)
+    viewport.setDiagnostic(null)
+    expect(visibleAngle()).toBeCloseTo(30)
+    expect(viewport.modelParameters()).toEqual({ joint0: 0 })
+  } finally { await viewport.dispose() }
 })
 
 it('draws the latest slider pose once per frame and hides the joint when viewed through the assembly', async () => {

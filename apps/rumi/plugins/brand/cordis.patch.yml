@@ -63,5 +63,7 @@
     - id: rumi-chatgpt
       name: '@rumi/brand/chatgpt'
       config:
+        preferredModel: gpt-6.3-astra
+        preferredServiceTier: priority
         solServiceTier: ultrafast
         catalogRefreshIntervalMs: 3600000

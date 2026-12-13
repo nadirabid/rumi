@@ -46,7 +46,7 @@ it('uses the resolved request byte budget for images on the saved ChatGPT route'
   } finally { await dispose() }
 })
 
-it('lists only the latest Sol and latest Astra while keeping older saved models resolvable', async () => {
+it('offers Astra 6.3 alongside 6.2 and the latest Sol while older chats still resolve', async () => {
   const { adapter, dispose } = await mountChatGpt({
     kind: 'grant',
     payload: {
@@ -55,6 +55,7 @@ it('lists only the latest Sol and latest Astra while keeping older saved models 
         { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', tiers: ['auto', 'priority', 'ultrafast'] },
         { id: 'gpt-6.1-sol', name: 'GPT-6.1-Sol', tiers: ['auto', 'priority'] },
         { id: 'gpt-6-astra', name: 'GPT-6-Astra', tiers: ['auto', 'priority'] },
+        { id: 'gpt-6.3-astra', name: 'GPT-6.3-Astra', tiers: ['auto', 'priority'] },
         { id: 'gpt-6.2-astra', name: 'GPT-6.2-Astra', tiers: ['auto', 'priority'] },
         { id: 'gpt-6-luna', name: 'GPT-6-Luna', tiers: ['auto', 'priority'] },
         { id: 'gpt-5.6-sol', name: 'GPT-5.6-Sol', tiers: ['auto'] },
@@ -63,7 +64,8 @@ it('lists only the latest Sol and latest Astra while keeping older saved models 
   })
   try {
     const listed = await adapter.listModels!('rumi-chatgpt')
-    expect(listed.map(m => m.id)).toEqual(['gpt-6.2-sol', 'gpt-6.2-astra'])
+    expect(listed.map(m => m.id)).toEqual(['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.2-astra'])
+    expect((await adapter.resolveModel('rumi-chatgpt', 'gpt-6.3-astra')).name).toBe('GPT-6.3-Astra')
     expect((await adapter.resolveModel('rumi-chatgpt', 'gpt-6.2-astra')).name).toBe('GPT-6.2-Astra')
     expect((await adapter.resolveModel('rumi-chatgpt', 'gpt-6.1-sol')).name).toBe('GPT-6.1-Sol')
     expect((await adapter.resolveModel('rumi-chatgpt', 'gpt-6-astra')).name).toBe('GPT-6-Astra')
@@ -81,7 +83,7 @@ it('refreshes stale ChatGPT catalogs to discover newer Astra/Sol models and fall
         { slug: 'gpt-6.2-astra', display_name: 'GPT-6.2-Astra', visibility: 'list', service_tiers: [{ id: 'priority' }] },
         { slug: 'gpt-6-astra', display_name: 'GPT-6-Astra', visibility: 'list', service_tiers: [{ id: 'priority' }] },
         { slug: 'gpt-6-luna', display_name: 'GPT-6-Luna', visibility: 'list', service_tiers: [] },
-        { slug: 'gpt-6.2-astra-hidden', display_name: 'Hidden', visibility: 'hide', service_tiers: [] },
+        { slug: 'gpt-6.3-astra', display_name: 'Hidden', visibility: 'hide', service_tiers: [] },
       ],
     })
   })

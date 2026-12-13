@@ -45,6 +45,9 @@ it('retains shared resources and question dependencies for existing sessions', (
     expect(rows.find(row => row.id === 'rumi-presets')).toMatchObject({
       name: '@rumi/brand/preset', config: { compactionThresholdRatio: 0.3 },
     })
+    expect(rows.find(row => row.id === 'rumi-chatgpt')).toMatchObject({
+      name: '@rumi/brand/chatgpt', config: { preferredModel: 'gpt-6.3-astra', preferredServiceTier: 'priority' },
+    })
     expect(rows.find(row => row.id === 'client-hmr')?.disabled).toBe(true)
     expect(rows.find(row => row.id === 'rumi-client-events')).toMatchObject({ name: '@rumi/client-events' })
     expect(warnings).toEqual([])

@@ -188,7 +188,7 @@ body[data-ds-dark-theme] .rumi-print-viewer {
 @media (prefers-reduced-motion: reduce) { .rumi-print-viewer .pv-model-button { transition: none; } }
 @media (pointer: coarse) { .rumi-print-viewer .pv-model-button { min-height: 44px; } }
 
-.rumi-print-viewer .pv-content { position: relative; flex: 1; min-height: 0; container: print-viewer / inline-size; }
+.rumi-print-viewer .pv-content { position: relative; display: flex; flex: 1; min-height: 0; container: print-viewer / inline-size; }
 .rumi-print-viewer .pv-catalog-error { margin: 0; padding: 8px 12px; font-size: 12px; color: var(--dsw-alias-state-error-primary); }
 .rumi-print-viewer .pv-stage { position: absolute; inset: 0; overflow: hidden; touch-action: none; }
 .rumi-print-viewer .pv-stage canvas { display: block; width: 100%; height: 100%; }
@@ -884,215 +884,190 @@ body[data-ds-dark-theme] .rumi-print-viewer {
 .rumi-print-viewer .pv-print-selected button:disabled { opacity: 1; }
 .rumi-print-viewer .pv-analog-lock { border: 0; margin: 0; padding: 0; min-width: 0; }
 
-/* Vertical right-aligned Liquid Glass 3D shape ribbon. */
+/* The tray floats clear of the model picker and the bottom viewer controls. */
 .rumi-print-viewer .pv-ribbon {
   position: absolute;
-  top: 52px;
-  bottom: 28px;
-  right: 12px;
+  inset: 0 0 0 auto;
+  margin: 84px 16px 84px 0;
   z-index: 4;
   display: flex;
   align-items: center;
-  justify-content: flex-end;
-  gap: 10px;
-  max-width: calc(100% - 24px);
   pointer-events: none;
   user-select: none;
 }
-.rumi-print-viewer .pv-ribbon-glass {
-  background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 76%, transparent);
-  box-shadow:
-    0 1px 2px color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent),
-    0 0 0 0.5px color-mix(in srgb, var(--dsw-alias-label-primary) 10%, transparent),
-    var(--pv-lg-inner);
-  color: var(--dsw-alias-label-primary);
-  box-sizing: border-box;
-  pointer-events: auto;
-}
-body[data-ds-dark-theme] .rumi-print-viewer .pv-ribbon-glass {
-  background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 68%, transparent);
-  box-shadow:
-    0 1px 3px rgba(0, 0, 0, 0.24),
-    0 0 0 0.5px color-mix(in srgb, var(--pv-lg-white) 12%, transparent),
-    var(--pv-lg-inner);
-}
 .rumi-print-viewer .pv-ribbon-column {
+  position: relative;
   display: flex;
   flex-direction: column;
-  align-items: flex-end;
-  gap: 8px;
   max-height: 100%;
-  min-height: 0;
-  pointer-events: none;
-  animation: pv-ribbon-arrive 200ms cubic-bezier(0.22, 1.28, 0.36, 1);
+  width: 136px;
+  animation: pv-ribbon-arrive 160ms ease-out;
 }
 .rumi-print-viewer .pv-ribbon-top-controls {
+  position: absolute;
+  bottom: 100%;
+  right: 0;
   display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-  flex-shrink: 0;
-  pointer-events: none;
-}
-.rumi-print-viewer .pv-ribbon-tray {
-  width: 132px;
-  flex: 0 1 auto;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  padding: 0;
-  background: transparent;
-  pointer-events: none;
+  gap: 4px;
+  padding-bottom: 6px;
+  pointer-events: auto;
 }
 .rumi-print-viewer .pv-ribbon-icon-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  flex-shrink: 0;
   width: 26px;
   height: 26px;
   padding: 0;
-  border-radius: 999px;
+  border-radius: 50%;
   corner-shape: round;
   color: var(--dsw-alias-label-secondary);
-  cursor: pointer;
-  pointer-events: auto;
-  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
-}
-.rumi-print-viewer .pv-ribbon-icon-btn:hover {
   background: var(--dsw-alias-bg-layer-2);
-  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
 }
 .rumi-print-viewer .pv-ribbon-icon-btn:focus-visible {
   outline: 2px solid var(--pv-lg-accent);
   outline-offset: 2px;
 }
+.rumi-print-viewer .pv-ribbon-tray {
+  --pv-ribbon-inset: 8px;
+  --pv-ribbon-radius: 12px;
+  --pv-thumbnail-height: 60px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: var(--pv-ribbon-inset);
+  border-radius: calc(var(--pv-ribbon-radius) + var(--pv-ribbon-inset));
+  corner-shape: round;
+  background: var(--dsw-alias-bg-layer-2);
+  box-shadow: var(--pv-lg-shadow-sm);
+  pointer-events: auto;
+}
 .rumi-print-viewer .pv-ribbon-track {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  min-height: 0;
+  gap: 4px;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 8px 12px;
-  margin: -8px -12px;
-  scrollbar-width: none;
-  pointer-events: none;
+  scrollbar-width: thin;
 }
-.rumi-print-viewer .pv-ribbon-track::-webkit-scrollbar { display: none; }
+.rumi-print-viewer .pv-ribbon-card,
+.rumi-print-viewer .pv-ribbon-skeleton {
+  flex: none;
+  width: 100%;
+  box-sizing: border-box;
+  border-radius: var(--pv-ribbon-radius);
+  corner-shape: round;
+}
 .rumi-print-viewer .pv-ribbon-card {
-  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 3px;
-  width: 100%;
-  flex-shrink: 0;
-  padding: 7px 7px 8px;
+  gap: 4px;
+  padding: 4px 4px 8px;
   border: 0;
-  border-radius: 16px;
-  corner-shape: round;
   color: var(--dsw-alias-label-primary);
+  background: transparent;
   cursor: pointer;
-  pointer-events: auto;
-  box-sizing: border-box;
-  transition: transform 160ms cubic-bezier(0.22, 1.28, 0.36, 1), background-color 140ms ease, box-shadow 140ms ease;
+  transition: background-color 140ms ease;
 }
-.rumi-print-viewer .pv-ribbon-card:hover {
-  transform: translateX(-2px);
-  background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 92%, transparent);
-  box-shadow:
-    0 3px 10px -4px color-mix(in srgb, var(--dsw-alias-label-primary) 10%, transparent),
-    0 0 0 0.5px color-mix(in srgb, var(--dsw-alias-label-primary) 15%, transparent),
-    var(--pv-lg-inner);
+@media (hover: hover) and (pointer: fine) {
+  .rumi-print-viewer .pv-ribbon-top-controls {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .rumi-print-viewer .pv-ribbon-column:hover .pv-ribbon-top-controls,
+  .rumi-print-viewer .pv-ribbon-top-controls:focus-within,
+  .rumi-print-viewer .pv-ribbon-top-controls:has(+ .pv-ribbon-tray :focus-visible) {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .rumi-print-viewer .pv-ribbon-icon-btn:hover {
+    color: var(--dsw-alias-label-primary);
+  }
+  .rumi-print-viewer .pv-ribbon-card:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
 }
-body[data-ds-dark-theme] .rumi-print-viewer .pv-ribbon-card:hover {
-  background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 86%, transparent);
-  box-shadow:
-    0 3px 10px -4px rgba(0, 0, 0, 0.36),
-    0 0 0 0.5px color-mix(in srgb, var(--pv-lg-white) 20%, transparent),
-    var(--pv-lg-inner);
+.rumi-print-viewer .pv-ribbon-card[aria-selected='true'] {
+  background: var(--pv-lg-accent-soft);
+  color: color-mix(in srgb, var(--pv-lg-accent) 80%, var(--dsw-alias-label-primary));
 }
-.rumi-print-viewer .pv-ribbon-card[aria-pressed='true'] {
-  background: color-mix(in srgb, var(--pv-lg-accent) 10%, var(--dsw-alias-bg-layer-2));
-  box-shadow:
-    inset 0 0 0 1.5px var(--pv-lg-accent),
-    0 2px 8px -3px var(--pv-lg-accent-glow);
-}
-.rumi-print-viewer .pv-ribbon-card[aria-pressed='true']::before { display: none; }
 .rumi-print-viewer .pv-ribbon-card:focus-visible {
   outline: 2px solid var(--pv-lg-accent);
-  outline-offset: 2px;
-}
-.rumi-print-viewer .pv-ribbon-badge {
-  position: absolute;
-  top: 6px;
-  left: 6px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 999px;
-  font-size: 10px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  color: var(--dsw-alias-label-secondary);
-  background: var(--pv-lg-well-bg);
-  box-shadow: inset 0 0 0 0.5px var(--pv-lg-well-border);
-  pointer-events: none;
-}
-.rumi-print-viewer .pv-ribbon-card[aria-pressed='true'] .pv-ribbon-badge {
-  background: var(--pv-lg-accent);
-  color: var(--pv-lg-white);
-  box-shadow: none;
+  outline-offset: -2px;
 }
 .rumi-print-viewer .pv-ribbon-canvas {
   display: block;
-  width: 100%;
-  height: 74px;
+  height: var(--pv-thumbnail-height);
+  width: auto;
+  aspect-ratio: 7 / 5;
   pointer-events: none;
 }
-.rumi-print-viewer .pv-ribbon-label {
+.rumi-print-viewer .pv-ribbon-caption {
+  display: flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 4px;
   max-width: 100%;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
-  line-height: 14px;
-  letter-spacing: -0.01em;
-  color: var(--dsw-alias-label-primary);
+  line-height: 16px;
+}
+.rumi-print-viewer .pv-ribbon-badge {
+  flex: none;
+  width: 16px;
+  border-radius: 4px;
   text-align: center;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-secondary);
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+.rumi-print-viewer .pv-ribbon-card[aria-selected='true'] .pv-ribbon-badge {
+  background: var(--pv-lg-accent);
+  color: var(--dsw-alias-bg-layer-2);
+}
+.rumi-print-viewer .pv-ribbon-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: start;
 }
 .rumi-print-viewer .pv-ribbon-skeleton {
-  width: 100%;
-  height: 104px;
-  flex-shrink: 0;
-  border-radius: 16px;
-  corner-shape: round;
+  height: calc(var(--pv-thumbnail-height) + 32px);
+  background: var(--dsw-alias-interactive-bg-hover);
   animation: pv-ribbon-pulse 1.2s ease-in-out infinite;
 }
 @keyframes pv-ribbon-arrive {
-  from { opacity: 0; transform: translateX(10px) scale(0.97); }
-  to { opacity: 1; transform: translateX(0) scale(1); }
+  from { opacity: 0; transform: translateX(8px); }
+  to { opacity: 1; transform: translateX(0); }
 }
 @keyframes pv-ribbon-pulse {
   0%, 100% { opacity: 0.45; }
   50% { opacity: 0.95; }
 }
-@container print-viewer (max-width: 440px) {
-  .rumi-print-viewer .pv-ribbon-tray { width: 112px; }
-  .rumi-print-viewer .pv-ribbon-canvas { height: 64px; }
+@container print-viewer (max-width: 700px) {
+  .rumi-print-viewer .pv-ribbon { position: relative; flex: none; }
+}
+@container print-viewer (max-width: 540px) {
+  .rumi-print-viewer .pv-ribbon { margin-right: 8px; }
+  .rumi-print-viewer .pv-ribbon-column { width: 104px; }
+  .rumi-print-viewer .pv-ribbon-tray {
+    --pv-ribbon-inset: 6px;
+    --pv-thumbnail-height: 50px;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .rumi-print-viewer .pv-ribbon-column,
   .rumi-print-viewer .pv-ribbon-skeleton { animation: none; }
-  .rumi-print-viewer .pv-ribbon-card,
-  .rumi-print-viewer .pv-ribbon-icon-btn { transition: none; }
+  .rumi-print-viewer .pv-ribbon-card { transition: none; }
+}
+@media (prefers-contrast: more) {
+  .rumi-print-viewer .pv-ribbon-tray { outline: 1px solid var(--dsw-alias-label-primary); }
+  .rumi-print-viewer .pv-ribbon-card[aria-selected='true'] { box-shadow: inset 0 0 0 1px currentColor; }
 }
 @media (pointer: coarse) {
-  .rumi-print-viewer .pv-ribbon-icon-btn { width: 36px; height: 36px; }
+  .rumi-print-viewer .pv-ribbon-icon-btn { width: 44px; height: 44px; }
 }
 
 /* Single glass hover label for 3D on-mesh placement mounting pads (no 2D pin bubbles). */

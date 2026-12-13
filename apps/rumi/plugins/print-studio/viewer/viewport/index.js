@@ -304,7 +304,12 @@ export function createViewport(element, onFailure, onCursorMode = () => {}, shar
       next[key] = origin + delta
       matched = true
     }
-    return matched ? controlValues(motion, next) : null
+    if (!matched) return null
+    // Physics probes can overshoot a joint stop. Bound only the displayed pose.
+    for (const control of motion.controls) for (const { key, min, max } of control.axes) {
+      next[key] = THREE.MathUtils.clamp(next[key], min, max)
+    }
+    return controlValues(motion, next)
   }
 
   function partOverlapWorldCenter(rootNode, partNames) {

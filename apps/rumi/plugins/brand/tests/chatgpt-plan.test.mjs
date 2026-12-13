@@ -1,11 +1,16 @@
 import { test as it } from 'node:test'
 import assert from 'node:assert/strict'
 import { get } from 'node:http'
+import { readFileSync } from 'node:fs'
+import { parse } from 'yaml'
 import { apply, Config } from '../chatgpt.js'
 
 const provider = 'rumi-chatgpt'
 const account = `${provider}/account`
 const model = 'gpt-6.2-sol'
+const astra = 'gpt-6.3-astra'
+const shipped = parse(readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8'))
+  .flatMap(row => row.insert ?? []).find(row => row.id === provider).config
 const planModels = [{ id: model, name: 'GPT-6.2 Sol', tiers: ['auto'] }]
 const expiredGrant = { kind: 'grant', payload: { models: planModels, token: {
   type: 'oauth', access: 'old-access', refresh: 'old-refresh', clientId: 'first-client', expires: 0,
@@ -14,12 +19,13 @@ const endpointRequest = (action) => new Request('http://localhost/api/rumi-chatg
   method: 'POST', headers: { 'x-rumi-settings': '1' }, body: JSON.stringify({ action }),
 } : undefined)
 
-function mount(record, settings = {}, selections = new Map()) {
+function mount(record, settings = {}, selections = new Map(), profile) {
   let adapter
   let endpoint, speed
   const records = new Map(record ? [[account, record]] : [])
   let writes = Promise.resolve()
   return apply({
+    settings: profile,
     storageDomain: { open: async () => ({ close() {}, table: () => ({ get: key => selections.get(key), put: async (key, value) => selections.set(key, value) }) }) },
     credentials: { readRecord: async key => records.get(key), modifyRecord(key, mutate) {
       const operation = writes.then(async () => {
@@ -128,14 +134,18 @@ it('restores account models and removes them on disconnect', async () => {
   assert.deepEqual(await adapter.listModels('rumi-chatgpt'), [])
 })
 
-for (const [model, settings, tier] of [
+for (const [model, settings, tier, tiers] of [
   ['gpt-6.2-sol', { solServiceTier: 'ultrafast' }, 'ultrafast'],
   ['gpt-6.2-sol', {}, undefined],
+  [astra, shipped, 'priority', ['auto', 'priority']],
+  [astra, shipped, undefined, ['auto']],
+  [astra, shipped, undefined, undefined],
+  ['gpt-6.2-astra', shipped, undefined, ['auto', 'priority']],
   ['gpt-6.1-sol', { solServiceTier: 'ultrafast' }, undefined],
-]) it(`sends the plan bearer and tools for ${model} with tier ${tier ?? 'auto'}`, async () => {
+]) it(`requests ${tier ?? 'auto'} for ${model} with advertised tiers ${tiers ?? 'unknown'}`, async () => {
   const { adapter } = await mount({ kind: 'grant', payload: {
     token: { type: 'oauth', access: 'plan-test-token', expires: Date.now() + 60000 },
-    models: [{ id: model, name: model }],
+    models: [{ id: model, name: model, tiers }],
   } }, settings)
   let wire
   const original = globalThis.fetch
@@ -151,6 +161,7 @@ for (const [model, settings, tier] of [
   } finally { globalThis.fetch = original }
   assert.equal(wire?.url, 'https://api.openai.com/v1/responses')
   assert.equal(wire.bearer, 'Bearer plan-test-token')
+  assert.equal(wire.body.model, model)
   assert.equal(wire.body.service_tier, tier)
   assert.equal(wire.body.store, false)
   assert.equal(wire.body.stream, true)
@@ -210,6 +221,22 @@ it('replaces a rejected grant through browser sign-in without disconnecting', as
   } finally {
     await endpoint(endpointRequest('cancel'))
   }
+})
+
+it('starts Astra 6.3 on Fast and preserves an explicit Auto for only that conversation', async () => {
+  const selections = new Map()
+  const record = { kind: 'grant', payload: { token: { type: 'oauth', access: 'fixture', expires: Date.now() + 60000 },
+    models: [{ id: astra, name: astra, tiers: ['auto', 'priority'] }] } }
+  const url = 'http://localhost/api/rumi-chatgpt/speed'
+  const request = sessionId => new Request(url + '?' + new URLSearchParams({ sessionId, model: astra }))
+  const { speed } = await mount(record, shipped, selections)
+  assert.equal((await (await speed(request('first'))).json()).requested, 'priority')
+  const saved = await speed(new Request(url, { method: 'POST', headers: { 'x-rumi-settings': '1' },
+    body: JSON.stringify({ sessionId: 'first', model: astra, tier: 'auto' }) }))
+  assert.equal(saved.status, 200)
+  const reopened = await mount(record, shipped, selections)
+  assert.equal((await (await reopened.speed(request('first'))).json()).requested, 'auto')
+  assert.equal((await (await reopened.speed(request('second'))).json()).requested, 'priority')
 })
 
 it('persists a requested tier per conversation and model, including explicit Auto over the Sol default', async () => {
@@ -310,7 +337,42 @@ it('preserves native OpenAI Responses replay state without degrading assistant h
   assert.equal(callItem?.id, 'fc_native_42')
 })
 
-it('lists only the latest Sol and latest Astra while keeping older saved models resolvable', async () => {
+it('prefers Astra 6.3 when listed, restores it after fallback, and respects later selections', async () => {
+  const storage = new Map()
+  const old = { provider, model: 'gpt-6.2-astra' }
+  const preferred = { provider, model: astra }
+  const profile = {
+    value: { provider: 'deepseek-official', model: 'deepseek-flash' },
+    user: {},
+    describe() { return [{ ns: 'agent-default-model', value: this.value, user: this.user, revision: 4 }] },
+    async replace(ns, value, revision) {
+      assert.equal(ns, 'agent-default-model')
+      assert.equal(revision, 4)
+      this.value = this.user = value
+    },
+  }
+  async function open(...ids) {
+    const { adapter } = await mount({ kind: 'grant', payload: {
+      token: { type: 'oauth', access: 'fixture', expires: 0 },
+      models: ids.map(id => ({ id, name: id, tiers: ['auto'] })),
+    } }, shipped, storage, profile)
+    await adapter.listModels(provider)
+    return profile.value
+  }
+  assert.equal((await open(old.model)).model, 'deepseek-flash')
+  assert.deepEqual(await open(old.model, astra), preferred)
+  assert.deepEqual(await open(old.model), old)
+  assert.deepEqual(await open(old.model, astra), preferred)
+  profile.value = profile.user = old
+  assert.deepEqual(await open(old.model, astra), old)
+  storage.clear()
+  assert.deepEqual(await open(old.model, astra), preferred)
+  storage.clear()
+  profile.value = profile.user = { provider, model }
+  assert.deepEqual(await open(model, astra), { provider, model })
+})
+
+it('keeps older saved models resolvable when the catalog stops at Astra 6.2', async () => {
   const { adapter } = await mount({ kind: 'grant', payload: {
     token: { type: 'oauth', access: 'fixture', expires: Date.now() + 60000 },
     models: [
@@ -341,7 +403,8 @@ it('refreshes stale ChatGPT catalogs to discover newer Astra/Sol models and fall
       { slug: 'gpt-6.2-astra', display_name: 'GPT-6.2-Astra', visibility: 'list', service_tiers: [{ id: 'priority' }] },
       { slug: 'gpt-6-astra', display_name: 'GPT-6-Astra', visibility: 'list', service_tiers: [{ id: 'priority' }] },
       { slug: 'gpt-6-luna', display_name: 'GPT-6-Luna', visibility: 'list', service_tiers: [] },
-      { slug: 'gpt-6.2-astra-hidden', display_name: 'Hidden', visibility: 'hide', service_tiers: [] },
+      { slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', visibility: 'list', service_tiers: [{ id: 'priority' }] },
+      { slug: 'gpt-6.4-astra', display_name: 'Hidden', visibility: 'hide', service_tiers: [] },
     ] })
   })
   const { adapter, accountRecord } = await mount({ kind: 'grant', payload: {
@@ -353,10 +416,10 @@ it('refreshes stale ChatGPT catalogs to discover newer Astra/Sol models and fall
   } }, { catalogRefreshIntervalMs: 60000 })
   const listed = await adapter.listModels(provider)
   assert.equal(calls, 1)
-  assert.deepEqual(listed.map(m => m.id), ['gpt-6.2-sol', 'gpt-6.2-astra'])
+  assert.deepEqual(listed.map(m => m.id), ['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.2-astra'])
   assert.equal(accountRecord().payload.catalogVersion, 2)
   // Second call within the refresh interval reuses the saved catalog.
-  assert.deepEqual((await adapter.listModels(provider)).map(m => m.id), ['gpt-6.2-sol', 'gpt-6.2-astra'])
+  assert.deepEqual((await adapter.listModels(provider)).map(m => m.id), ['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.2-astra'])
   assert.equal(calls, 1)
 
   // Offline / failed discovery retains the cached catalog without failing.

@@ -7,8 +7,10 @@ import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import { credentialKey } from '@deepseek-ai/dsh-credentials'
 import { LlmError, resolveImageAttachmentAccess, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 
-/** Processing tier and request limits for the ChatGPT account route. */
+/** Model preference, processing tiers and request limits for the ChatGPT account route. */
 export const Config = z.object({
+  preferredModel: z.string().regex(/^gpt-\d+(?:\.\d+)*-astra$/).optional(),
+  preferredServiceTier: z.enum(['auto', 'priority']).default('auto'),
   solServiceTier: z.enum(['auto', 'ultrafast']).default('auto'),
   catalogRefreshIntervalMs: z.int().nonnegative().max(2_147_483_647).default(0),
   streamIdleTimeoutMs: z.int().positive().max(2_147_483_647).default(120_000),
@@ -20,7 +22,7 @@ export const Config = z.object({
   message: 'The ChatGPT image byte budget must allow four base64 bytes per image.',
   path: ['maxRequestImageBytes'],
 })
-export const inject = ['connection', 'credentials', 'llm', 'storageDomain']
+export const inject = ['connection', 'credentials', 'llm', 'settings', 'storageDomain']
 const route = 'rumi-chatgpt'
 const account = credentialKey(route, 'account')
 const install = credentialKey(route, 'installation')
@@ -48,8 +50,8 @@ function isUltrafastDefaultSol(id) {
   return parsed?.family === 'sol' && compareVersions(parsed.version, [6, 2]) >= 0
 }
 
-/** Return only the newest Sol and newest Astra entries for picker surfaces. */
-function latestSolAndAstra(items) {
+/** Keep Astra 6.3 and 6.2 selectable alongside the latest models listed by the account. */
+function pickerModels(items) {
   const best = { sol: null, astra: null }
   for (const item of items) {
     const parsed = parseFeatured(item.id)
@@ -60,12 +62,19 @@ function latestSolAndAstra(items) {
     }
   }
   const featured = [best.sol?.item, best.astra?.item].filter(Boolean)
+  for (const id of ['gpt-6.3-astra', 'gpt-6.2-astra']) {
+    const model = items.find(item => item.id === id)
+    if (model && model !== best.astra?.item) featured.push(model)
+  }
   return featured.length ? featured : items
 }
 
 const tierSchema = z.enum(['auto', 'priority', 'ultrafast'])
 const speedPreferences = defineDomain({ name: 'rumi_model_speed', version: 1,
-  tables: { selections: domainTable(z.object({ requested: tierSchema })) } })
+  tables: {
+    selections: domainTable(z.object({ requested: tierSchema })),
+    defaults: domainTable(z.object({ applied: z.string() })),
+  } })
 const address = z.object({ sessionId: z.string().min(1).max(200), model: z.string().min(1).max(200) })
 const refreshedGrant = z.object({ access_token: z.string().min(1), refresh_token: z.string().min(1),
   expires_in: z.number().positive().finite(), scope: z.string() })
@@ -161,9 +170,13 @@ export async function apply(ctx, config) {
   const domain = await ctx.storageDomain.open(speedPreferences)
   ctx.effect(() => () => domain.close())
   const preferences = domain.table('selections')
+  const defaults = domain.table('defaults')
   const keyFor = (sessionId, model) => createHash('sha256').update(JSON.stringify([sessionId, model])).digest('hex')
   function requested(sessionId, model, tiers) {
     const saved = sessionId && preferences.get(keyFor(sessionId, model))?.requested
+    if (!saved && model === config.preferredModel) {
+      return tiers?.includes(config.preferredServiceTier) ? config.preferredServiceTier : 'auto'
+    }
     const tier = saved || (isUltrafastDefaultSol(model) ? config.solServiceTier : 'auto')
     return !tiers || tiers.includes(tier) ? tier : 'auto'
   }
@@ -259,6 +272,26 @@ export async function apply(ctx, config) {
         compat: { ...template.compat, supportsToolSearch: false } }
     })
   }
+  /** A later manual choice wins. Only a fallback selected here moves back to the preferred model. */
+  async function updateDefault(listed) {
+    const preferred = config.preferredModel
+    if (!preferred) return
+    const previous = defaults.get(preferred)?.applied
+    const available = listed.some(item => item.id === preferred)
+    const model = available ? preferred : listed.find(item => parseFeatured(item.id)?.family === 'astra')?.id
+    if (!model || model === previous) return
+    const setting = ctx.settings.describe({ redactSecrets: true }).find(item => item.ns === 'agent-default-model')
+    if (!setting) return
+    const current = setting.value
+    const planModel = current.provider === route ? current.model : undefined
+    if (previous) {
+      if (planModel !== previous) return
+    } else if (planModel !== preferred) {
+      if (!available || (setting.user?.model && planModel !== 'gpt-6.2-astra')) return
+    }
+    if (planModel !== model) await ctx.settings.replace(setting.ns, { provider: route, model }, setting.revision)
+    await defaults.put(preferred, { applied: model })
+  }
   restoreModels(await ctx.credentials.readRecord(account))
   const profiles = new Map([[route, {
     provider: route, displayName: provider.name, piProvider: provider,
@@ -273,7 +306,7 @@ export async function apply(ctx, config) {
     retryPolicy: resolveRetryPolicy(undefined, `${route}.retryPolicy`),
   }]])
   class ChatGPTAdapter extends PiAiAdapter {
-    /** Return only the latest Sol and latest Astra for picker menus without rotating expired grants. */
+    /** Apply the account preference when its catalog becomes available, without rotating expired grants. */
     async listModels(providerId) {
       if (providerId !== route) return super.listModels(providerId)
       let record = await ctx.credentials.readRecord(account)
@@ -281,7 +314,15 @@ export async function apply(ctx, config) {
       grant(record)
       if (needsCatalogRefresh(record)) record = await refreshCatalog(record)
       restoreModels(record)
-      return latestSolAndAstra(choices).map(model => ({ provider: route, id: model.id, name: model.name, inputModalities: [...model.input] }))
+      const listed = pickerModels(choices)
+      try {
+        await updateDefault(listed)
+      } catch (error) {
+        if (error.code !== 'SETTINGS_CONFLICT') {
+          ctx.logger.warn('Rumi could not update the default model. Check Settings → Models.', error)
+        }
+      }
+      return listed.map(model => ({ provider: route, id: model.id, name: model.name, inputModalities: [...model.input] }))
     }
   }
   ctx.llm.registerAdapter([route], new ChatGPTAdapter({ profiles: () => profiles, auth: {}, resolveApiKey: access,

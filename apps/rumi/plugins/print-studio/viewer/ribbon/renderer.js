@@ -1,10 +1,9 @@
 /**
  * Single shared offscreen WebGL studio renderer for shape ribbon cards.
- * Avoids per-card WebGL context creation and drives hover/selected turntables at 60 fps.
+ * All thumbnails and the active turntable share a single WebGL context.
  */
 import * as THREE from 'three'
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
-import { VIEWER_PALETTE } from '../palette.js'
 import { buildRibbonPieceGroup } from './geometry.js'
 
 const RENDER_WIDTH = 224
@@ -51,21 +50,17 @@ export function createRibbonRenderer() {
     }
   }
 
-  function resolveEntry(key, spec, selected) {
-    const cacheKey = `${key}:${selected ? '1' : '0'}`
-    let entry = cache.get(cacheKey)
+  function resolveEntry(key, spec) {
+    let entry = cache.get(key)
     if (entry) return entry
-    const built = buildRibbonPieceGroup(spec, {
-      solidColor: selected ? VIEWER_PALETTE.ribbonSelected : VIEWER_PALETTE.ribbonSolid,
-      showMountWall: true,
-    })
+    const built = buildRibbonPieceGroup(spec)
     if (!built) return null
     const center = built.bounds.getCenter(new THREE.Vector3())
     const sphere = built.bounds.getBoundingSphere(new THREE.Sphere())
     const radius = Math.max(sphere.radius, 0.35)
     built.group.position.copy(center).negate()
     entry = { ...built, radius }
-    cache.set(cacheKey, entry)
+    cache.set(key, entry)
     while (cache.size > 24) {
       const oldest = cache.keys().next().value
       cache.get(oldest)?.dispose()
@@ -80,12 +75,12 @@ export function createRibbonRenderer() {
      * @param {HTMLCanvasElement} target Destination card canvas.
      * @param {string} key Stable piece cache key.
      * @param {object} spec Normalized card spec.
-     * @param {{ yaw?: number, selected?: boolean }} [options] Turntable angle and accent state.
+     * @param {{ yaw?: number }} [options] Turntable angle.
      * @returns {boolean} True when WebGL drew into the target canvas.
      */
-    draw(target, key, spec, { yaw = -0.62, selected = false } = {}) {
+    draw(target, key, spec, { yaw = -0.62 } = {}) {
       if (!target || !ensure()) return false
-      const entry = resolveEntry(key, spec, selected)
+      const entry = resolveEntry(key, spec)
       if (!entry) return false
       const dist = entry.radius * 3.15
       const elev = 0.44

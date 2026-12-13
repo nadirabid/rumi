@@ -1,6 +1,5 @@
 /**
- * Vertical right-aligned Apple Liquid Glass 3D shape ribbon UI for the Print Studio viewer.
- * Renders streaming 3D piece cards through a single shared WebGL turntable renderer.
+ * The Print Studio ribbon previews numbered parts with one shared WebGL renderer.
  */
 import { createRibbonRenderer } from './renderer.js'
 
@@ -16,7 +15,7 @@ function prefersReducedMotion() {
 /**
  * Bind the vertical shape ribbon component to the shell's React runtime and UI primitives.
  * @param {object} React Shell React instance.
- * @param {object} primitives Shared UI primitives (`Button`) and optional `createRenderer` override.
+ * @param {object} primitives Optional `createRenderer` override for thumbnail rendering.
  * @returns {Function} Localized vertical right-aligned shape ribbon component.
  */
 export function createShapeRibbonPanel(React, { createRenderer = createRibbonRenderer }) {
@@ -44,7 +43,6 @@ export function createShapeRibbonPanel(React, { createRenderer = createRibbonRen
     const [hoveredId, setHoveredId] = React.useState(null)
     const rendererRef = React.useRef(null)
     const canvasesRef = React.useRef(new Map())
-    const yawsRef = React.useRef(new Map())
     const cards = ribbon?.cards ?? []
     const selectedId = ribbon?.selectedId ?? null
     const selectedCard = cards.find(card => card.id === selectedId) ?? null
@@ -54,7 +52,6 @@ export function createShapeRibbonPanel(React, { createRenderer = createRibbonRen
       rendererRef.current?.dispose()
       rendererRef.current = null
       canvasesRef.current.clear()
-      yawsRef.current.clear()
     }, [])
 
     React.useEffect(() => {
@@ -72,41 +69,23 @@ export function createShapeRibbonPanel(React, { createRenderer = createRibbonRen
       if (!canvas) return
       if (!rendererRef.current) rendererRef.current = createRenderer()
       const key = `${ribbon?.generation ?? 0}:${card.id}`
-      rendererRef.current.draw(canvas, key, card.spec, { yaw, selected: card.id === selectedId })
-    }, [ribbon?.generation, selectedId])
+      rendererRef.current.draw(canvas, key, card.spec, { yaw })
+    }, [ribbon?.generation])
 
-    // Draw every visible card whenever streaming adds cards or selection changes.
+    // Return idle parts to the same viewing angle for side-by-side comparison.
     React.useEffect(() => {
       if (!open || cards.length === 0) return
-      for (const card of cards) {
-        const yaw = yawsRef.current.get(card.id) ?? BASE_YAW
-        drawCard(card, yaw)
-      }
-    }, [open, cards, selectedId, ribbon?.generation, drawCard])
-
-    // Run a single turntable loop only while a card is hovered or selected.
-    React.useEffect(() => {
-      if (!open || prefersReducedMotion()) return
-      const activeIds = new Set()
-      if (hoveredId) activeIds.add(hoveredId)
-      if (selectedId) activeIds.add(selectedId)
-      const activeCards = cards.filter(card => activeIds.has(card.id))
-      if (activeCards.length === 0) return
-      let frameId = null
-      let lastTime = performance.now()
+      for (const card of cards) drawCard(card, BASE_YAW)
+      const active = cards.find(card => card.id === hoveredId)
+      if (!active || prefersReducedMotion()) return
+      const start = performance.now()
       const step = now => {
-        const dt = Math.min(0.05, Math.max(0, (now - lastTime) / 1000))
-        lastTime = now
-        for (const card of activeCards) {
-          const nextYaw = (yawsRef.current.get(card.id) ?? BASE_YAW) + dt * SPIN_RAD_PER_SEC
-          yawsRef.current.set(card.id, nextYaw)
-          drawCard(card, nextYaw)
-        }
+        drawCard(active, BASE_YAW + (now - start) * SPIN_RAD_PER_SEC / 1000)
         frameId = requestAnimationFrame(step)
       }
-      frameId = requestAnimationFrame(step)
-      return () => { if (frameId !== null) cancelAnimationFrame(frameId) }
-    }, [open, hoveredId, selectedId, cards, drawCard])
+      let frameId = requestAnimationFrame(step)
+      return () => cancelAnimationFrame(frameId)
+    }, [open, hoveredId, cards, drawCard])
 
     if (!open) return null
 
@@ -115,18 +94,36 @@ export function createShapeRibbonPanel(React, { createRenderer = createRibbonRen
     const bindCanvas = cardId => element => {
       if (element) {
         canvasesRef.current.set(cardId, element)
-        const card = cards.find(item => item.id === cardId)
-        if (card) drawCard(card, yawsRef.current.get(cardId) ?? BASE_YAW)
       } else {
         canvasesRef.current.delete(cardId)
       }
     }
 
     const onKeyDown = event => {
-      if (event.key !== 'Escape') return
+      if (event.key === 'Escape') {
+        event.stopPropagation()
+        setHoveredId(null)
+        if (selectedCard) onSelect(null)
+        else onDismiss()
+        return
+      }
+      if (event.altKey || event.ctrlKey || event.metaKey || !event.target.dataset.cardId) return
+      const index = cards.findIndex(card => card.id === event.target.dataset.cardId)
+      let next
+      switch (event.key) {
+        case 'ArrowDown': next = (index + 1) % cards.length; break
+        case 'ArrowUp': next = (index + cards.length - 1) % cards.length; break
+        case 'Home': next = 0; break
+        case 'End': next = cards.length - 1; break
+        default:
+          next = cards.findIndex(card => String(card.index) === event.key)
+          if (next < 0) return
+          if (!event.repeat && cards[next].id !== selectedId) onSelect(cards[next].id)
+      }
+      event.preventDefault()
       event.stopPropagation()
-      if (selectedCard) onSelect(null)
-      else onDismiss()
+      event.currentTarget.querySelectorAll('[role="option"]')[next].focus()
+      setHoveredId(cards[next].id)
     }
 
     return h('aside', {
@@ -163,27 +160,27 @@ export function createShapeRibbonPanel(React, { createRenderer = createRibbonRen
           return h('button', {
             key: card.id,
             type: 'button',
-            className: 'pv-ribbon-glass pv-ribbon-card',
+            className: 'pv-ribbon-card',
             role: 'option',
             'aria-selected': isSelected,
-            'aria-pressed': isSelected,
             'aria-label': t('ribbonCardTitle', { index: card.index, label: card.label }),
             'data-card-id': card.id,
             'data-card-index': card.index,
             title: tooltip,
             onClick: () => onSelect(card.id),
-            onMouseEnter: () => setHoveredId(card.id),
-            onMouseLeave: () => setHoveredId(current => (current === card.id ? null : current)),
-            onFocus: () => setHoveredId(card.id),
+            onPointerEnter: event => { if (event.pointerType !== 'touch') setHoveredId(card.id) },
+            onPointerLeave: () => setHoveredId(current => (current === card.id ? null : current)),
+            onFocus: event => { if (event.currentTarget.matches(':focus-visible')) setHoveredId(card.id) },
             onBlur: () => setHoveredId(current => (current === card.id ? null : current)),
           },
-          h('span', { className: 'pv-ribbon-badge', 'aria-hidden': 'true' }, card.index),
           h('canvas', { className: 'pv-ribbon-canvas', 'aria-hidden': 'true', ref: bindCanvas(card.id) }),
-          h('span', { className: 'pv-ribbon-label' }, card.label))
+          h('span', { className: 'pv-ribbon-caption' },
+            h('span', { className: 'pv-ribbon-badge', 'aria-hidden': 'true' }, card.index),
+            h('span', { className: 'pv-ribbon-label' }, card.label)))
         }),
         Array.from({ length: skeletonCount }, (_, idx) => h('div', {
           key: `skeleton-${idx}`,
-          className: 'pv-ribbon-glass pv-ribbon-skeleton',
+          className: 'pv-ribbon-skeleton',
           'aria-hidden': 'true',
         }))))))
   }

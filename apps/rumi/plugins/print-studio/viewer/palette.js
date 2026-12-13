@@ -21,7 +21,6 @@ export const VIEWER_PALETTE = Object.freeze({
   mountHover: 0x66ecec,
   /** Shape ribbon turntable pieces, ghost preview, cutouts, and reference wall. */
   ribbonSolid: 0x1f6fd8,
-  ribbonSelected: 0x0ec2c2,
   ribbonGhost: 0x0ec2c2,
   ribbonCutout: 0x332b26,
   ribbonGhostCutout: 0x094345,

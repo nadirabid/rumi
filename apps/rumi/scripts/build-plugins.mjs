@@ -74,21 +74,21 @@ const BUILDERS = {
     dir: 'brand',
     id: '@rumi/brand',
     entry: 'client/index.tsx',
-    external: ['react', '@deepseek-ai/dsh-client-ui-primitives', '@deepseek-ai/dsh-client-store'],
+    external: ['react', '@deepseek-ai/dsh-client-ui-primitives/client', '@deepseek-ai/dsh-client-store'],
   }),
 
   projects: () => buildWrappedClient({
     dir: 'projects',
     id: '@rumi/projects',
     entry: 'client/index.tsx',
-    external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
+    external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives/client'],
   }),
 
   'live-voice': () => buildWrappedClient({
     dir: 'live-voice',
     id: '@rumi/live-voice',
     entry: 'client/index.tsx',
-    external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
+    external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives/client'],
   }),
 
   'model-picker': () => buildWrappedClient({
@@ -96,7 +96,7 @@ const BUILDERS = {
     id: '@rumi/model-picker',
     entry: 'client.tsx',
     jsx: 'automatic',
-    external: ['react', 'react/jsx-runtime', '@deepseek-ai/dsh-client-ui-primitives'],
+    external: ['react', 'react/jsx-runtime', '@deepseek-ai/dsh-client-ui-primitives/client'],
   }),
 
   'client-events': async () => {

@@ -1,9 +1,9 @@
 /** Add ChatGPT service-tier preferences to the stock composer model menu. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { ModelDirectoryState } from '@deepseek-ai/dsh-client-ui-model-selection/client'
-import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
-import { Button, IconCheckOutlineRegular, IconChevronRightOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, IconCheckOutlineRegular, IconChevronRightOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { useSpeed } from './speed.ts'
 import css from './speed.module.css'
 
@@ -19,7 +19,7 @@ const zh: Record<keyof typeof en, string> = {
   loading: '正在加载…', failed: '无法读取或保存请求速度。', retry: '重试',
 }
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap { [LOCALE]: keyof typeof en }
 }
 

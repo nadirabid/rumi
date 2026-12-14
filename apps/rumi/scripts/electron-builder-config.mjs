@@ -53,7 +53,17 @@ export function createElectronBuilderConfig(
   if (!unsigned && !skipNotarization) resolveMacOSNotarizationEnvironment(env)
   const buildPaths = desktopTargetBuildPaths(resolveDesktopBuildTarget(env, hostPlatform, hostArch))
   const output = desktopArtifactOutput(buildPaths, { unsigned, skipNotarization })
-  const unpack = ['**/@rumi/print-studio/cad/**', '**/@rumi/print-studio/skills/**', '**/*.{node,dylib,so}', '**/*.so.*', '**/spawn-helper', '**/@vscode/ripgrep-*/bin/rg']
+  const unpack = [
+    '**/@rumi/print-studio/cad/**',
+    '**/@rumi/print-studio/skills/**',
+    '**/node_modules/@deepseek-ai/dsh-cua-macos/native/bin/**/*',
+    '**/node_modules/@deepseek-ai/dsh-cua-windows/native/bin/**/*',
+    '**/node_modules/@deepseek-ai/dsh-cua-animations/native/bin/**/*',
+    '**/*.{node,dylib,so}',
+    '**/*.so.*',
+    '**/spawn-helper',
+    '**/@vscode/ripgrep-*/bin/rg',
+  ]
   const update = unsigned ? undefined : resolveDesktopAutoUpdateConfig(env, resolvedPlatform, resolvedArch)
   if (preparedRuntime !== undefined) buildPaths.dsh = preparedRuntime
   // electron-builder merges extraMetadata into the packaged manifest, so a build version here reaches

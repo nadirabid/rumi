@@ -2,10 +2,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness, provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import { executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import { LocalBashExecutor } from '@deepseek-ai/dsh-bash-local'
 import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
@@ -21,10 +18,7 @@ it.skipIf(process.platform === 'win32').each([false, true])('reports command fai
   const ctx = new Context()
   try {
     provideWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await mountAgentLoopTestDependencies(ctx)
     await ctx.plugin(LocalSubprocessRuntime)
     await ctx.plugin(BashEnv)
     await ctx.plugin(LocalBashExecutor, { timeoutMs: 10_000, graceMs: 200 })
@@ -108,10 +102,7 @@ it.each([
 ])('classifies $name $kind with timeout=$timedOut and signal=$signal', async ({ name, error, ...value }) => {
   const ctx = new Context()
   try {
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await mountAgentLoopTestDependencies(ctx)
     await ctx.plugin(Brand)
     ctx.effect(() => ctx.tools.register(defineTool({
       name, description: 'Return a process outcome', parameters: {},

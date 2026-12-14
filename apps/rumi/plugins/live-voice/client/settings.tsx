@@ -1,6 +1,6 @@
 /** Live Voice bundle settings built on shared DSH settings primitives. */
 import * as React from 'react'
-import { SettingsForm, SettingsSecretField } from '@deepseek-ai/dsh-client-ui-primitives'
+import { SettingsForm, SettingsSecretField } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { Translate } from './locales.ts'
 
 interface KeyState {

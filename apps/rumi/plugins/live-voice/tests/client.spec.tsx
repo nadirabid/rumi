@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /** Microphone acquisition and release remain owned during interrupted startup. */
 import * as React from 'react'
-import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
+import * as primitives from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -77,7 +77,7 @@ function fixture() {
   const components = new Map<string, React.ComponentType<{ sessionId: string; t: (key: string) => string }>>()
   const plugin = loaded.factory((name) => {
     if (name === 'react') return React
-    if (name === '@deepseek-ai/dsh-client-ui-primitives') return primitives
+    if (name === '@deepseek-ai/dsh-client-ui-primitives/client') return primitives
     throw new Error(`Unexpected module ${name}`)
   })
   plugin.apply({

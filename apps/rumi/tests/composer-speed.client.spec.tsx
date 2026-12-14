@@ -7,9 +7,10 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeAll, expect, it, vi } from 'vitest'
-import * as ui from '@deepseek-ai/dsh-client-ui-primitives'
+import * as ui from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ModelDirectoryState } from '@deepseek-ai/dsh-client-ui-model-selection/client'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { responsiveHooks } from '@deepseek-ai/dsh-client-test-runtime'
 import { ModelSelect } from '../../../packages/client/ui-model-selection/src/client/ModelSelect.tsx'
 import { en } from '../../../packages/client/ui-model-selection/src/client/locales.ts'
 
@@ -42,7 +43,7 @@ function fixture(provider = 'rumi-chatgpt') {
     inject: (sessionId: string) => { hooks: { modelDirectory: typeof directory } }
   }
   const seats = new Map<string, { registration: Registration; Component: React.ComponentType<Record<string, unknown>> }>()
-  const modules: Record<string, object> = { react: React, 'react/jsx-runtime': JSX, '@deepseek-ai/dsh-client-ui-primitives': ui }
+  const modules: Record<string, object> = { react: React, 'react/jsx-runtime': JSX, '@deepseek-ai/dsh-client-ui-primitives/client': ui }
   const disposers: (() => void)[] = []
   let copy: Record<string, string>
   const source = readFileSync('apps/rumi/plugins/model-picker/lib/client.js', 'utf8')
@@ -81,7 +82,7 @@ function fixture(provider = 'rumi-chatgpt') {
       React.useSyncExternalStore(store.subscribe, () => selector(store.getSnapshot()))
     return <seat.Component {...owner} sessionId={sessionId} useModelDirectory={useModelDirectory} t={(key: string) => copy[key]} />
   }
-  const view = () => render(<ModelSelect locked={false} available directory={directory} load={load} select={select}
+  const view = () => render(<ModelSelect {...responsiveHooks()} locked={false} available directory={directory} load={load} select={select}
     resolveText={value => typeof value === 'string' ? value : value.en} t={key => en[key]} renderSlot={renderSlot} />)
   return { view, select, calls, dispose: () => disposers.forEach(dispose => dispose()) }
 }

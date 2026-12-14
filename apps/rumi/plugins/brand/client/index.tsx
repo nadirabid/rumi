@@ -8,7 +8,7 @@ import { registerDefaultModel } from './default-model-settings.tsx'
 export const inject = ['slots', 'locale', 'layout']
 
 export function apply(ctx: any) {
-  ctx.inject(['configForms', 'remote', 'remote.session', 'remote.credentials', 'remote.settings'], registerDefaultModel)
+  ctx.inject(['configForms', 'remote', 'remote.models', 'remote.credentials', 'remote.settings'], registerDefaultModel)
   ctx.effect(styleViewerLayout, 'rumi-brand: responsive viewer layout')
   ctx.effect(hideChrome, 'rumi-brand: hide developer chrome')
   ctx.effect(styleChatScrollbar, 'rumi-brand: transient chat scrollbar')

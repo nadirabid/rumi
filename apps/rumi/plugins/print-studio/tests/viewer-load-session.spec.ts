@@ -1,7 +1,7 @@
 /** Rendered load feedback reaches the model through the real tool and session pipeline. */
 import * as React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { Button, Menu, IconChevronDownOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Menu, IconChevronDownOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { createPrintLayoutPanel } from '../viewer/print-layout/panel.js'
 import { en } from '../viewer/locales.js'
 import { Context } from '@deepseek-ai/cordis'

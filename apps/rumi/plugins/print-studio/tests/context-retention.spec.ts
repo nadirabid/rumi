@@ -1,14 +1,11 @@
 /** Native request admission retains current context without erasing action or input history. */
 import { Context } from '@deepseek-ai/cordis'
-import LlmRuntime, { createDeveloperMessage, createUserMessage, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
+import { createDeveloperMessage, createUserMessage, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { defineContentToolFixture } from '@deepseek-ai/dsh-tool-testkit'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
-import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
+import { type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { expect, it } from 'vitest'
 import { MockAdapter, textResponse, toolCallResponse } from '../../../../../packages/core/agent-loop/tests/mock-adapter.ts'
 import { applyContextRetention } from '../viewer/context-retention.js'
@@ -16,14 +13,8 @@ import { applyContextRetention } from '../viewer/context-retention.js'
 it('preserves append-only runtime context across unchanged requests and emits fresh snapshots on changes and retries', async () => {
   const ctx = new Context()
   try {
-    await ctx.plugin(LlmRuntime)
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await mountAgentLoopTestDependencies(ctx)
+    await ctx.plugin(AgentLoop, {})
     await applyContextRetention(ctx, createDeveloperMessage)
     let selection = 'helmet'
     ctx.systemPrompt.context({ name: 'rumi:mesh-state', order: 210, required: true,

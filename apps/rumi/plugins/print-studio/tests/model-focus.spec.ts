@@ -2,6 +2,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import SystemPrompt, { renderContextSections, renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { expect, it } from 'vitest'
 import { createModelFocus } from '../viewer/model-focus.js'
@@ -9,6 +10,7 @@ import { readModelRegions } from '../viewer/model-regions.js'
 
 async function fixture(regionMap?: NonNullable<ReturnType<typeof readModelRegions>> & { key: string }) {
   const owner = new Context()
+  await owner.plugin(MemorySessionDataService)
   await owner.plugin(SessionProjectionRegistry)
   await owner.plugin(SystemPrompt)
   // Event payloads exercise the JavaScript plugin without constructing an LLM driver.

@@ -8,7 +8,7 @@ import { loadOptionalPatches, composeEntries } from '@deepseek-ai/dsh-app-boot'
 export const inject = ['agentPresets']
 
 const unsupportedRows = new Set([
-  'agent-instructions', 'tool-ask-user', 'tool-cordis', 'tool-office', 'tool-plugin-manager', 'tool-plugin-market', 'tool-executor-ptc',
+  'agent-instructions', 'tool-ask-user', 'tool-cordis', 'tool-document', 'tool-plugin-manager', 'tool-plugin-market', 'tool-registry-ptc',
 ])
 
 /** Context pressure policy applied to each registered Rumi preset. */

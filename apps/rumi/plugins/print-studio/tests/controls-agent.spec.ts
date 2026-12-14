@@ -1,12 +1,10 @@
 /** Live-model decisions exercise the shipped guidance and real host tools in disposable projects. */
 import { Context } from '@deepseek-ai/cordis'
-import LlmRuntime, { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
-import AgentRegistry from '@deepseek-ai/dsh-agent'
+import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import LocalCredentials from '@deepseek-ai/dsh-credentials-local'
 import * as DeepSeek from '@deepseek-ai/dsh-llm-deepseek-api-key'
 import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises'
@@ -41,9 +39,8 @@ it.skipIf(!enabled).each(cases)('agent opens and uses generic controls: $name', 
   const sessionId = SessionId('controls-eval')
   let sequence = 0, frozenRecipe: any, markerAtOpen = false
   try {
-    await ctx.plugin(LlmRuntime); await ctx.plugin(SessionStore); await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime); await ctx.plugin(AgentRegistry)
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await mountAgentLoopTestDependencies(ctx)
+    await ctx.plugin(AgentLoop, {})
     if (process.env.RUMI_EVAL_CREDENTIAL_FILE) {
       await ctx.plugin(LocalCredentials, { path: process.env.RUMI_EVAL_CREDENTIAL_FILE, watch: false })
     }

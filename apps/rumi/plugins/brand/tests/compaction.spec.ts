@@ -17,7 +17,7 @@ class Adapter extends LlmAdapter {
   }
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     const summary = options.messages.at(-1)?.content.some(block => block.type === 'text'
-      && block.text.includes('acting as a compaction engine')) === true
+      && block.text.includes('CONTEXT CHECKPOINT COMPACTION')) === true
     if (summary) this.summaries++
     yield { type: 'block-start', index: 0, blockType: 'text' }
     yield { type: 'block-end', index: 0, block: { type: 'text', text: summary ? 'Earlier work completed.' : 'Done.' } }
@@ -80,7 +80,7 @@ it('scales retainRatio proportionally to leave post-compaction headroom on small
     }
     override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
       const summary = options.messages.at(-1)?.content.some(block => block.type === 'text'
-        && block.text.includes('acting as a compaction engine')) === true
+        && block.text.includes('CONTEXT CHECKPOINT COMPACTION')) === true
       if (summary) this.summaries++
       yield { type: 'block-start', index: 0, blockType: 'text' }
       yield { type: 'block-end', index: 0, block: { type: 'text', text: summary ? 'Summary of earlier steps.' : 'Ok.' } }

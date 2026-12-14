@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { IconFolderOpenOutlineRegular, IconTrashOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import { IconFolderOpenOutlineRegular, IconTrashOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { useLens } from './liquid-glass.ts'
 import { projectActivity, ROUTE, type ProjectList, type ProjectRecord } from './project-list.ts'
 

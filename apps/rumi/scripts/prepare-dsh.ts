@@ -34,6 +34,7 @@ import {
 } from './macos-runtime.ts'
 import { desktopTargetPlatform, resolveDesktopBuildTarget, resolveDesktopTargetBuildPaths } from './desktop-build-paths.mjs'
 import { desktopRuntimeFileExclusion } from './runtime-file-policy.ts'
+import { buildCuaAnimator } from './build-cua-animator.ts'
 import { omittedRuntimeDependencies } from '../src/bundled-dependencies.ts'
 
 const APP_ROOT = resolve(import.meta.dirname, '..')
@@ -169,6 +170,10 @@ async function main(): Promise<void> {
       if (!existsSync(join(DSH_OUTPUT_ROOT, 'node_modules', DESKTOP_HOST_PACKAGE, file))) {
         throw new Error(`desktop runtime: missing private Host file ${file}`)
       }
+    }
+    if (target.platform === 'darwin' || target.platform === 'win32') {
+      await packagingStep(process.env.DSH_DESKTOP_PACKAGING_RUN_DIR, 'runtime:cua-animator',
+        async () => { buildCuaAnimator(DSH_OUTPUT_ROOT, target) })
     }
     if (process.platform === 'darwin' && process.env.DSH_DESKTOP_UNSIGNED !== '1') {
       const cacheDirectory = resolveMacOSSignatureCacheDirectory(process.env, BUILD_PATHS.root)

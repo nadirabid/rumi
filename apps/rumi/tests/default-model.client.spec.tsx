@@ -6,8 +6,8 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeAll, expect, it, vi } from 'vitest'
-import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
-import type { SettingsFormShell } from '@deepseek-ai/dsh-client-ui-primitives'
+import * as primitives from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { SettingsFormShell } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 
@@ -76,7 +76,7 @@ async function fixture(options: { writable?: boolean; failSave?: boolean; freshB
     on(event: string, listener: () => void) { listeners.set(event, listener) },
     inject(_names: string[], apply: (ctx: typeof context) => void) { apply(context) },
     configForms: { get: () => ({ ...scope, mutate }) },
-    remote: { session: { modelCatalog },
+    remote: { models: { catalog: modelCatalog },
       settings: { describe: async () => ({ ok: true, value: { namespaces: [
         { ns: 'llm-deepseek', value: { apiKeyEnv: 'DIRECT_KEY' } },
         { ns: 'llm-pi-ai', revision: 7, value: { providers: basetenProfiles } },
@@ -114,7 +114,7 @@ async function fixture(options: { writable?: boolean; failSave?: boolean; freshB
   const loader = { load(module: { factory: (require: (id: string) => object) => { apply: (ctx: typeof context) => void } }) {
     module.factory((id) => {
       if (id === 'react') return React
-      if (id === '@deepseek-ai/dsh-client-ui-primitives') return primitives
+      if (id === '@deepseek-ai/dsh-client-ui-primitives/client') return primitives
       if (id === '@deepseek-ai/dsh-client-store') return { createSnapshotStore }
       throw new Error(id)
     }).apply(context)

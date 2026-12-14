@@ -5,7 +5,7 @@ import {
   IconPanelLeftOutlineRegular,
   IconPlusOutlineRegular,
   Tooltip,
-} from '@deepseek-ai/dsh-client-ui-primitives'
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { PANEL_ID, type ProjectList } from './project-list.ts'
 
 const RETRYABLE_INSTALL_FAILURES = new Set([

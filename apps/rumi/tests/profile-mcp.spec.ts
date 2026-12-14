@@ -82,7 +82,7 @@ it('retains saved preset identities and confines their prompts and available too
     expect(result.id).toBe(id)
     const presetRows = result.plugins.map((row: { id: string }) => row.id)
     expect(presetRows).toContain('tool-fs')
-    for (const id of ['agent-instructions', 'tool-ask-user', 'tool-cordis', 'tool-office', 'tool-plugin-manager', 'tool-plugin-market', 'tool-executor-ptc']) {
+    for (const id of ['agent-instructions', 'tool-ask-user', 'tool-cordis', 'tool-document', 'tool-plugin-manager', 'tool-plugin-market', 'tool-registry-ptc']) {
       expect(presetRows).not.toContain(id)
     }
     const persona = result.plugins.find((row: { id: string }) => row.id === 'persona').config

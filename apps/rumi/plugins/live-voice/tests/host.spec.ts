@@ -8,7 +8,9 @@ import { createServer } from 'node:http'
 import { mkdtemp, rm, readdir, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session-store'
+import { MemorySessionDataService, createDetachedSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { apply } from '../src/index.js'
 import type { PrintBadgeEarned } from '../../print-studio/badges/event-types.js'
@@ -83,6 +85,7 @@ async function fixture(acknowledge = true, config = {}, initiallyRunning = false
   })
   const owner = new Context()
   cleanups.push(() => owner.fiber.dispose())
+  await owner.plugin(MemorySessionDataService)
   const routes = new Map<string, (request: Request) => Promise<Response>>()
   let key = 'test-secret-value'
   const entered = deferred<undefined>()
@@ -91,8 +94,8 @@ async function fixture(acknowledge = true, config = {}, initiallyRunning = false
   const injected: object[] = []
   const steered: object[] = []
   let flushed = false
-  const session = new Session(SessionId('s'))
-  const other = new Session(SessionId('other'))
+  const session = await createDetachedSession(owner, { id: SessionId('s') })
+  const other = await createDetachedSession(owner, { id: SessionId('other') })
   const projectPath = join(diagnosticsDirectory, 'projects', 'dragon')
   const otherProjectPath = join(diagnosticsDirectory, 'projects', 'car')
   owner.provide('rumiProjectScope', {

@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { Button, Menu, SettingsForm, SettingsFormModel, SettingsSecretField } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Menu, SettingsForm, SettingsFormModel, SettingsSecretField } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { LIVE_VOICE_NS, LiveVoiceSettings } from './live-voice-settings.tsx'
 
@@ -87,7 +87,7 @@ export function registerDefaultModel(ctx: any) {
     const request = ++generation
     catalog.set({ ...catalog.getSnapshot(), loading: true })
     try {
-      const result = await ctx.remote.session.modelCatalog()
+      const result = await ctx.remote.models.catalog()
       if (disposed || request !== generation) return
       if (!result.ok) throw new Error(result.error.code)
       catalog.set({ value: result.value, failed: result.value.failures.length > 0, loading: false })
@@ -97,7 +97,7 @@ export function registerDefaultModel(ctx: any) {
   }
 
   ctx.effect(() => {
-    const off = ['settings/document-updated', 'credentials/record-updated', 'credentials/reference-updated', 'llm/adapters-updated']
+    const off = ['settings/document-updated', 'credentials/record-updated', 'credentials/reference-updated', 'llm/adapters-updated', 'llm/models-updated']
       .map(event => ctx.remote.$on(event, refresh))
     void refresh()
     return () => { disposed = true; generation++; off.forEach(dispose => dispose()); model.dispose() }

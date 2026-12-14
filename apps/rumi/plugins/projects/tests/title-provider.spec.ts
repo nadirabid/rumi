@@ -6,8 +6,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
+import { MemorySessionDataService, createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { type SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import { type SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SessionTitleService from '@deepseek-ai/dsh-session-title'
 import { apply as applyProjects } from '../index.js'
@@ -179,6 +181,7 @@ describe('rumi-project-title plugin registration', () => {
       })),
     })
 
+    await ctx.plugin(MemorySessionDataService)
     await ctx.plugin(SessionStore)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(AgentRegistry)
@@ -193,7 +196,10 @@ describe('rumi-project-title plugin registration', () => {
       })).json()
       expect(created.project.name).toBe('Untitled 1')
 
-      const session = ctx.sessions.create(brandString<SessionId>('rumi-e2e-session'), { cwd: created.project.path })
+      const session = await createLiveSession(ctx, {
+        id: brandString<SessionId>('rumi-e2e-session'),
+        meta: { cwd: created.project.path },
+      })
       await request('/api/rumi-projects/session', {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ projectId: created.project.id, sessionId: session.id }),

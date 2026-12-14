@@ -2,6 +2,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import * as Projects from '../plugins/projects/index.js'
 import { describe, expect, it } from 'vitest'
 import { composeInstructions, createLiveVoiceRegistry } from '../plugins/live-voice/src/registry.js'
@@ -205,6 +206,7 @@ it('supplies current scope to existing backend sessions and removes it on unload
   try {
     owner.provide('connection', { fetch: { register: () => () => {} } })
     owner.provide('rumiProjectScope', { workspaceRoot: '/test/rumi-workspace' })
+    await owner.plugin(MemorySessionDataService)
     await owner.plugin(SessionProjectionRegistry)
     await owner.plugin(SystemPrompt)
     const fork = owner.plugin(Projects)

@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { SettingsForm, SettingsSecretField } from '@deepseek-ai/dsh-client-ui-primitives'
+import { SettingsForm, SettingsSecretField } from '@deepseek-ai/dsh-client-ui-primitives/client'
 
 export const LIVE_VOICE_NS = 'rumi.brand'
 

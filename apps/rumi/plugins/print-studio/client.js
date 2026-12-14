@@ -16,7 +16,7 @@ window.__ModuleLoader__.load({
     const { createPortal } = require('react-dom');
     const {
       Button, Tag,
-    } = require('@deepseek-ai/dsh-client-ui-primitives');
+    } = require('@deepseek-ai/dsh-client-ui-primitives/client');
     const h = React.createElement;
 
     const NS = 'rumi.printStudio';
@@ -308,7 +308,7 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'locale', 'sidebarRight', 'sidebarRightTabs', 'documentPreviews'],
       apply(ctx) {
-        const primitives = require('@deepseek-ai/dsh-client-ui-primitives');
+        const primitives = require('@deepseek-ai/dsh-client-ui-primitives/client');
         installViewer(ctx, React, primitives);
         installBadges(ctx, React, primitives, createPortal, require.asset);
         ctx.effect(() => ctx.locale.register(NS, { en, zh }), 'rumi print studio: copy');

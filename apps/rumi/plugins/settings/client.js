@@ -3,7 +3,7 @@ window.__ModuleLoader__.load({
   id: '@rumi/settings',
   factory(require) {
     const React = require('react');
-    const { closeTopModal } = require('@deepseek-ai/dsh-client-ui-primitives');
+    const { closeTopModal } = require('@deepseek-ai/dsh-client-ui-primitives/client');
     const h = React.createElement;
 
     /** The stock shell portals its dialog to body; its sidebar trigger stays hidden. */

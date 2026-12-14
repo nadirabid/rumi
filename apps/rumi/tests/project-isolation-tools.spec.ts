@@ -166,7 +166,8 @@ it.skipIf(process.platform !== 'darwin')('logs only the owning project instructi
   const events = JSON.stringify(f.agent.session.snapshotEvents())
   expect(events).toContain('Use blue wheels in this project.')
   const instructions = f.agent.session.snapshotEvents().flatMap(event => event.type === 'system/message'
-    ? event.data.message.content.filter(block => block.type === 'text' && block.text.includes('## This project')).map(block => ({ name: 'rumi:project-instructions', text: block.text })) : [])
+    ? event.data.message.content.flatMap(block => block.type === 'text' && block.text.includes('## This project')
+      ? [{ name: 'rumi:project-instructions', text: block.text }] : []) : [])
   expect(instructions).toMatchSnapshot()
   expect(events).not.toContain('Private parent instructions.')
   expect(JSON.stringify(f.adapter.requests)).not.toContain('Private parent instructions.')
@@ -189,7 +190,7 @@ it.skipIf(process.platform !== 'darwin')('admits both explicit validation tools 
   const validation = createValidation({ effect: f.ctx.effect.bind(f.ctx), on: f.ctx.on.bind(f.ctx),
     connection: { fetch: { register: () => () => {} } } }, config, {
     view: () => ({ selectedModel: null, volume: null, meshes: [] }), notify: () => {},
-    run: async (_config, _input, _signal, stage) => ({ version: 1, status: 'passed', checks: [], printReady: false,
+    run: async (_config: unknown, _input: unknown, _signal: unknown, stage: string) => ({ version: 1, status: 'passed', checks: [], printReady: false,
       intent: { assembly: { connections: [] }, motionKeys: [], motionRanges: [] },
       ...(stage === 'fit' ? { preparedGeometry: { bodies: [], assembly: { connections: [] } } } : {}) }),
     bullet: async () => ({ status: 'passed', checks: [], connections: [], assemblyVerified: true,
@@ -234,7 +235,8 @@ it.skipIf(process.platform !== 'darwin')('allows read-only access to Bambu Studi
     join(fakeHome, 'Applications', 'BambuStudio.app', 'Contents', 'Resources', 'profiles'),
     join(rumiHome, 'print-studio', 'applications', 'BambuStudio.app', 'Contents', 'Resources', 'profiles'),
   ])
-  expect(ProjectScope.Config({}).runtimeRoots).toEqual(expect.arrayContaining([
+  const scopeConfig = Reflect.get(ProjectScope, 'Config') as (input: object) => { runtimeRoots: string[] }
+  expect(scopeConfig({}).runtimeRoots).toEqual(expect.arrayContaining([
     '/Applications/BambuStudio.app/Contents/Resources/profiles',
   ]))
   const f = await fixture(roots)
@@ -243,7 +245,7 @@ it.skipIf(process.platform !== 'darwin')('allows read-only access to Bambu Studi
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
     presentCall: () => ({ card: 'generic', title: 'Write file' }),
     async execute(args, { signal }) {
-      await f.ctx.fs.writeText(await f.ctx.fs.resolve(args.path), 'mutated', {}, signal)
+      await f.ctx.fs.writeText(await f.ctx.fs.resolve(args.path), 'mutated', undefined, signal)
       return 'written'
     },
   }))
